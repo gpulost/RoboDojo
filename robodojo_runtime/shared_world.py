@@ -60,7 +60,6 @@ def _export_state(env, lane):
 
     robots = []
     for actor in env.robot_manager.robot_key:
-        data = actor.data
         view = actor.root_physx_view
         pose = _as_numpy(view.get_root_transforms()[lane])
         # IsaacLab's root state uses a wxyz link pose and world-frame COM velocity.
@@ -73,9 +72,9 @@ def _export_state(env, lane):
             root,
             _as_numpy(view.get_dof_positions()[lane]),
             _as_numpy(view.get_dof_velocities()[lane]),
-            _as_numpy(data.joint_pos_target[lane]),
-            _as_numpy(data.joint_vel_target[lane]),
-            _as_numpy(data.joint_effort_target[lane]),
+            _as_numpy(view.get_dof_position_targets()[lane]),
+            _as_numpy(view.get_dof_velocity_targets()[lane]),
+            _as_numpy(view.get_dof_actuation_forces()[lane]),
         ))
 
     cameras = [
@@ -171,6 +170,14 @@ def _restore_state(env, lane, state):
         actor.set_joint_position_target(pos_target, env_ids=ids)
         actor.set_joint_velocity_target(vel_target, env_ids=ids)
         actor.set_joint_effort_target(effort_target, env_ids=ids)
+
+        # X5's implicit actuators pass these targets directly to PhysX.
+        # Apply only this row now so the backend is restored before the first
+        # control frame without flushing peer actuator buffers or stepping.
+        view = actor.root_physx_view
+        view.set_dof_position_targets(actor.data.joint_pos_target, ids)
+        view.set_dof_velocity_targets(actor.data.joint_vel_target, ids)
+        view.set_dof_actuation_forces(actor.data.joint_effort_target, ids)
 
     manager = env.camera_manager
     for xform, (pos, rot) in zip(manager.cameras_xform[lane], cameras, strict=True):

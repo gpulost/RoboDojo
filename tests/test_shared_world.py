@@ -150,8 +150,8 @@ def test_reset_readback_accepts_equivalent_quaternion_sign(monkeypatch):
     shared_world._verify_state(None, 3, incoming)
 
 
-@pytest.mark.parametrize("corruption", [None, "position", "velocity"])
-def test_reset_readback_uses_physx_root_for_selected_lane(corruption):
+@pytest.mark.parametrize("corruption", [None, "position", "velocity", "drive_target"])
+def test_reset_readback_uses_physx_state_for_selected_lane(corruption):
     lane = 3
     origins = np.array([[0, 0, 0], [0, 4, 0], [4, 0, 0], [4, 4, 0]])
     position = np.array([0.2, -0.3, 0.4])
@@ -171,6 +171,9 @@ def test_reset_readback_uses_physx_root_for_selected_lane(corruption):
         raw_velocity[lane, 5] += 0.5
 
     joint_buffer = np.arange(8, dtype=float).reshape(4, 2)
+    raw_target = joint_buffer + 2
+    if corruption == "drive_target":
+        raw_target[lane, 1] += 0.5
     actor = SimpleNamespace(
         data=SimpleNamespace(
             root_state_w=cached_root,
@@ -183,6 +186,9 @@ def test_reset_readback_uses_physx_root_for_selected_lane(corruption):
             get_root_velocities=lambda: raw_velocity,
             get_dof_positions=lambda: joint_buffer,
             get_dof_velocities=lambda: joint_buffer + 1,
+            get_dof_position_targets=lambda: raw_target,
+            get_dof_velocity_targets=lambda: joint_buffer + 3,
+            get_dof_actuation_forces=lambda: joint_buffer + 4,
         ),
     )
     env = SimpleNamespace(
@@ -200,8 +206,72 @@ def test_reset_readback_uses_physx_root_for_selected_lane(corruption):
         np.testing.assert_allclose(robots[0][0], np.concatenate((position, -rotation, velocity)))
         shared_world._verify_state(env, lane, expected)
     else:
-        with pytest.raises(RuntimeError, match="Shared lane 3 diverged.*robot 0 component 0"):
+        component = 3 if corruption == "drive_target" else 0
+        with pytest.raises(RuntimeError, match=f"Shared lane 3 diverged.*robot 0 component {component}"):
             shared_world._verify_state(env, lane, expected)
+
+
+def test_restore_writes_selected_drive_commands_without_flushing_peers():
+    import torch
+
+    initial = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    pos_target = initial.clone()
+    vel_target = initial.clone() + 10
+    effort_target = initial.clone() + 20
+    backend = tuple(value.clone() - 30 for value in (pos_target, vel_target, effort_target))
+
+    def write_to(buffer):
+        def write(values, env_ids):
+            buffer[env_ids] = values
+
+        return write
+
+    def write_backend(buffer):
+        def write(values, indices):
+            assert values.shape == buffer.shape
+            buffer[indices] = values[indices]
+
+        return write
+
+    def ignore(*args, **kwargs):
+        pass
+
+    actor = SimpleNamespace(
+        device="cpu",
+        data=SimpleNamespace(
+            joint_pos_target=pos_target,
+            joint_vel_target=vel_target,
+            joint_effort_target=effort_target,
+        ),
+        root_physx_view=SimpleNamespace(
+            set_dof_position_targets=write_backend(backend[0]),
+            set_dof_velocity_targets=write_backend(backend[1]),
+            set_dof_actuation_forces=write_backend(backend[2]),
+        ),
+        reset=ignore,
+        write_root_state_to_sim=ignore,
+        write_joint_state_to_sim=ignore,
+        set_joint_position_target=write_to(pos_target),
+        set_joint_velocity_target=write_to(vel_target),
+        set_joint_effort_target=write_to(effort_target),
+    )
+    env = SimpleNamespace(
+        env_origins=torch.zeros(4, 3),
+        scene_manager=SimpleNamespace(
+            layout_manager=SimpleNamespace(get_layout_records=lambda lane, kind: []),
+        ),
+        robot_manager=SimpleNamespace(robot_key=[actor]),
+        camera_manager=SimpleNamespace(cameras_xform=[[] for _ in range(4)]),
+    )
+    peer_original = tuple(value[[0, 2]].clone() for value in backend)
+    for lane in (3, 1):
+        targets = tuple(torch.full((2,), 30.0 + lane + offset) for offset in range(3))
+        robot = (torch.zeros(13), torch.zeros(2), torch.zeros(2), *targets)
+        shared_world._restore_state(env, lane, ({}, [robot], []))
+        for raw, values in zip(backend, targets, strict=True):
+            torch.testing.assert_close(raw[lane], values)
+    for raw, values in zip(backend, peer_original, strict=True):
+        torch.testing.assert_close(raw[[0, 2]], values)
 
 
 @pytest.mark.parametrize("rejection", ["layout", "candidate"])
