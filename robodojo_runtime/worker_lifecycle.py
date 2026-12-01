@@ -130,6 +130,21 @@ def _set_subreaper():
         raise OSError(errno, os.strerror(errno))
 
 
+def _guard_parent_death(expected_parent):
+    """Die if the spawning parent exits, including before prctl registration.
+
+    PR_SET_PDEATHSIG is cleared across fork, so each owned process must arm
+    its own guard. The expected PID is captured before spawn; checking only
+    getppid() here would miss a parent that died during Python startup.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    if os.getppid() != expected_parent:
+        os._exit(1)
+
+
 def _pidfd_syscall(number, *args):
     # Python builds with older headers can omit the wrappers. The two shared
     # GPU binding architectures use the same Linux pidfd syscall numbers.
@@ -158,8 +173,9 @@ def _signal_pidfd(pidfd, sig):
             _pidfd_syscall(424, pidfd, sig, None, 0)
 
 
-def _start_live(gate, sock, worker, n_envs):
+def _start_live(gate, sock, worker, n_envs, parent_pid):
     with gate, sock:
+        _guard_parent_death(parent_pid)
         os.setsid()
         gate.sendall(b"R")
         # The supervisor must know it owns the session before any native
@@ -247,7 +263,9 @@ def _supervise(control, sock, worker, n_envs):
             context = multiprocessing.get_context("spawn")
             gate, child_gate = socket.socketpair()
             with gate, child_gate:
-                live = context.Process(target=_start_live, args=(child_gate, sock, worker, n_envs))
+                live = context.Process(
+                    target=_start_live, args=(child_gate, sock, worker, n_envs, os.getpid())
+                )
                 live.start()
                 process = live
                 child_gate.close()

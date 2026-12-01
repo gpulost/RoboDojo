@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import multiprocessing
+import os
 import random
 import socket
 import threading
@@ -20,6 +21,7 @@ from robodojo_runtime.bridge import (
 )
 from robodojo_runtime.worker_lifecycle import (
     FramedSocket,
+    _guard_parent_death,
     finish_candidate,
     open_pidfd,
     shared_timeouts,
@@ -119,8 +121,9 @@ def _candidate_worker(connection, config, layouts, seeds, gpu):
             native.close(False)
 
 
-def _start_candidate(sock, worker):
+def _start_candidate(sock, worker, parent_pid):
     with sock:
+        _guard_parent_death(parent_pid)
         connection = FramedSocket(sock)
         try:
             args = connection.recv()
@@ -135,7 +138,9 @@ def _prepare_candidate(config, layouts, seeds, gpu):
     context = multiprocessing.get_context("spawn")
     parent, child = socket.socketpair()
     with parent, child:
-        process = context.Process(target=_start_candidate, args=(child, _candidate_worker))
+        process = context.Process(
+            target=_start_candidate, args=(child, _candidate_worker, os.getpid())
+        )
         process.start()
         child.close()
         received = False

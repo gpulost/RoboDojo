@@ -18,6 +18,7 @@ import ctypes
 import multiprocessing
 import os
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -32,7 +33,9 @@ import numpy as np
 import pytest
 
 from robodojo_runtime import bridge, shared_world
-from robodojo_runtime.worker_lifecycle import _wait_supervisor_exit, open_pidfd
+from robodojo_runtime.worker_lifecycle import (
+    FramedSocket, _guard_parent_death, _supervise, _wait_supervisor_exit, open_pidfd,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process ownership")
 
@@ -41,6 +44,105 @@ _CANDIDATE_WORKER = shared_world._candidate_worker
 _HANGING_SEED = 13
 _CLEANUP_ALLOWANCE = 6
 _UNCLOSED_WORLD = None
+
+
+def _death_test_candidate(channel):
+    # A native-library descendant that does not register a guard models the
+    # boundary of PR_SET_PDEATHSIG; it must not be mistaken for a protected tree.
+    descendant = multiprocessing.get_context("spawn").Process(target=_block)
+    descendant.start()
+    channel.send((os.getpid(), descendant.pid))
+    _block()
+
+
+def _death_test_live(channel, config, n_envs):
+    parent, child = socket.socketpair()
+    candidate = multiprocessing.get_context("spawn").Process(
+        target=shared_world._start_candidate,
+        args=(child, _death_test_candidate, os.getpid()),
+    )
+    candidate.start()
+    child.close()
+    candidate_channel = FramedSocket(parent)
+    candidate_channel.send(())
+    candidate_pid, descendant_pid = candidate_channel.recv(time.monotonic() + 5)
+    channel.send((os.getpid(), candidate_pid, descendant_pid))
+    _block()
+
+
+def test_supervisor_sigkill_stops_live_and_candidate():
+    from multiprocessing.connection import wait
+
+    control, supervisor_control = socket.socketpair()
+    live_socket, supervisor_live = socket.socketpair()
+    supervisor = multiprocessing.get_context("spawn").Process(
+        target=_supervise, args=(supervisor_control, supervisor_live, _death_test_live, 1)
+    )
+    supervisor.start()
+    supervisor_control.close()
+    supervisor_live.close()
+    fds = []
+    try:
+        live_channel = FramedSocket(live_socket)
+        live_channel.send({})
+        live_pid, candidate_pid, descendant_pid = live_channel.recv(time.monotonic() + 10)
+        fds = [open_pidfd(live_pid), open_pidfd(candidate_pid), open_pidfd(descendant_pid)]
+        os.kill(supervisor.pid, signal.SIGKILL)
+        supervisor.join(5)
+        assert supervisor.exitcode == -signal.SIGKILL
+        for fd in fds[:2]:
+            assert wait([fd], timeout=5), "owned process survived supervisor death"
+        assert not wait([fds[2]], timeout=0.2), "unregistered descendant unexpectedly exited"
+    finally:
+        for fd in fds:
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            os.close(fd)
+        if supervisor.is_alive():
+            supervisor.kill()
+            supervisor.join(5)
+        supervisor.close()
+        control.close()
+        live_socket.close()
+
+
+def test_parent_death_before_registration_is_detected(tmp_path):
+    from multiprocessing.connection import wait
+
+    ready_r, ready_w = os.pipe()
+    gate_r, gate_w = os.pipe()
+    parent = os.fork()
+    if parent == 0:
+        os.close(ready_r)
+        os.close(gate_w)
+        expected = os.getpid()
+        child = os.fork()
+        if child == 0:
+            os.close(ready_w)
+            os.read(gate_r, 1)
+            _guard_parent_death(expected)
+            (tmp_path / "unguarded").touch()
+            os._exit(0)
+        os.write(ready_w, str(child).encode())
+        _block()
+    os.close(ready_w)
+    os.close(gate_r)
+    fd = None
+    try:
+        child = int(os.read(ready_r, 32))
+        fd = open_pidfd(child)
+        os.kill(parent, signal.SIGKILL)
+        os.waitpid(parent, 0)
+        os.write(gate_w, b"x")
+        assert wait([fd], timeout=5)
+        assert not (tmp_path / "unguarded").exists()
+    finally:
+        if fd is not None:
+            with suppress(ProcessLookupError):
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            os.close(fd)
+        os.close(ready_r)
+        os.close(gate_w)
 
 
 def test_supervisor_wait_requires_process_exit_not_sentinel_eof():
