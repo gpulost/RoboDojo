@@ -14,6 +14,29 @@ import omni.replicator.core as rep
 import torch
 import warp as wp
 
+class CameraNotReady(RuntimeError):
+    """A render product has not produced its first sensor frame yet."""
+
+
+def _validate_annotator_data(data, *, camera, annotator, dtype, expected_size,
+                             tiled=False, tiled_shape=None):
+    size = getattr(data, "size", None)
+    shape = tuple(getattr(data, "shape", ()))
+    if size == 0:
+        raise CameraNotReady(f"Camera {camera}: annotator {annotator} returned an empty buffer")
+    invalid_tiled_shape = tiled and (
+        size != expected_size or
+        (annotator == "rgb" and shape != tuple(tiled_shape))
+    )
+    if size is None or size < expected_size or getattr(data, "dtype", None) != dtype or invalid_tiled_shape:
+        raise ValueError(
+            f"Camera {camera}: annotator {annotator} returned invalid buffer "
+            f"size={size}, shape={shape}, dtype={getattr(data, 'dtype', None)}; "
+            f"expected at least {expected_size} values of dtype {dtype}"
+            + (f" and tiled RGB shape {tuple(tiled_shape)}" if tiled and annotator == "rgb" else "")
+        )
+
+
 ANNOTATOR_SPEC = {
     "rgb": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
     "rgba": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
@@ -308,6 +331,14 @@ class CameraView(XFormPrim):
         else:
             tiled_data: wp.array = data
             info = {}
+        # Replicator can return an empty CPU Warp array before its first frame.
+        # Never launch a reshape kernel with a null input pointer.
+        _validate_annotator_data(
+            tiled_data, camera=self.prim_paths, annotator=annotator_type,
+            dtype=spec["dtype"],
+            expected_size=self.tiled_resolution[0] * self.tiled_resolution[1] * spec["channels"],
+            tiled=tiled, tiled_shape=(self.tiled_resolution[1], self.tiled_resolution[0], spec["channels"]),
+        )
         # tiled image
         if tiled:
             shape = (*self.tiled_resolution, spec["channels"])

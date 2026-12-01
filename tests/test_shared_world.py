@@ -421,3 +421,49 @@ def test_cold_reset_stability_rejection_allows_retry(cold_world, monkeypatch, al
     monkeypatch.setattr(cold_world, "_apply_reset", apply_candidate)
     cold_world.reset([1, 0], [3, 0])
     assert cold_world._initialized == [True, True]
+
+def test_camera_retry_only_renders_without_advancing_physics(monkeypatch):
+    import sys
+
+    class CameraNotReady(RuntimeError):
+        pass
+
+    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
+                        SimpleNamespace(CameraNotReady=CameraNotReady))
+    monkeypatch.setattr(shared_world, "_training_observation", lambda raw, instruction: raw)
+    sim = SimpleNamespace(physics_tick=37, renders=0)
+
+    def render():
+        sim.renders += 1
+
+    def get_obs(*, env_idx_list):
+        assert sim.physics_tick == 37
+        if sim.renders < 3:
+            raise CameraNotReady("camera A rgb empty")
+        return [{"instruction": "task"}]
+
+    world = object.__new__(shared_world.SharedWorld)
+    world.env = SimpleNamespace(render=render, obs_manager=SimpleNamespace(get_obs=get_obs))
+    world._last_obs = [None]
+    world._capture([0])
+    assert sim.physics_tick == 37
+    assert sim.renders == 3
+    assert world._last_obs == [{"instruction": "task"}]
+
+
+def test_camera_retry_stops_at_deadline(monkeypatch):
+    import sys
+
+    class CameraNotReady(RuntimeError):
+        pass
+
+    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
+                        SimpleNamespace(CameraNotReady=CameraNotReady))
+    clock = iter([0.0, 31.0])
+    monkeypatch.setattr(shared_world.time, "monotonic", lambda: next(clock))
+    def not_ready(**kwargs):
+        raise CameraNotReady("camera A rgb empty")
+    world = object.__new__(shared_world.SharedWorld)
+    world.env = SimpleNamespace(render=lambda: None, obs_manager=SimpleNamespace(get_obs=not_ready))
+    with pytest.raises(RuntimeError, match="not ready after 1 renders.*camera A rgb empty"):
+        world._capture([0])

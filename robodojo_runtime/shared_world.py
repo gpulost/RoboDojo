@@ -25,6 +25,8 @@ from robodojo_runtime.worker_lifecycle import (
 )
 
 _FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
+_CAMERA_READY_TIMEOUT = 30
+_CAMERA_READY_ATTEMPTS = 20
 _BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
 
 
@@ -366,9 +368,18 @@ class SharedWorld(NativeEnv):
     def _capture(self, lanes):
         if not lanes:
             return
+        from env.camera_manager.capture.camera_view import CameraNotReady
+
         env = self.env
-        env.render()
-        raw = env.obs_manager.get_obs(env_idx_list=lanes)
+        deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
+        for attempt in range(_CAMERA_READY_ATTEMPTS):
+            env.render()
+            try:
+                raw = env.obs_manager.get_obs(env_idx_list=lanes)
+                break
+            except CameraNotReady as error:
+                if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
+                    raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: {error}") from error
         for lane in lanes:
             self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])
 
