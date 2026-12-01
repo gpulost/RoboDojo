@@ -98,7 +98,8 @@ class RobotManager:
         if env_idx_list is None:
             env_idx_list = range(self.num_envs)
 
-        state_dict = [{} for _ in range(len(env_idx_list))]
+        # env_idx_list contains global lane IDs and need not be contiguous.
+        state_dict = {env_idx: {} for env_idx in env_idx_list}
         for idx, robot in enumerate(self.robot_list):
             if robot.robot_type == "arm":
                 joint_list = self.get_joint(robot=robot)
