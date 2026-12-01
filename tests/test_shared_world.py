@@ -215,8 +215,9 @@ def test_reset_preflight_failure_keeps_episode_bookkeeping(monkeypatch, rejectio
         if rejection == "layout":
             raise ValueError("unsupported bottle scale")
 
-    def prepare(config, layouts, seeds):
+    def prepare(config, layouts, seeds, gpu):
         assert layouts == seeds == [7, 5]
+        assert gpu is scene._gpu
         calls.append("candidate")
         raise RuntimeError("UnStableError")
 
@@ -232,6 +233,7 @@ def test_reset_preflight_failure_keeps_episode_bookkeeping(monkeypatch, rejectio
     scene._last_obs = [0, 1, 2, 3]
     scene.random = False
     scene.task_config = {}
+    scene._gpu = object()
     scene._fixtures = None
     monkeypatch.setattr(shared_world, "_validate_layouts", lambda layouts, fixtures: None)
     monkeypatch.setattr(shared_world, "_prepare_candidate", prepare)
@@ -288,6 +290,7 @@ def cold_world(monkeypatch):
     env.run_reward = noop
     world.random = False
     world.task_config = {}
+    world._gpu = None
     world._fixtures = None
     world._closed = False
     world._usable = True

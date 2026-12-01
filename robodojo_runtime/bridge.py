@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 
 from robodojo_runtime import assets_root, source_root
+from robodojo_runtime.gpu_binding import GPUIdentity, bind_shared_gpu
 
 logger = logging.getLogger(__name__)
 JOINT_KEYS = (
@@ -307,7 +308,14 @@ def _training_observation(native, instruction):
 class NativeEnv:
     """Own one steppable scene and its Isaac application on the main thread."""
 
-    def __init__(self, task_config: dict, *, n_envs: int = 1, fast_shutdown: bool = False):
+    def __init__(
+        self,
+        task_config: dict,
+        *,
+        n_envs: int = 1,
+        fast_shutdown: bool = False,
+        gpu: GPUIdentity | None = None,
+    ):
         self._closed = False
         self.env = None
         self.app = None
@@ -330,48 +338,45 @@ class NativeEnv:
         self._terminated = False
         self._truncated = False
         self._last_obs = None
+        shared = task_config.get("shared_world", False)
+        device = task_config.get("device", "cuda:0")
+        cuda_device = task_config.get("cuda_device", 0)
+        if shared:
+            if device not in {"cuda", "cuda:0", "cpu"} or cuda_device != 0:
+                raise ValueError("shared_world requires local CUDA device 0")
+            self._gpu = bind_shared_gpu(gpu)
+
         from isaaclab.app import AppLauncher
 
-        if task_config.get("shared_world", False):
-            # Vulkan still sees physical ordinals when CUDA is restricted to a
-            # single device. Keep physics on CUDA's process-local ordinal.
-            class SingleGPUAppLauncher(AppLauncher):
-                def _resolve_device_settings(self, launcher_args):
-                    super()._resolve_device_settings(launcher_args)
-                    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-                    if visible.isdecimal():
-                        launcher_args["active_gpu"] = int(visible)
-
-            launcher = SingleGPUAppLauncher
-        else:
-            launcher = AppLauncher
-
         parser = argparse.ArgumentParser()
-        launcher.add_app_launcher_args(parser)
+        AppLauncher.add_app_launcher_args(parser)
         args = parser.parse_args([])
         args.headless = task_config.get("headless", True)
         args.enable_cameras = True
-        args.device = task_config.get("device", "cuda:0")
+        args.device = device
         args.kit_args = task_config.get("kit_args", "") + (
             " --enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
         )
         args.task = task_config["task_name"]
         args.env_cfg_type = task_config.get("env_cfg_type", "arx_x5")
         args.num_envs = n_envs
-        args.cuda_device = task_config.get("cuda_device", 0)
+        args.cuda_device = cuda_device
         args.save_dir = task_config.get("save_dir", os.getcwd())
-        if task_config.get("shared_world", False):
+        if shared:
+            args.kit_args += (
+                " --/renderer/activeGpu=0 --/renderer/gpuEnumeration/glInterop/enabled=false"
+            )
             args.multi_gpu = False
             args.fast_shutdown = fast_shutdown
-        self.app = launcher(args).app
+        self.app = AppLauncher(args).app
         try:
             # The source tree imports Isaac modules, so import it only after launch.
             from src.collect_client.collect_env import create_collect_env
 
             config = _build_env_cfg(args)
-            if task_config.get("shared_world", False) and config.sim.get("device", "cpu") != "cpu":
+            if shared and config.sim.get("device", "cpu") != "cpu":
                 raise ValueError("shared_world requires RoboDojo CPU PhysX")
-            kwargs = {"shared_world": True} if task_config.get("shared_world", False) else {}
+            kwargs = {"shared_world": True} if shared else {}
             self.env = create_collect_env(config, self.app, **kwargs)
             if self.env.num_envs != n_envs:
                 raise ValueError(f"Task limits the scene to {self.env.num_envs} of {n_envs} lanes")

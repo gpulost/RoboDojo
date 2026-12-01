@@ -88,12 +88,12 @@ def _export_state(env, lane):
     return bodies, robots, cameras
 
 
-def _candidate_worker(connection, config, layouts, seeds):
+def _candidate_worker(connection, config, layouts, seeds, gpu):
     native = None
     try:
         # This process owns only the candidate and has sent its result before
         # Kit's fast shutdown exits the process.
-        native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True)
+        native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu)
         _reset_validated(native.env, layouts, seeds)
         states = [
             (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
@@ -108,11 +108,11 @@ def _candidate_worker(connection, config, layouts, seeds):
             native.close(False)
 
 
-def _prepare_candidate(config, layouts, seeds):
+def _prepare_candidate(config, layouts, seeds, gpu):
     """Settle the requested episodes in a disposable stage before touching peers."""
     context = multiprocessing.get_context("spawn")
     parent, child = context.Pipe(duplex=False)
-    process = context.Process(target=_candidate_worker, args=(child, config, layouts, seeds))
+    process = context.Process(target=_candidate_worker, args=(child, config, layouts, seeds, gpu))
     try:
         process.start()
     except BaseException:
@@ -281,7 +281,7 @@ class SharedWorld(NativeEnv):
                 raise
             self._usable = True
         else:
-            states = _prepare_candidate(self.task_config, layouts, seeds)
+            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
             self._usable = False
             self._apply_reset(lanes, layouts, seeds, states)
             self._usable = True

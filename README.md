@@ -120,7 +120,11 @@ settles the requested layouts in a temporary Isaac process on the same GPU
 then installs the selected lane states without advancing shared physics.
 The live scene keeps a bounded pool of bottle assets per lane to preserve
 PhysX views across resets. The reset process adds transient GPU memory and
-startup time. Use a single Vulkan ICD and one visible CUDA GPU per application.
+startup time. Each shared worker requires Linux Landlock, the NVIDIA Vulkan ICD
+and one visible CUDA GPU. Set `CUDA_VISIBLE_DEVICES` to the allocator's single
+ordinal or full GPU UUID on a multi-GPU host. Inside the spawned workers the CUDA
+and Kit device indices are both 0. The reset process inherits the live worker's
+device-node restrictions and verifies that it resolved the same PCI device.
 Fixed layouts replay saved poses and random mode samples saved templates
 with fresh simulation seeds. Other tasks and robot configurations should
 use isolated slots.
