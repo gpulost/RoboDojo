@@ -245,6 +245,31 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         if self._default_angular_velocity is not None:
             self.set_angular_velocity(torch.tensor(self._default_angular_velocity))
 
+    def validate_reset_config(self, inst_config, usd_path):
+        """A pooled actor keeps its original USD, geometry and material properties."""
+        for field, current, requested in (
+            ("USD reference", self.usd_path, usd_path),
+            ("scale", tuple(self.scale), tuple(inst_config.get("scale", (1, 1, 1)))),
+            ("physics", self.physics_config, inst_config.get("physics", {})),
+            ("visual", self.visual_config, inst_config.get("visual", {})),
+            ("type", self.instance_config.get("type"), inst_config.get("type")),
+        ):
+            if current != requested:
+                raise ValueError(f"Shared reset cannot change {field} for pooled prim {self.prim_path}")
+
+    def rebind_saved_layout(self, inst_config):
+        """Refresh layout defaults for this prim while keeping its current physics state."""
+        self.instance_config = inst_config
+        self.visual_config = inst_config.get("visual", {})
+        self.physics_config = inst_config.get("physics", {})
+        self.default_pos = inst_config.get("default_pos", (0.0, 0.0, 0.0))
+        self.default_ori = inst_config.get("default_ori", (1.0, 0.0, 0.0, 0.0))
+        self.set_default_state(
+            position=np.asarray(self.default_pos, dtype=np.float32)
+            + np.asarray(self.env_origin, dtype=np.float32),
+            orientation=np.asarray(self.default_ori, dtype=np.float32),
+        )
+
     def park_for_reset(self):
         """Keep a pooled bottle away from active collision and camera space."""
         position = np.array(self.env_origin, dtype=np.float32)

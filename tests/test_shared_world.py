@@ -150,10 +150,80 @@ def test_reset_readback_accepts_equivalent_quaternion_sign(monkeypatch):
     shared_world._verify_state(None, 3, incoming)
 
 
-def test_failed_candidate_keeps_episode_bookkeeping(monkeypatch):
+@pytest.mark.parametrize("corruption", [None, "position", "velocity"])
+def test_reset_readback_uses_physx_root_for_selected_lane(corruption):
+    lane = 3
+    origins = np.array([[0, 0, 0], [0, 4, 0], [4, 0, 0], [4, 4, 0]])
+    position = np.array([0.2, -0.3, 0.4])
+    rotation = np.array([4, 1, 2, 3]) / np.sqrt(30)
+    velocity = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+    root = np.concatenate((position, rotation, velocity))
+    cached_root = np.zeros((4, 13))
+    cached_root[lane] = root
+    cached_root[lane, :3] += origins[lane]
+    raw_pose = np.zeros((4, 7))
+    raw_pose[lane] = np.concatenate((position + origins[lane], -rotation[[1, 2, 3, 0]]))
+    raw_velocity = np.zeros((4, 6))
+    raw_velocity[lane] = velocity
+    if corruption == "position":
+        raw_pose[lane, 0] += 0.5
+    elif corruption == "velocity":
+        raw_velocity[lane, 5] += 0.5
+
+    joint_buffer = np.arange(8, dtype=float).reshape(4, 2)
+    actor = SimpleNamespace(
+        data=SimpleNamespace(
+            root_state_w=cached_root,
+            joint_pos_target=joint_buffer + 2,
+            joint_vel_target=joint_buffer + 3,
+            joint_effort_target=joint_buffer + 4,
+        ),
+        root_physx_view=SimpleNamespace(
+            get_root_transforms=lambda: raw_pose,
+            get_root_velocities=lambda: raw_velocity,
+            get_dof_positions=lambda: joint_buffer,
+            get_dof_velocities=lambda: joint_buffer + 1,
+        ),
+    )
+    env = SimpleNamespace(
+        env_origins=origins,
+        scene_manager=SimpleNamespace(
+            layout_manager=SimpleNamespace(get_layout_records=lambda lane, kind: []),
+        ),
+        robot_manager=SimpleNamespace(robot_key=[actor]),
+        camera_manager=SimpleNamespace(cameras_xform=[[], [], [], []]),
+    )
+    expected = ({}, [(root, *(joint_buffer[lane] + i for i in range(5)))], [])
+
+    if corruption is None:
+        _, robots, _ = shared_world._export_state(env, lane)
+        np.testing.assert_allclose(robots[0][0], np.concatenate((position, -rotation, velocity)))
+        shared_world._verify_state(env, lane, expected)
+    else:
+        with pytest.raises(RuntimeError, match="Shared lane 3 diverged.*robot 0 component 0"):
+            shared_world._verify_state(env, lane, expected)
+
+
+@pytest.mark.parametrize("rejection", ["layout", "candidate"])
+def test_reset_preflight_failure_keeps_episode_bookkeeping(monkeypatch, rejection):
+    calls = []
+
+    def validate(lanes, layouts):
+        assert lanes == [3, 1]
+        assert layouts == [7, 5]
+        calls.append("layout")
+        if rejection == "layout":
+            raise ValueError("unsupported bottle scale")
+
+    def prepare(config, layouts, seeds):
+        assert layouts == seeds == [7, 5]
+        calls.append("candidate")
+        raise RuntimeError("UnStableError")
+
     scene = object.__new__(shared_world.SharedWorld)
     scene.env = SimpleNamespace(
         num_envs=4, sim=object(), seed_manager=SimpleNamespace(get_seed_scene_info=lambda seed: seed),
+        scene_manager=SimpleNamespace(validate_shared_rigid_layouts=validate),
     )
     scene._closed = False
     scene._usable = True
@@ -164,14 +234,114 @@ def test_failed_candidate_keeps_episode_bookkeeping(monkeypatch):
     scene.task_config = {}
     scene._fixtures = None
     monkeypatch.setattr(shared_world, "_validate_layouts", lambda layouts, fixtures: None)
-
-    def reject(config, layouts, seeds):
-        assert layouts == seeds == [7, 5]
-        raise RuntimeError("UnStableError")
-
-    monkeypatch.setattr(shared_world, "_prepare_candidate", reject)
-    with pytest.raises(RuntimeError, match="UnStableError"):
-        scene.reset([3, 1], [7, 5])
+    monkeypatch.setattr(shared_world, "_prepare_candidate", prepare)
+    if rejection == "layout":
+        with pytest.raises(ValueError, match="unsupported bottle scale"):
+            scene.reset([3, 1], [7, 5])
+        assert calls == ["layout"]
+    else:
+        with pytest.raises(RuntimeError, match="UnStableError"):
+            scene.reset([3, 1], [7, 5])
+        assert calls == ["layout", "candidate"]
     assert scene._usable
     assert scene._truncated == [True, False, False, True]
     assert scene._last_obs == [0, 1, 2, 3]
+
+
+@pytest.fixture
+def cold_world(monkeypatch):
+    monkeypatch.syspath_prepend(str(bridge.source_root()))
+
+    def noop(*args):
+        pass
+
+    class Task:
+        def reset(self, *, seed):
+            assert seed == [0, 3]
+            self.sim = object()
+            self.fixture_poses = ["offscreen", "offscreen"]
+
+    class Collect(Task):
+        pass
+
+    def layout(seed):
+        models = {0: (0, 2, 22, 25), 3: (5, 22, 25, 41)}[seed]
+        return {
+            "Rigid": {"bottle": [
+                {"label": f"bottle{i}", "category_idx": model} for i, model in enumerate(models)
+            ]},
+            "Geometry": {}, "Room": {}, "Table": {"static": True}, "Ground": {}, "Background": {},
+        }
+
+    world = object.__new__(shared_world.SharedWorld)
+    world.env = env = Collect()
+    env.num_envs = 2
+    env.sim = None
+    env.seed_manager = SimpleNamespace(get_seed_scene_info=layout)
+    env.traj_recorder = SimpleNamespace(reset_all=noop)
+    env.scene_manager = SimpleNamespace(
+        layout_manager=SimpleNamespace(set_saved_layout=noop), validate_shared_rigid_layouts=noop,
+    )
+    env.obs_manager = SimpleNamespace(reset=noop)
+    env.robot_manager = SimpleNamespace(set_origin_endpose=noop, set_robot_init_state=noop)
+    env.reward_manager = SimpleNamespace(init_state=noop)
+    env.run_reward = noop
+    world.random = False
+    world.task_config = {}
+    world._fixtures = None
+    world._closed = False
+    world._usable = True
+    world._initialized = [False, False]
+    world._terminated = [False, False]
+    world._truncated = [False, False]
+    world._last_obs = [None, None]
+    return world
+
+
+def test_cold_reset_before_saved_poses_failure_requires_recreation(cold_world, monkeypatch):
+    def fail_before_saved_poses():
+        raise RuntimeError("failed before applying saved poses")
+
+    cold_world.env.setup_scene = fail_before_saved_poses
+    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
+    monkeypatch.setattr(cold_world, "_apply_reset", lambda *args: None)
+
+    with pytest.raises(RuntimeError, match="failed before applying saved poses"):
+        cold_world.reset([1, 0], [3, 0])
+    assert cold_world.env.fixture_poses == ["offscreen", "offscreen"]
+    assert cold_world._initialized == [False, False]
+
+    with pytest.raises(RuntimeError, match="needs to be recreated"):
+        cold_world.reset([1, 0], [3, 0])
+    with pytest.raises(RuntimeError, match="needs to be recreated"):
+        cold_world.get_obs()
+    with pytest.raises(RuntimeError, match="needs to be recreated"):
+        cold_world.step(None)
+    assert cold_world._initialized == [False, False]
+
+
+@pytest.mark.parametrize("all_unstable", [False, True])
+def test_cold_reset_stability_rejection_allows_retry(cold_world, monkeypatch, all_unstable):
+    from utils.cluttered_generator import UnStableError
+
+    def check_saved_layout():
+        cold_world.env.fixture_poses = ["saved", "saved"]
+        if all_unstable:
+            raise UnStableError("All scene Unstable Error!")
+        cold_world.env.success[1] = False
+
+    cold_world.env.setup_scene = check_saved_layout
+    with pytest.raises(UnStableError):
+        cold_world.reset([1, 0], [3, 0])
+    assert cold_world._initialized == [False, False]
+    assert cold_world._fixtures["Table"] == {"static": True}
+
+    def apply_candidate(lanes, layouts, seeds, states):
+        assert lanes == [1, 0]
+        assert seeds == [3, 0]
+        assert cold_world.env.fixture_poses == ["saved", "saved"]
+
+    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
+    monkeypatch.setattr(cold_world, "_apply_reset", apply_candidate)
+    cold_world.reset([1, 0], [3, 0])
+    assert cold_world._initialized == [True, True]

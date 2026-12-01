@@ -148,7 +148,16 @@ class LayoutManager:
             "Ground": [ClutteredGenerator() for _ in range(self.num_envs)],
         }
 
-    def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True):
+    @staticmethod
+    def get_saved_object_usd_path(object_type, category, instance):
+        model_id = instance["category_idx"]
+        usd_type = "Clutter" if instance.get("type") == "cluttered" else object_type
+        usd_path = f"{OBJECTS_PATH}/{usd_type}/{category}/{model_id:05d}/object.usdz"
+        if not os.path.exists(usd_path):
+            usd_path = f"{OBJECTS_PATH}/{object_type}/{category}/{model_id:05d}/object.usd"
+        return usd_path
+
+    def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True, rigid_paths=None):
         if reseed:
             self._set_env_seed(env_idx)
         env_config = deepcopy(self.saved_layouts[env_idx])
@@ -163,18 +172,15 @@ class LayoutManager:
         else:
             self.clear_layout_state([env_idx])
         for key, value in env_config.items():
-            if key in ["Rigid", "Dynamic", "Geometry", "Articulation", "Garment", "Fluid"]:
+            if key in OBJECT_CONFIG_TYPES:
                 for cat, inst_list in value.items():
                     for inst in inst_list:
                         cat_idx = inst.get("category_idx", None)
-                        prim_path, inst_name = self._generate_object_paths(env_idx, cat, cat_idx, type=key.lower())
-                        if key in ["Rigid", "Dynamic", "Garment", "Articulation", "Geometry", "Fluid"]:
-                            if "type" in inst and inst["type"] == "cluttered":
-                                usd_path = f"{OBJECTS_PATH}/Clutter/{cat}/{cat_idx:05d}/object.usdz"
-                            else:
-                                usd_path = f"{OBJECTS_PATH}/{key}/{cat}/{cat_idx:05d}/object.usdz"
-                            if not os.path.exists(usd_path):
-                                usd_path = f"{OBJECTS_PATH}/{key}/{cat}/{cat_idx:05d}/object.usd"
+                        paths = rigid_paths.get((cat, cat_idx)) if key == "Rigid" and rigid_paths else None
+                        if paths is None:
+                            paths = self._generate_object_paths(env_idx, cat, cat_idx, type=key.lower())
+                        prim_path, inst_name = paths
+                        usd_path = self.get_saved_object_usd_path(key, cat, inst)
                         if "visual" in inst:
                             visual_cfg = inst.get("visual")
                             if isinstance(visual_cfg, DictConfig):

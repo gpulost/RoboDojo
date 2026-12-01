@@ -62,8 +62,13 @@ def _export_state(env, lane):
     for actor in env.robot_manager.robot_key:
         data = actor.data
         view = actor.root_physx_view
-        root = _as_numpy(data.root_state_w[lane])
-        root[:3] -= origin
+        pose = _as_numpy(view.get_root_transforms()[lane])
+        # IsaacLab's root state uses a wxyz link pose and world-frame COM velocity.
+        root = np.concatenate((
+            pose[:3] - origin,
+            pose[[6, 3, 4, 5]],
+            _as_numpy(view.get_root_velocities()[lane]),
+        ))
         robots.append((
             root,
             _as_numpy(view.get_dof_positions()[lane]),
@@ -238,7 +243,7 @@ class SharedWorld(NativeEnv):
 
     def _require_usable(self):
         if self._closed or not self._usable:
-            raise RuntimeError("RoboDojo shared world is closed or needs to be recreated after a failed restore")
+            raise RuntimeError("RoboDojo shared world is closed or needs to be recreated after a failed reset or step")
 
     def _require_initialized(self):
         self._require_usable()
@@ -258,13 +263,23 @@ class SharedWorld(NativeEnv):
             layout_ids = seeds
         layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
         fixtures = _validate_layouts(layouts, self._fixtures)
+        env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
 
         if env.sim is None and len(lanes) == env.num_envs:
             # The first full reset has no live peers and can settle in place.
+            from utils.cluttered_generator import UnStableError
+
             by_lane = dict(zip(lanes, zip(layouts, seeds)))
             ordered_layouts, ordered_seeds = zip(*(by_lane[i] for i in range(env.num_envs)))
             self._fixtures = fixtures
-            _reset_validated(env, ordered_layouts, list(ordered_seeds))
+            self._usable = False
+            try:
+                _reset_validated(env, ordered_layouts, list(ordered_seeds))
+            except UnStableError:
+                # Layout stability is checked after the saved fixture poses are applied.
+                self._usable = True
+                raise
+            self._usable = True
         else:
             states = _prepare_candidate(self.task_config, layouts, seeds)
             self._usable = False

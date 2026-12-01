@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 import random
 from typing import Any, Dict, List
@@ -193,14 +193,56 @@ class SceneManager:
             if self._tables[env_idx] is not None:
                 self._tables[env_idx].relocate_offscreen()
 
+    def _active_rigid_models(self, env_id):
+        return {
+            (obj.model_name, obj.model_id): obj
+            for obj in self._rigid_and_dynamic_objects[env_id].values()
+        }
+
+    def validate_shared_rigid_layouts(self, env_ids, layouts):
+        """Check saved bottle records before changing live objects or layout records."""
+        for env_id, layout in zip(env_ids, layouts, strict=True):
+            pool = self._shared_rigid_pool[env_id] | self._active_rigid_models(env_id)
+            for category, records in layout["Rigid"].items():
+                for record in records:
+                    model = record["category_idx"]
+                    name = f"{category} {model} in lane {env_id}"
+                    scale = record.get("scale", (1, 1, 1))
+                    if not isinstance(scale, Sequence) or tuple(scale) != (1, 1, 1):
+                        raise ValueError(f"Shared reset requires unit scale for {name}")
+                    physics = record.get("physics", {})
+                    if (
+                        type(model) is not int
+                        or record.get("type") not in (None, "rigid")
+                        or not isinstance(physics, Mapping)
+                        or physics.get("type", "rigid") != "rigid"
+                        or record.get("category", category) != category
+                    ):
+                        raise ValueError(f"Shared reset requires catalog rigid topology for {name}")
+                    usd_path = self.layout_manager.get_saved_object_usd_path("Rigid", category, record)
+                    reference = record.get("usd_path", usd_path)
+                    if not isinstance(reference, str) or resolve_path(reference) != usd_path:
+                        raise ValueError(f"Shared reset requires the catalog USD reference for {name}")
+                    obj = pool.get((category, model))
+                    if obj is not None:
+                        config = DictConfig(record)
+                        deep_resolve_paths(config)
+                        obj.validate_reset_config(config, usd_path)
+
     def reload_selected_rigid(self, env_ids, layouts):
         """Rebind selected bottles without deleting live PhysX actors."""
+        self.validate_shared_rigid_layouts(env_ids, layouts)
         for env_id, layout in zip(env_ids, layouts, strict=True):
+            objects = self._rigid_and_dynamic_objects[env_id]
+            pool = self._shared_rigid_pool[env_id]
+            active = self._active_rigid_models(env_id)
+            pool.update(active)
+            rigid_paths = {key: (obj.prim_path, obj.instance_name) for key, obj in pool.items()}
             self.layout_manager.set_saved_layout(env_id, layout)
             config_key = f"env{env_id}"
             has_fixtures = self._tables[env_id] is not None
             config = self.layout_manager.load_saved_layout(
-                env_id, rigid_only=has_fixtures, reseed=False,
+                env_id, rigid_only=has_fixtures, reseed=False, rigid_paths=rigid_paths,
             )
             if has_fixtures:
                 self.config[config_key]["Rigid"] = config["Rigid"]
@@ -218,10 +260,6 @@ class SceneManager:
                 for obj in self._geometry_objects[env_id].values():
                     obj.apply_saved_pose()
 
-            objects = self._rigid_and_dynamic_objects[env_id]
-            pool = self._shared_rigid_pool[env_id]
-            active = {(obj.model_name, obj.model_id): obj for obj in objects.values()}
-            pool.update(active)
             requested = {
                 (category, record["category_idx"])
                 for category, records in config["Rigid"].items()
@@ -230,7 +268,7 @@ class SceneManager:
             for key in active.keys() - requested:
                 active[key].park_for_reset()
             objects.clear()
-            for category, records in config["Rigid"].items():
+            for category, records in self.config[config_key]["Rigid"].items():
                 for record in records:
                     key = (category, record["category_idx"])
                     name = record["inst_name"]
@@ -239,6 +277,8 @@ class SceneManager:
                         pool[key] = objects[name]
                     else:
                         obj = pool[key]
+                        deep_resolve_paths(record)
+                        obj.rebind_saved_layout(record)
                         if key not in active:
                             obj.activate_for_reset()
                         objects[name] = obj
