@@ -132,8 +132,10 @@ Fixed layouts replay saved poses and random mode samples saved templates
 with fresh simulation seeds. Other tasks and robot configurations should
 use isolated slots.
 
-With `shared_world=True`, set `shared_world_camera_mode="per_camera"` to
-allocate a separate render product for each lane's head and wrist cameras.
+The public VectorEnv currently rejects `shared_world_camera_mode="per_camera"`:
+warm reset can leave pending pose synchronization that interferes with later
+physics updates. The experimental implementation allocates a separate render
+product for each lane's head and wrist cameras.
 The default shared-world camera mode is `"tiled"`. Both layouts expose RGB,
 depth, intrinsics and extrinsics in the same global lane order. Independent
 products reduce the observed tile-position RGB shifts. Differences in pixel

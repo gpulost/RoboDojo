@@ -669,7 +669,9 @@ class VectorEnv:
         shared_world = task_config.get("shared_world", False)
         if not isinstance(shared_world, bool):
             raise ValueError("shared_world must be a boolean")
-        _shared_world_camera_mode(task_config)
+        camera_mode = _shared_world_camera_mode(task_config)
+        if camera_mode == "per_camera":
+            raise RuntimeError("per_camera is disabled pending warm-reset physics validation")
         if shared_world:
             self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
             return

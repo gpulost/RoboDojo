@@ -64,6 +64,11 @@ def test_per_camera_mode_requires_shared_world():
         bridge.VectorEnv({"shared_world_camera_mode": "per_camera"}, 1, [0])
 
 
+def test_vector_rejects_per_camera_until_warm_reset_is_validated():
+    with pytest.raises(RuntimeError, match="per_camera is disabled"):
+        bridge.VectorEnv({"shared_world": True, "shared_world_camera_mode": "per_camera"}, 1, [0])
+
+
 def test_per_camera_products_belong_to_the_live_world_only(monkeypatch):
     config = {
         "task_name": "put_bottles_into_dustbin",
