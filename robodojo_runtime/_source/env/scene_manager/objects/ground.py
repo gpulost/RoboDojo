@@ -14,7 +14,7 @@ from isaacsim.core.utils.prims import (
 )
 from isaacsim.core.utils.stage import get_current_stage
 from isaacsim.core.utils.string import find_unique_string_name
-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
+from robodojo_runtime.mdl_material import create_verified_mdl, bind_verified_mdl
 import numpy as np
 from omegaconf import DictConfig
 import omni.kit.commands
@@ -427,13 +427,10 @@ class Ground:
         """
         mdl_file = material_config.get("mdl_file")
         if not mdl_file:
-            print("Warning: MDL material requires 'mdl_file'. Skipping.")
-            return
+            raise ValueError("MDL material requires 'mdl_file'")
         resolved_mdls = resolve_mdl_paths(mdl_file)
         if not resolved_mdls:
-            print(f"Warning: No .mdl files found at: {mdl_file}. Skipping.")
-            self._apply_color_material({"color": self.base_color})
-            return
+            raise FileNotFoundError(f"No .mdl files found at: {mdl_file}")
 
         mdl_path = resolved_mdls[0]
 
@@ -447,35 +444,14 @@ class Ground:
             initial_name=f"{looks_path}/mdl_material",
             is_unique_fn=lambda x: not is_prim_path_valid(x),
         )
-        # Use create_mdl_material to create the material (MDL material is already complete)
-        try:
-            # Create the MDL material
-            create_mdl_material(mdl_path, mdl_name, material_path)
-            self.current_material_path = material_path
-            self.current_visual_material = PreviewSurface(material_path)
-
-            # Bind material to the ground prim
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.prim_path,
-                material_path=material_path,
-                strength=UsdShade.Tokens.strongerThanDescendants,
-            )
-
-            children_prims = prims_utils.get_prim_children(self.geometry_prim.prim)
-            for prim in children_prims:
-                if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
-                    omni.kit.commands.execute(
-                        "BindMaterialCommand",
-                        prim_path=prim.GetPath(),
-                        material_path=material_path,
-                        strength=UsdShade.Tokens.strongerThanDescendants,
-                    )
-
-        except Exception as e:
-            print(f"Warning: Failed to apply MDL material: {e}")
-            # Fallback to color material
-            self._apply_color_material({"color": self.base_color})
+        # A requested MDL must bind successfully; do not silently change its appearance.
+        create_verified_mdl(mdl_path, mdl_name, material_path)
+        self.current_material_path = material_path
+        self.current_visual_material = PreviewSurface(material_path)
+        bind_verified_mdl(self.prim_path, material_path, UsdShade.Tokens.strongerThanDescendants)
+        for prim in prims_utils.get_prim_children(self.geometry_prim.prim):
+            if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
+                bind_verified_mdl(prim.GetPath(), material_path, UsdShade.Tokens.strongerThanDescendants)
 
     def _apply_color_material(self, material_config: dict):
         """Apply a color material to the ground using PreviewSurface.

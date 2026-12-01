@@ -14,7 +14,7 @@ from isaacsim.core.utils.prims import (
 )
 import isaacsim.core.utils.stage as stage_utils
 from isaacsim.core.utils.string import find_unique_string_name
-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
+from robodojo_runtime.mdl_material import create_verified_mdl, bind_verified_mdl
 import numpy as np
 import omni.kit.commands
 from omni.physx.scripts import physicsUtils
@@ -150,8 +150,7 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
         resolved_mdl_path = resolve_path(self.mdl_file_path)
 
         if not resolved_mdl_path:
-            print(f"Warning: MDL material path not found: {self.mdl_file_path}")
-            return
+            raise FileNotFoundError(f"MDL material path not found: {self.mdl_file_path}")
 
         if not self.mdl_name:
             mdl_name = os.path.splitext(os.path.basename(resolved_mdl_path))[0]
@@ -162,7 +161,7 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
             is_unique_fn=lambda x: not is_prim_path_valid(x),
         )
         self.materials_prim_path = material_path
-        create_mdl_material(resolved_mdl_path, mdl_name, self.materials_prim_path)
+        create_verified_mdl(resolved_mdl_path, mdl_name, self.materials_prim_path)
         self.apply_material()
 
         self._default_linear_velocity = [0.0, 0.0, 0.0]
@@ -219,27 +218,9 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
             mdl_name: Name of the material in the MDL file (optional)
         """
 
-        try:
-            # Bind material to the prim and its children
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.prim_path,
-                material_path=self.materials_prim_path,
-                strength=UsdShade.Tokens.strongerThanDescendants,
-            )
-
-            children_prims = prims_utils.get_prim_children(self.prim)
-            for prim in children_prims:
-                if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
-                    omni.kit.commands.execute(
-                        "BindMaterialCommand",
-                        prim_path=prim.GetPath(),
-                        material_path=self.materials_prim_path,
-                        strength=UsdShade.Tokens.strongerThanDescendants,
-                    )
-
-            self.visual_material_path = self.materials_prim_path
-            self.visual_material = PreviewSurface(self.materials_prim_path)
-
-        except Exception as e:
-            print(f"Warning: Failed to apply MDL material {self.materials_prim_path}: {e}")
+        bind_verified_mdl(self.prim_path, self.materials_prim_path, UsdShade.Tokens.strongerThanDescendants)
+        for prim in prims_utils.get_prim_children(self.prim):
+            if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
+                bind_verified_mdl(prim.GetPath(), self.materials_prim_path, UsdShade.Tokens.strongerThanDescendants)
+        self.visual_material_path = self.materials_prim_path
+        self.visual_material = PreviewSurface(self.materials_prim_path)
