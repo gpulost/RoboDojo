@@ -161,7 +161,7 @@ these defaults.
 | `startup` | 600 | Live worker initialization and readiness reply |
 | `call` | 120 | Ordinary RPCs such as `step`, `get_obs`, and `check_seeds` |
 | `reset` | 900 | Full reset RPC, including candidate preparation, cleanup, and live restore |
-| `candidate` | 600 | Candidate startup, settling, and snapshot transfer |
+| `candidate` | 600 | Total budget for candidate startup, settling, snapshot transfer, and any retry |
 | `close` | 15 | Close acknowledgement and, separately, graceful Kit exit |
 
 The RPC deadline applies to sending the request and receiving the complete
@@ -173,6 +173,9 @@ in `reset` for the candidate budget, candidate cleanup, and live restore when
 tuning for slower hosts. Once a complete snapshot arrives, the candidate has
 up to five seconds for graceful Kit exit. Forced cleanup uses a two-second
 termination grace followed by up to three seconds for kill and reaping.
+If a candidate exhausts its bounded camera-readiness attempts, the runtime
+reaps it and tries one fresh candidate with the same layouts and seeds within
+the remaining candidate budget. Other candidate errors are not retried.
 
 `VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
 Close during an active call cancels the call and reaps the worker tree.

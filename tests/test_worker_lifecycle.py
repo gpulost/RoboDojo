@@ -319,6 +319,17 @@ def _settle_candidate(env, layouts, seeds):
     if hanging:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     _record_process(directory / f"candidate-{seed}.pid", os.getpid())
+    mode = env.config.get("test_camera_retry")
+    if mode:
+        from robodojo_runtime.camera_readiness import CandidateCameraTimeout
+        previous = sorted(directory.glob("camera-attempt-*.pid"))
+        if previous:
+            _assert_reaped(_read_process(previous[-1]))
+        _record_process(directory / f"camera-attempt-{len(previous)}.pid", os.getpid())
+        if mode == "unrelated":
+            raise RuntimeError("Candidate camera was not ready after 20 attempts")
+        if mode == "always" or (mode == "once" and not previous):
+            raise CandidateCameraTimeout("test structured timeout")
     if hanging:
         _block()
     time.sleep(env.config.get("test_candidate_delay", 0))
@@ -434,6 +445,25 @@ def _slow_reset(directory):
     finally:
         env.close(False)
     _assert_reaped(_read_process(directory / "live.pid"))
+
+
+def _camera_retry(directory, mode):
+    config = _config(directory, test_camera_retry=mode, timeouts={"reset": 12, "candidate": 10})
+    env = _create(config)
+    try:
+        if mode == "once":
+            env.reset(env_idx=[1], env_seeds=[0, 7])
+            assert env.env_seeds == [0, 7]
+            assert env.get_obs() == [0, 7]
+            assert len(list(directory.glob("camera-attempt-*.pid"))) == 2
+        else:
+            with pytest.raises(RuntimeError, match="structured timeout" if mode == "always" else "not ready"):
+                env.reset(env_idx=[1], env_seeds=[0, 7])
+            assert env.env_seeds == [0, 0]
+            assert env.get_obs() == [0, 0]
+            assert len(list(directory.glob("camera-attempt-*.pid"))) == (2 if mode == "always" else 1)
+    finally:
+        env.close(False)
 
 
 def _candidate_timeout(directory):
@@ -629,6 +659,9 @@ def _cleanup_failed_scenario(directory):
         pytest.param(_call_timeout, ("partial_reply",), id="partial-reply-timeout"),
         pytest.param(_call_timeout, ("blocked_request",), id="blocked-request-timeout"),
         pytest.param(_slow_reset, (), id="slow-reset"),
+        pytest.param(_camera_retry, ("once",), id="camera-timeout-retry"),
+        pytest.param(_camera_retry, ("always",), id="camera-retry-exhausted"),
+        pytest.param(_camera_retry, ("unrelated",), id="camera-like-error-not-retried"),
         pytest.param(_candidate_timeout, (), id="candidate-timeout"),
         pytest.param(_reset_timeout, (), id="reset-timeout"),
         pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),

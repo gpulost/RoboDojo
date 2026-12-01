@@ -26,6 +26,7 @@ from robodojo_runtime.worker_lifecycle import (
     open_pidfd,
     shared_timeouts,
 )
+from robodojo_runtime.camera_readiness import CandidateCameraTimeout
 
 _FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
 _CAMERA_READY_TIMEOUT = 30
@@ -112,9 +113,11 @@ def _candidate_worker(connection, config, layouts, seeds, gpu):
             (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
             for lane in range(len(seeds))
         ]
-        connection.send((True, states))
+        connection.send(("ok", states))
+    except CandidateCameraTimeout:
+        connection.send(("camera_timeout", traceback.format_exc()))
     except Exception:
-        connection.send((False, traceback.format_exc()))
+        connection.send(("error", traceback.format_exc()))
     finally:
         connection.close()
         if native is not None:
@@ -135,6 +138,23 @@ def _start_candidate(sock, worker, parent_pid):
 def _prepare_candidate(config, layouts, seeds, gpu):
     """Settle the requested episodes in a disposable stage before touching peers."""
     deadline = time.monotonic() + shared_timeouts(config)["candidate"]
+    for attempt in range(2):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out preparing RoboDojo reset candidate")
+        status, result = _prepare_candidate_once(config, layouts, seeds, gpu, deadline)
+        if status == "ok":
+            return result
+        if status == "camera_timeout" and attempt == 0:
+            continue
+        if status == "camera_timeout":
+            raise CandidateCameraTimeout(result)
+        if status == "error":
+            raise RuntimeError(result)
+        raise RuntimeError(f"Unknown reset candidate status: {status!r}")
+
+
+def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
+    """Run and reap one candidate before returning any status to the caller."""
     context = multiprocessing.get_context("spawn")
     parent, child = socket.socketpair()
     with parent, child:
@@ -149,11 +169,9 @@ def _prepare_candidate(config, layouts, seeds, gpu):
             pidfd = open_pidfd(process.pid)
             connection = FramedSocket(parent)
             connection.send((config, layouts, seeds, gpu), deadline)
-            ok, result = connection.recv(deadline)
+            status, result = connection.recv(deadline)
             received = True
-            if not ok:
-                raise RuntimeError(result)
-            return result
+            return status, result
         except TimeoutError as error:
             raise TimeoutError("Timed out preparing RoboDojo reset candidate") from error
         except (EOFError, OSError) as error:

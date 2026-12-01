@@ -8,6 +8,20 @@ import pytest
 from robodojo_runtime import bridge, shared_world
 
 
+def test_camera_retry_respects_one_shared_candidate_deadline(monkeypatch):
+    ticks = iter([100.0, 100.0, 111.0])
+    monkeypatch.setattr(shared_world, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    calls = []
+    def once(config, layouts, seeds, gpu, deadline):
+        calls.append((layouts, seeds, deadline))
+        return "camera_timeout", "test"
+    monkeypatch.setattr(shared_world, "_prepare_candidate_once", once)
+    layouts, seeds = ["layout"], [42]
+    with pytest.raises(TimeoutError, match="Timed out preparing"):
+        shared_world._prepare_candidate({"shared_world_timeouts": {"candidate": 10}}, layouts, seeds, None)
+    assert calls == [(layouts, seeds, 110.0)]
+
+
 def test_shared_vector_routes_global_seeds_and_dictionary_actions(monkeypatch):
     events = []
 
@@ -91,7 +105,7 @@ def test_per_camera_products_belong_to_the_live_world_only(monkeypatch):
     assert calls == [
         (4, True, True),
         (2, True, False),
-        (True, [(0, "reset"), (1, "reset")]),
+        ("ok", [(0, "reset"), (1, "reset")]),
         "disconnect",
         "close",
     ]

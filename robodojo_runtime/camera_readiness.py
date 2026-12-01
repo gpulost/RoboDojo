@@ -6,6 +6,10 @@ import time
 _FULL_APERTURE = (0.0, 0.0, 1.0, 1.0)
 
 
+class CandidateCameraTimeout(RuntimeError):
+    """Candidate-only camera readiness budget was exhausted."""
+
+
 def restore_missing_full_aperture(settings, windows, *, target_present):
     """Repair absent RTX coordinates only after validating all USD render windows.
 
@@ -111,5 +115,5 @@ def retry_candidate_observation(read, render, not_ready, *, attempts=20, timeout
             return read()
         except not_ready as error:
             if attempt + 1 == attempts or time.monotonic() >= deadline:
-                raise RuntimeError(f"Candidate camera was not ready after {attempt + 1} attempts: {error}") from error
+                raise CandidateCameraTimeout(f"Candidate camera was not ready after {attempt + 1} attempts: {error}") from error
             render()
