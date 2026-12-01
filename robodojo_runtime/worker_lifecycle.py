@@ -305,10 +305,11 @@ def _supervise(control, sock, worker, n_envs):
 def finish_candidate(process, pidfd, *, received):
     """Reap the disposable process before accepting its snapshot or reporting failure."""
     if pidfd is None:  # Startup input has yet to reach the candidate.
-        _reap_gated_process(process)
-        return
+        return _reap_gated_process(process), False
     try:
+        forced = False
         if not wait([pidfd], timeout=_CANDIDATE_CLOSE if received else 0):
+            forced = True
             if received:
                 logger.warning(
                     "Terminating RoboDojo reset candidate %s after Kit close timeout", process.pid
@@ -316,7 +317,7 @@ def finish_candidate(process, pidfd, *, received):
             _signal_pidfd(pidfd, signal.SIGTERM)
             if not wait([pidfd], timeout=_TERMINATE_GRACE):
                 _signal_pidfd(pidfd, signal.SIGKILL)
-        _reap(process, pidfd, time.monotonic() + _KILL_GRACE)
+        return _reap(process, pidfd, time.monotonic() + _KILL_GRACE), forced
     finally:
         os.close(pidfd)
 

@@ -165,6 +165,7 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
         child.close()
         received = False
         pidfd = None
+        status = None
         try:
             pidfd = open_pidfd(process.pid)
             connection = FramedSocket(parent)
@@ -179,9 +180,13 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
         finally:
             parent.close()
             try:
-                finish_candidate(process, pidfd, received=received)
+                exitcode, forced = finish_candidate(process, pidfd, received=received)
+                if status == "camera_timeout" and (forced or exitcode != 0):
+                    raise RuntimeError(
+                        f"Camera-unready candidate did not close normally (exit={exitcode}, forced={forced})"
+                    )
             except Exception as error:
-                raise _CandidateCleanupError("Could not reap RoboDojo reset candidate") from error
+                raise _CandidateCleanupError("Could not safely clean up RoboDojo reset candidate") from error
 
 
 def _restore_state(env, lane, state):
@@ -428,10 +433,14 @@ class SharedWorld(NativeEnv):
         if not lanes:
             return
         env = self.env
+        pending_rngs = {}
         if self.random:
             inventory_size = len(env.seed_manager.seed_info)
-            layout_ids = [self._layout_rngs[lane].randrange(inventory_size) for lane in lanes]
-            seeds = [self._layout_rngs[lane].randrange(1_000_000_000) for lane in lanes]
+            for lane in lanes:
+                pending_rngs[lane] = random.Random()
+                pending_rngs[lane].setstate(self._layout_rngs[lane].getstate())
+            layout_ids = [pending_rngs[lane].randrange(inventory_size) for lane in lanes]
+            seeds = [pending_rngs[lane].randrange(1_000_000_000) for lane in lanes]
         else:
             layout_ids = seeds
         layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
@@ -447,6 +456,8 @@ class SharedWorld(NativeEnv):
             raise
         self._usable = False
         self._apply_reset(lanes, layouts, seeds, states)
+        for lane, rng in pending_rngs.items():
+            self._layout_rngs[lane].setstate(rng.getstate())
         self._usable = True
         self._fixtures = fixtures
         for lane in lanes:

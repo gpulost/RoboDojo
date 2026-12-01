@@ -17,6 +17,7 @@
 import ctypes
 import multiprocessing
 import os
+import random
 import signal
 import socket
 import struct
@@ -262,7 +263,9 @@ class _CpuWorld(shared_world.SharedWorld):
             signal.signal(signal.SIGTERM, record_termination)
 
         self.task_config = config
-        self.random = self._closed = False
+        self.random = config.get("test_random", False)
+        self._closed = False
+        self._layout_rngs = [random.Random(1000 + lane) for lane in range(n_envs)]
         self._usable = True
         self._fixtures = self._gpu = None
         self._initialized = [True] * n_envs
@@ -273,7 +276,7 @@ class _CpuWorld(shared_world.SharedWorld):
         self.env = SimpleNamespace(
             sim=object(),
             num_envs=n_envs,
-            seed_manager=SimpleNamespace(get_seed_scene_info=_layout),
+            seed_manager=SimpleNamespace(get_seed_scene_info=_layout, seed_info=list(range(10))),
             scene_manager=SimpleNamespace(validate_shared_rigid_layouts=lambda *_: None),
         )
 
@@ -292,10 +295,17 @@ class _CpuWorld(shared_world.SharedWorld):
             self.observations[lane] = seed
 
     def get_obs(self):
+        self._require_usable()
         if self.hang == "call":
             (self.directory / "call-started").touch()
             _block()
         return self.observations
+
+    def rng_snapshot(self):
+        return [rng.getstate() for rng in self._layout_rngs]
+
+    def set_retry_mode(self, mode):
+        self.task_config["test_camera_retry"] = mode
 
     def close(self, clear_cache):
         if self.hang == "close":
@@ -309,7 +319,8 @@ class _CpuCandidate:
         self.env = SimpleNamespace(config=config, obs_manager=SimpleNamespace())
 
     def close(self, clear_cache):
-        pass
+        if self.env.config.get("test_camera_retry") == "close_error":
+            raise ValueError("injected candidate close failure")
 
 
 def _settle_candidate(env, layouts, seeds):
@@ -328,7 +339,7 @@ def _settle_candidate(env, layouts, seeds):
         _record_process(directory / f"camera-attempt-{len(previous)}.pid", os.getpid())
         if mode == "unrelated":
             raise RuntimeError("Candidate camera was not ready after 20 attempts")
-        if mode == "always" or (mode == "once" and not previous):
+        if mode in ("always", "close_error") or (mode == "once" and not previous):
             raise CandidateCameraTimeout("test structured timeout")
     if hanging:
         _block()
@@ -462,6 +473,40 @@ def _camera_retry(directory, mode):
             assert env.env_seeds == [0, 0]
             assert env.get_obs() == [0, 0]
             assert len(list(directory.glob("camera-attempt-*.pid"))) == (2 if mode == "always" else 1)
+    finally:
+        env.close(False)
+
+
+def _random_camera_failure_is_transactional(directory):
+    config = _config(directory, test_random=True, test_camera_retry="always", timeouts={"reset": 12, "candidate": 10})
+    env = _create(config)
+    try:
+        before = env._shared.call("rng_snapshot")
+        with pytest.raises(RuntimeError, match="structured timeout"):
+            env.reset(env_idx=[1], env_seeds=[0, 7])
+        assert env._shared.call("rng_snapshot") == before
+        assert env.get_obs() == [0, 0]
+        expected = random.Random()
+        expected.setstate(before[1])
+        expected.randrange(10)
+        selected_seed = expected.randrange(1_000_000_000)
+        env._shared.call("set_retry_mode", "success")
+        env.reset(env_idx=[1], env_seeds=[0, 7])
+        after = env._shared.call("rng_snapshot")
+        assert after[0] == before[0] and after[1] == expected.getstate()
+        assert env.get_obs() == [0, selected_seed]
+    finally:
+        env.close(False)
+
+
+def _camera_timeout_with_close_error(directory):
+    env = _create(_config(directory, test_camera_retry="close_error", timeouts={"reset": 12, "candidate": 10}))
+    try:
+        with pytest.raises(RuntimeError, match="Could not safely clean up RoboDojo reset candidate"):
+            env.reset(env_idx=[1], env_seeds=[0, 7])
+        assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
+        with pytest.raises(RuntimeError, match="needs to be recreated"):
+            env.get_obs()
     finally:
         env.close(False)
 
@@ -662,6 +707,8 @@ def _cleanup_failed_scenario(directory):
         pytest.param(_camera_retry, ("once",), id="camera-timeout-retry"),
         pytest.param(_camera_retry, ("always",), id="camera-retry-exhausted"),
         pytest.param(_camera_retry, ("unrelated",), id="camera-like-error-not-retried"),
+        pytest.param(_random_camera_failure_is_transactional, (), id="random-camera-failure-transaction"),
+        pytest.param(_camera_timeout_with_close_error, (), id="camera-timeout-close-error"),
         pytest.param(_candidate_timeout, (), id="candidate-timeout"),
         pytest.param(_reset_timeout, (), id="reset-timeout"),
         pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),
