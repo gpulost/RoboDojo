@@ -341,6 +341,7 @@ class CameraView(XFormPrim):
         data = read_replicator_annotator(
             self._annotators[spec["name"]].get_data, device=output_device,
             camera=self.prim_paths, annotator=annotator_type, not_ready=CameraNotReady,
+            product_path=getattr(self, "_render_product_path", None),
         )
         # check whether returned data is a dict (used for segmentation)
         if isinstance(data, dict):
