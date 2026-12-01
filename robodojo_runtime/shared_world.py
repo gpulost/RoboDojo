@@ -181,12 +181,15 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
             parent.close()
             try:
                 exitcode, forced = finish_candidate(process, pidfd, received=received)
-                if status == "camera_timeout" and (forced or exitcode != 0):
+                if received and (forced or exitcode != 0):
                     raise RuntimeError(
-                        f"Camera-unready candidate did not close normally (exit={exitcode}, forced={forced})"
+                        f"Candidate did not close normally (exit={exitcode}, forced={forced})"
                     )
             except Exception as error:
-                raise _CandidateCleanupError("Could not safely clean up RoboDojo reset candidate") from error
+                detail = f"; original candidate failure:\n{result}" if status in ("error", "camera_timeout") else ""
+                raise _CandidateCleanupError(
+                    f"Could not safely clean up RoboDojo reset candidate{detail}"
+                ) from error
 
 
 def _restore_state(env, lane, state):

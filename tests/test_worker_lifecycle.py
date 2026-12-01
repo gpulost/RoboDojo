@@ -319,7 +319,7 @@ class _CpuCandidate:
         self.env = SimpleNamespace(config=config, obs_manager=SimpleNamespace())
 
     def close(self, clear_cache):
-        if self.env.config.get("test_camera_retry") == "close_error":
+        if self.env.config.get("test_camera_retry") in ("close_error", "success_close_error", "ordinary_close_error"):
             raise ValueError("injected candidate close failure")
 
 
@@ -339,6 +339,8 @@ def _settle_candidate(env, layouts, seeds):
         _record_process(directory / f"camera-attempt-{len(previous)}.pid", os.getpid())
         if mode == "unrelated":
             raise RuntimeError("Candidate camera was not ready after 20 attempts")
+        if mode == "ordinary_close_error":
+            raise ValueError("original candidate failure")
         if mode in ("always", "close_error") or (mode == "once" and not previous):
             raise CandidateCameraTimeout("test structured timeout")
     if hanging:
@@ -499,11 +501,15 @@ def _random_camera_failure_is_transactional(directory):
         env.close(False)
 
 
-def _camera_timeout_with_close_error(directory):
-    env = _create(_config(directory, test_camera_retry="close_error", timeouts={"reset": 12, "candidate": 10}))
+def _candidate_with_close_error(directory, mode):
+    env = _create(_config(directory, test_camera_retry=mode, timeouts={"reset": 12, "candidate": 10}))
     try:
-        with pytest.raises(RuntimeError, match="Could not safely clean up RoboDojo reset candidate"):
+        with pytest.raises(RuntimeError, match="Could not safely clean up RoboDojo reset candidate") as exc:
             env.reset(env_idx=[1], env_seeds=[0, 7])
+        if mode == "ordinary_close_error":
+            assert "original candidate failure" in str(exc.value)
+        if mode == "close_error":
+            assert "test structured timeout" in str(exc.value)
         assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
         with pytest.raises(RuntimeError, match="needs to be recreated"):
             env.get_obs()
@@ -708,7 +714,9 @@ def _cleanup_failed_scenario(directory):
         pytest.param(_camera_retry, ("always",), id="camera-retry-exhausted"),
         pytest.param(_camera_retry, ("unrelated",), id="camera-like-error-not-retried"),
         pytest.param(_random_camera_failure_is_transactional, (), id="random-camera-failure-transaction"),
-        pytest.param(_camera_timeout_with_close_error, (), id="camera-timeout-close-error"),
+        pytest.param(_candidate_with_close_error, ("close_error",), id="camera-timeout-close-error"),
+        pytest.param(_candidate_with_close_error, ("success_close_error",), id="success-close-error"),
+        pytest.param(_candidate_with_close_error, ("ordinary_close_error",), id="ordinary-error-and-close-error"),
         pytest.param(_candidate_timeout, (), id="candidate-timeout"),
         pytest.param(_reset_timeout, (), id="reset-timeout"),
         pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),
