@@ -198,8 +198,10 @@ def create_collect_env(config, app, **kwargs):
             self.obs_manager.initialize(self)
 
         # ---------------- stepping ----------------
-        def step(self, env_idx_list, decimation=1):
-            meta_control_list = self.robot_manager.control_manager.pop(env_idx_list)
+        def step(self, env_idx_list, decimation=1, *, preserve_unselected=False):
+            meta_control_list = self.robot_manager.control_manager.pop(
+                env_idx_list, clear_unselected=not preserve_unselected
+            )
             for _ in range(decimation):
                 super().step(meta_control_list=meta_control_list)
                 self.sim_step(render=False)
@@ -215,6 +217,33 @@ def create_collect_env(config, app, **kwargs):
             while self.robot_manager.control_manager.get_empty([env_idx]) != [env_idx]:
                 self.step([env_idx])
             self.reward_manager.step([env_idx])
+
+        def apply_targets(self, control_infos: list[dict], env_idx_list: list[int]):
+            """Advance selected lane controls together without clearing peer queues."""
+            if len(control_infos) != len(env_idx_list):
+                raise ValueError("one control is required for each lane")
+            if len(set(env_idx_list)) != len(env_idx_list) or any(
+                idx < 0 or idx >= self.num_envs for idx in env_idx_list
+            ):
+                raise IndexError("invalid or duplicate lane index")
+            if not env_idx_list:
+                return
+            manager = self.robot_manager.control_manager
+            if set(manager.get_empty(env_idx_list, clear_unselected=False)) != set(env_idx_list):
+                raise RuntimeError("selected control queues must be empty")
+            sequences = [
+                _expand_control_info(self, control, idx)
+                for control, idx in zip(control_infos, env_idx_list)
+            ]
+            manager.push(env_idx_list, sequences)
+            active = list(env_idx_list)
+            while active:
+                self.step(active, preserve_unselected=True)
+                empty = set(manager.get_empty(active, clear_unselected=False))
+                finished = [idx for idx in active if idx in empty]
+                if finished:
+                    self.reward_manager.step(finished)
+                active = [idx for idx in active if idx not in empty]
 
         # ---------------- collection ----------------
         def run_control_seq(self, seq, frame_callback=None):

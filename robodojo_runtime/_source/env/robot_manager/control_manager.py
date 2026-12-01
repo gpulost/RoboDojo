@@ -93,15 +93,15 @@ class ControlManager:  # Control sequences for all environments
                 meta_ctrl_dict[key] = self.prev_control[env_idx][key]
         return MetaControl(meta_ctrl_dict)
 
-    def get_empty(self, env_idx_list=None):
+    def get_empty(self, env_idx_list=None, *, clear_unselected=True):
         if env_idx_list is None:
             env_idx_list = list(range(self.num_envs))
         result = []
         for i in range(self.num_envs):
-            if i not in env_idx_list:
+            if i not in env_idx_list and clear_unselected:
                 while not self.control_queue[i].is_empty():
                     self.control_queue[i].pop()
-            else:
+            elif i in env_idx_list:
                 if self.control_queue[i].is_empty():
                     result.append(i)
         return result
@@ -114,10 +114,10 @@ class ControlManager:  # Control sequences for all environments
             idx = env_idx_list[i_th]
             self.control_queue[idx].push(control_queue_list[i_th])
 
-    def pop(self, env_idx_list=None):
+    def pop(self, env_idx_list=None, *, clear_unselected=True):
         if env_idx_list is None:
             env_idx_list = list(range(self.num_envs))
-        empty_queue_list = self.get_empty(env_idx_list)
+        empty_queue_list = self.get_empty(env_idx_list, clear_unselected=clear_unselected)
         assert len(empty_queue_list) == 0, f"[ERROR] Empty Control Queue: {empty_queue_list}"
         res = []
         for env_idx in range(self.num_envs):
