@@ -277,10 +277,12 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         self.set_world_pose(position=position)
         self._apply_default_velocities()
         self._rigid_prim_view.disable_gravities()
+        self._rigid_prim_view.disable_rigid_body_physics()
         UsdGeom.Imageable(self.stage.GetPrimAtPath(self.prim_path)).MakeInvisible()
 
     def activate_for_reset(self):
         """Restore pooled bottle visibility and gravity before state restore."""
+        self._rigid_prim_view.enable_rigid_body_physics()
         self._rigid_prim_view.enable_gravities()
         if self.visible:
             UsdGeom.Imageable(self.stage.GetPrimAtPath(self.prim_path)).MakeVisible()

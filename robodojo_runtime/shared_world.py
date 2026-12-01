@@ -343,12 +343,34 @@ def _validate_layouts(layouts, existing_fixtures):
     return existing_fixtures
 
 
+def _prepare_shared_catalog(env, fixtures):
+    """Validate the full fixed pool before touching the live World or candidate."""
+    inventory = [env.seed_manager.get_seed_scene_info(index) for index in env.seed_manager.seed_info]
+    _validate_layouts(inventory, fixtures)
+    env.scene_manager.validate_shared_rigid_layouts([0] * len(inventory), inventory)
+    representatives = {}
+    signatures = {}
+    for layout in inventory:
+        for record in layout["Rigid"]["bottle"]:
+            model = record["category_idx"]
+            signature = tuple(deepcopy(record.get(key)) for key in ("type", "scale", "physics", "visual"))
+            if model in signatures and signatures[model] != signature:
+                raise ValueError(f"Shared bottle model {model} has inconsistent catalog properties")
+            signatures[model] = signature
+            representatives.setdefault(model, record)
+    if set(representatives) != _BOTTLE_MODELS:
+        raise ValueError("Shared bottle catalog is incomplete")
+    return representatives
+
+
 class SharedWorld(NativeEnv):
     """Batch one control frame at a time and latch terminal lane observations."""
 
     def __init__(self, config, n_envs, *, fast_shutdown=False):
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac shared world must run on the main thread")
+        if not config.get("headless", True):
+            raise ValueError("shared_world requires headless mode because idle shapes remain visible to scene queries")
         if (
             config["task_name"] != "put_bottles_into_dustbin"
             or config.get("env_cfg_type", "arx_x5") != "arx_x5"
@@ -392,32 +414,18 @@ class SharedWorld(NativeEnv):
         layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
         fixtures = _validate_layouts(layouts, self._fixtures)
         env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
+        if env.sim is None:
+            self._catalog = _prepare_shared_catalog(env, fixtures)
 
-        if env.sim is None and len(lanes) == env.num_envs:
-            # The first full reset has no live peers and can settle in place.
-            from utils.cluttered_generator import UnStableError
-
-            by_lane = dict(zip(lanes, zip(layouts, seeds)))
-            ordered_layouts, ordered_seeds = zip(*(by_lane[i] for i in range(env.num_envs)))
-            self._fixtures = fixtures
+        try:
+            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
+        except _CandidateCleanupError:
             self._usable = False
-            try:
-                _reset_validated(env, ordered_layouts, list(ordered_seeds))
-            except UnStableError:
-                # Layout stability is checked after the saved fixture poses are applied.
-                self._usable = True
-                raise
-            self._usable = True
-        else:
-            try:
-                states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
-            except _CandidateCleanupError:
-                self._usable = False
-                raise
-            self._usable = False
-            self._apply_reset(lanes, layouts, seeds, states)
-            self._usable = True
-            self._fixtures = fixtures
+            raise
+        self._usable = False
+        self._apply_reset(lanes, layouts, seeds, states)
+        self._usable = True
+        self._fixtures = fixtures
         for lane in lanes:
             self._initialized[lane] = True
             self._terminated[lane] = False
@@ -435,14 +443,28 @@ class SharedWorld(NativeEnv):
         env.robot_manager.update_env_seeds(all_seeds)
         env.camera_manager.update_env_seeds(all_seeds)
         if env.sim is None:
+            # Every lane and model must exist before the first physics play.
+            representatives = self._catalog
+            for lane in range(env.num_envs):
+                pooled = deepcopy(layouts[0])
+                rows = []
+                for model, record in sorted(representatives.items()):
+                    record = deepcopy(record)
+                    record["label"] = f"pool{model}"
+                    record["default_pos"] = [0., 0., 1000. + model * 10.]
+                    rows.append(record)
+                pooled["Rigid"]["bottle"] = rows
+                scene.layout_manager.set_saved_layout(lane, pooled)
+            scene._shared_preallocate = True
             env.launch_sim(env.config)
+            if env.sim.sim.cfg.enable_scene_query_support:
+                raise RuntimeError("shared_world requires scene query support to be disabled")
+            scene.initialize_shared_pool()
             env.robot_manager.reset()
             env.capture_manager.reset()
             scene.setup_scene = False
 
         scene.reload_selected_rigid(lanes, layouts)
-        if self._fixtures is None:
-            scene._setup_background()
         for lane, (state, instruction), seed in zip(lanes, states, seeds, strict=True):
             _restore_state(env, lane, state)
             env.obs_manager.instruction[lane] = instruction

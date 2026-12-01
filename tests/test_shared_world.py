@@ -382,6 +382,7 @@ def test_reset_preflight_failure_keeps_episode_bookkeeping(monkeypatch, rejectio
 
 @pytest.fixture
 def cold_world(monkeypatch):
+    monkeypatch.setattr(shared_world, "_prepare_shared_catalog", lambda *args: {})
     monkeypatch.syspath_prepend(str(bridge.source_root()))
 
     def noop(*args):
@@ -431,53 +432,34 @@ def cold_world(monkeypatch):
     return world
 
 
-def test_cold_reset_before_saved_poses_failure_requires_recreation(cold_world, monkeypatch):
-    def fail_before_saved_poses():
-        raise RuntimeError("failed before applying saved poses")
+def test_cold_reset_apply_failure_requires_recreation(cold_world, monkeypatch):
+    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
 
-    cold_world.env.setup_scene = fail_before_saved_poses
+    def fail(*args):
+        raise RuntimeError("failed while applying candidate")
+
+    monkeypatch.setattr(cold_world, "_apply_reset", fail)
+    with pytest.raises(RuntimeError, match="failed while applying candidate"):
+        cold_world.reset([1, 0], [3, 0])
+    assert cold_world._initialized == [False, False]
+    with pytest.raises(RuntimeError, match="needs to be recreated"):
+        cold_world.reset([1, 0], [3, 0])
+
+
+def test_cold_candidate_failure_allows_retry(cold_world, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("candidate unstable")
+
+    monkeypatch.setattr(shared_world, "_prepare_candidate", fail)
+    with pytest.raises(RuntimeError, match="candidate unstable"):
+        cold_world.reset([1, 0], [3, 0])
+    assert cold_world._initialized == [False, False]
+    assert cold_world._fixtures is None
     monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
     monkeypatch.setattr(cold_world, "_apply_reset", lambda *args: None)
-
-    with pytest.raises(RuntimeError, match="failed before applying saved poses"):
-        cold_world.reset([1, 0], [3, 0])
-    assert cold_world.env.fixture_poses == ["offscreen", "offscreen"]
-    assert cold_world._initialized == [False, False]
-
-    with pytest.raises(RuntimeError, match="needs to be recreated"):
-        cold_world.reset([1, 0], [3, 0])
-    with pytest.raises(RuntimeError, match="needs to be recreated"):
-        cold_world.get_obs()
-    with pytest.raises(RuntimeError, match="needs to be recreated"):
-        cold_world.step(None)
-    assert cold_world._initialized == [False, False]
-
-
-@pytest.mark.parametrize("all_unstable", [False, True])
-def test_cold_reset_stability_rejection_allows_retry(cold_world, monkeypatch, all_unstable):
-    from utils.cluttered_generator import UnStableError
-
-    def check_saved_layout():
-        cold_world.env.fixture_poses = ["saved", "saved"]
-        if all_unstable:
-            raise UnStableError("All scene Unstable Error!")
-        cold_world.env.success[1] = False
-
-    cold_world.env.setup_scene = check_saved_layout
-    with pytest.raises(UnStableError):
-        cold_world.reset([1, 0], [3, 0])
-    assert cold_world._initialized == [False, False]
-    assert cold_world._fixtures["Table"] == {"static": True}
-
-    def apply_candidate(lanes, layouts, seeds, states):
-        assert lanes == [1, 0]
-        assert seeds == [3, 0]
-        assert cold_world.env.fixture_poses == ["saved", "saved"]
-
-    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
-    monkeypatch.setattr(cold_world, "_apply_reset", apply_candidate)
     cold_world.reset([1, 0], [3, 0])
     assert cold_world._initialized == [True, True]
+
 
 def test_camera_retry_only_renders_without_advancing_physics(monkeypatch):
     import sys
@@ -645,3 +627,31 @@ def test_publish_selected_rigid_preserves_velocity_and_does_not_touch_peers(monk
     assert calls == [("selected", "position", "orientation", True)]
     assert (selected.linear.value, selected.angular.value) == (3, 4)
     assert (peer.linear.value, peer.angular.value) == (3, 4)
+
+
+def test_catalog_rejects_unselected_model_change_before_live_work(monkeypatch):
+    from copy import deepcopy
+
+    fixtures = {"Geometry": {}, "Room": {}, "Table": {"static": True}, "Ground": {}, "Background": {}}
+    def layout(models):
+        return {**deepcopy(fixtures), "Rigid": {"bottle": [
+            {"label": f"bottle{i}", "category_idx": model, "scale": [1, 1, 1],
+             "physics": {"mass": 0.1}, "visual": {}}
+            for i, model in enumerate(models)
+        ]}}
+    inventory = [layout([0, 2, 5, 22]), layout([25, 41, 50, 55]), layout([0, 2, 59, 60])]
+    calls = []
+    scene = SimpleNamespace(validate_shared_rigid_layouts=lambda lanes, rows: calls.append((lanes, rows)))
+    env = SimpleNamespace(scene_manager=scene, seed_manager=SimpleNamespace(
+        seed_info=dict(enumerate(inventory)), get_seed_scene_info=inventory.__getitem__))
+    result = shared_world._prepare_shared_catalog(env, fixtures)
+    assert set(result) == shared_world._BOTTLE_MODELS
+    assert len(calls) == 1 and len(calls[0][1]) == 3
+    inventory[2]["Rigid"]["bottle"][0]["physics"]["mass"] = 0.2
+    with pytest.raises(ValueError, match="model 0.*inconsistent catalog"):
+        shared_world._prepare_shared_catalog(env, fixtures)
+
+
+def test_shared_pool_rejects_gui_before_launch():
+    with pytest.raises(ValueError, match="requires headless mode.*scene queries"):
+        shared_world.SharedWorld({"headless": False}, 4)

@@ -68,6 +68,8 @@ class TaskEnv(BaseEnv):
 
     def _post_setup_scene(self, sim):
         self.scene_manager.initialize(sim)
+        if getattr(self.scene_manager, "_shared_preallocate", False):
+            self.scene_manager.preallocate_before_play()
         super()._post_setup_scene(sim)
         self.camera_manager.initialize(sim)
         self.capture_manager.initialize(sim)

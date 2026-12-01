@@ -67,6 +67,8 @@ def scene(monkeypatch, tmp_path):
             self._rigid_prim_view = SimpleNamespace(
                 disable_gravities=lambda: setattr(self, "gravity", False),
                 enable_gravities=lambda: setattr(self, "gravity", True),
+                disable_rigid_body_physics=lambda: setattr(self, "simulation", False),
+                enable_rigid_body_physics=lambda: setattr(self, "simulation", True),
             )
             self.gravity = True
             self.set_world_pose(np.add(translation, self.env_origin), orientation)
@@ -230,3 +232,109 @@ def test_unsupported_rigid_change_preserves_all_layout_records(scene, lane, chan
     assert scene.layout_manager.saved_layouts[0] is layout0
     assert scene.layout_manager.saved_layouts[3] is layout3
     assert scene.layout_manager.get_layout_records(3, "Rigid") == records
+
+
+def test_missing_preallocated_model_rejects_before_mutation(scene, monkeypatch):
+    original = bottle_layout([41, 60, 25, 22], 0)
+    requested = bottle_layout([5, 22, 50, 25], 1)
+    spawn_cold_bottles(scene, 3, original)
+    scene._shared_preallocate = True
+    records = list(scene.layout_manager.get_layout_records(3, "Rigid"))
+    objects = dict(scene._rigid_and_dynamic_objects[3])
+    def unexpected_spawn(*args, **kwargs):
+        raise AssertionError("live spawn attempted")
+    monkeypatch.setattr(scene, "spawn_category_objects", unexpected_spawn)
+    with pytest.raises(RuntimeError, match="Missing preallocated shared rigid"):
+        scene.reload_selected_rigid([3], [requested])
+    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
+    assert scene._rigid_and_dynamic_objects[3] == objects
+
+
+def test_initialize_fixed_pool_disables_every_body(scene):
+    events = []
+    for lane in range(4):
+        rows = [{"inst_name": str(model), "label": f"pool{model}"} for model in range(10)]
+        scene.layout_manager.saved_layouts[lane] = {"Rigid": {"bottle": list(rows)}}
+        scene.config[f"env{lane}"] = {"Rigid": {"bottle": list(rows)}}
+        geometry = scene.layout_manager.object_records_by_type["Geometry"]
+        geometry.add_instance(lane, {"inst_name": "bin"}, {"fixture": True})
+        scene.layout_manager.instance_type_by_env[lane]["bin"] = "geometry"
+        for model in range(10):
+            obj = SimpleNamespace(
+                model_name="bottle", model_id=model,
+                initialize=lambda lane=lane, model=model: events.append(("initialize", lane, model)),
+                park_for_reset=lambda lane=lane, model=model: events.append(("park", lane, model)),
+            )
+            name = str(model)
+            scene._rigid_and_dynamic_objects[lane][name] = obj
+            records = scene.layout_manager.object_records_by_type["Rigid"]
+            records.add_instance(lane, {"inst_name": name, "label": f"pool{model}"}, {})
+            scene.layout_manager.instance_type_by_env[lane][name] = "rigid"
+            scene.pending_initialization.append(obj)
+    scene.initialize_shared_pool()
+    assert len(events) == 80
+    assert sum(event[0] == "initialize" for event in events) == 40
+    assert sum(event[0] == "park" for event in events) == 40
+    assert not scene.pending_initialization
+    assert all(len(pool) == 10 for pool in scene._shared_rigid_pool)
+    assert all(not objects for objects in scene._rigid_and_dynamic_objects)
+    assert all(not scene.layout_manager.get_layout_records(lane, "Rigid") for lane in range(4))
+    assert all(scene.layout_manager.instance_type_by_env[lane] == {"bin": "geometry"} for lane in range(4))
+    assert all(scene.layout_manager.get_layout_records(lane, "Geometry") == [{"inst_name": "bin"}]
+               for lane in range(4))
+    assert all(scene.layout_manager.object_records_by_type["Geometry"].metadata_by_env[lane]["bin"] == {"fixture": True}
+               for lane in range(4))
+    assert all(not scene.layout_manager.saved_layouts[lane]["Rigid"]["bottle"] for lane in range(4))
+    assert all(not scene.config[f"env{lane}"]["Rigid"]["bottle"] for lane in range(4))
+
+
+@pytest.fixture
+def real_usd_modules():
+    pytest.importorskip("pxr")
+    from pxr import Usd, UsdGeom, UsdPhysics
+    return Usd, UsdGeom, UsdPhysics
+
+
+@pytest.mark.parametrize("global_shape", [False, True])
+def test_preplay_groups_cover_lane_shapes_and_reject_global_colliders(real_usd_modules, scene, monkeypatch, global_shape):
+    Usd, UsdGeom, UsdPhysics = real_usd_modules
+    stage = Usd.Stage.CreateInMemory()
+    UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
+    if global_shape:
+        UsdPhysics.CollisionAPI.Apply(UsdGeom.Cube.Define(stage, "/World/extra").GetPrim())
+    expected = []
+    for lane in range(4):
+        root = UsdGeom.Xform.Define(stage, scene.env_roots[lane]).GetPrim()
+        cube = UsdGeom.Cube.Define(stage, f"{root.GetPath()}/table")
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+        expected.append(cube.GetPath())
+        scene._tables[lane] = SimpleNamespace(apply_saved_pose=lambda: None)
+    scene.stage = stage
+    for name in ("spawn_scene_objects", "reload_ground", "reload_room", "reload_table"):
+        monkeypatch.setattr(scene, name, lambda *args, **kwargs: None)
+    applied = []
+    class FakeAttr:
+        def Set(self, value):
+            applied.append(value)
+    class FakeSceneAPI:
+        @staticmethod
+        def Apply(prim):
+            return SimpleNamespace(CreateInvertCollisionGroupFilterAttr=lambda: FakeAttr())
+    pxr = sys.modules["pxr"]
+    monkeypatch.setattr(pxr, "Usd", Usd, raising=False)
+    monkeypatch.setattr(pxr, "UsdGeom", UsdGeom, raising=False)
+    monkeypatch.setattr(pxr, "UsdPhysics", UsdPhysics, raising=False)
+    monkeypatch.setattr(pxr, "PhysxSchema", SimpleNamespace(PhysxSceneAPI=FakeSceneAPI), raising=False)
+    if global_shape:
+        with pytest.raises(RuntimeError, match="unowned global colliders"):
+            scene.preallocate_before_play()
+        return
+    scene.preallocate_before_play()
+    assert applied == [False]
+    groups = [UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/group{i}") for i in range(4)]
+    table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
+    for lane, group in enumerate(groups):
+        member = group.GetCollidersCollectionAPI().ComputeMembershipQuery()
+        assert set(Usd.CollectionAPI.ComputeIncludedPaths(member, stage)) == {expected[lane]}
+        for other_lane, other in enumerate(groups):
+            assert table.IsCollisionEnabled(group.GetPath(), other.GetPath()) == (lane == other_lane)

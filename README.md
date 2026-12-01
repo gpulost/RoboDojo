@@ -118,9 +118,12 @@ advances the vector together, and each lane keeps its own episode counters,
 reward state and terminal observation while shared physics continues. Once the world is running, reset
 settles the requested layouts in a temporary Isaac process on the same GPU
 then installs the selected lane states without advancing shared physics.
-The live scene keeps a bounded pool of bottle assets per lane to preserve
-PhysX views across resets. The reset process adds transient GPU memory and
-startup time. Each shared worker requires Linux Landlock, the NVIDIA Vulkan ICD
+The live scene preallocates the ten official bottle models and static fixtures
+per lane before physics starts, preserving actor identities across resets.
+Inactive bottles are hidden and have simulation disabled. Shared mode requires
+`headless=True` and scene-query support disabled, because disabled actors can
+still be returned by scene queries. The reset process adds transient GPU memory
+and startup time. Each shared worker requires Linux Landlock, the NVIDIA Vulkan ICD
 and one visible CUDA GPU. Set `CUDA_VISIBLE_DEVICES` to the allocator's single
 ordinal or full GPU UUID on a multi-GPU host. Inside the spawned workers the CUDA
 and Kit device indices are both 0. The reset process inherits the live worker's

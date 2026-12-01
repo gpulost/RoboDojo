@@ -137,6 +137,94 @@ class SceneManager:
 
         self.setup_scene = True
 
+    def preallocate_before_play(self):
+        """Build fixed fixtures, actors, and lane filters before PhysX starts."""
+        from pxr import PhysxSchema, Usd, UsdGeom, UsdPhysics
+
+        for lane in range(self.num_envs):
+            # CPU initialize deliberately defers rigid and geometry objects.
+            self.spawn_scene_objects(lane, exclude_types=["articulation"])
+            self.reload_ground(lane)
+            self.reload_room(lane)
+            self.reload_table(lane)
+            self._tables[lane].apply_saved_pose()
+            for obj in self._geometry_objects[lane].values():
+                obj.apply_saved_pose()
+            for obj in self._rigid_and_dynamic_objects[lane].values():
+                prim = self.stage.GetPrimAtPath(obj.prim_path)
+                UsdGeom.Imageable(prim).MakeInvisible()
+                UsdPhysics.RigidBodyAPI(prim).CreateStartsAsleepAttr(True)
+
+        colliders = []
+        for root in self.env_roots:
+            prim = self.stage.GetPrimAtPath(root)
+            if not prim.IsValid():
+                raise RuntimeError(f"Missing lane root {root}")
+            descendants = list(Usd.PrimRange(prim, Usd.TraverseInstanceProxies()))
+            colliders.append({p.GetPath() for p in descendants if p.HasAPI(UsdPhysics.CollisionAPI)})
+        # Static global colliders would bypass lane ownership. The supported
+        # task has none; reject unexpected topology rather than leak contacts.
+        global_shapes = [p.GetPath() for p in Usd.PrimRange(self.stage.GetPseudoRoot(),
+                                                            Usd.TraverseInstanceProxies())
+                         if p.HasAPI(UsdPhysics.CollisionAPI)
+                         and not any(str(p.GetPath()).startswith(root + "/") for root in self.env_roots)]
+        if global_shapes:
+            raise RuntimeError(f"Shared scene has unowned global colliders: {global_shapes}")
+        scenes = [p for p in self.stage.Traverse() if p.IsA(UsdPhysics.Scene)]
+        if len(scenes) != 1:
+            raise RuntimeError(f"Expected one physics scene, got {len(scenes)}")
+        # The private World owns this namespace. Rebuild it once before play;
+        # no group, actor, or shape is added or removed during warm reset.
+        self.stage.RemovePrim("/World/collisions")
+        UsdGeom.Scope.Define(self.stage, "/World/collisions")
+        PhysxSchema.PhysxSceneAPI.Apply(scenes[0]).CreateInvertCollisionGroupFilterAttr().Set(False)
+        groups = []
+        for lane, paths in enumerate(colliders):
+            group = UsdPhysics.CollisionGroup.Define(self.stage, f"/World/collisions/group{lane}")
+            collection = group.GetCollidersCollectionAPI()
+            collection.CreateExpansionRuleAttr().Set(Usd.Tokens.explicitOnly)
+            collection.CreateIncludesRel().SetTargets(sorted(paths, key=str))
+            query = collection.ComputeMembershipQuery()
+            actual = set(Usd.CollectionAPI.ComputeIncludedPaths(query, self.stage))
+            if actual != paths:
+                raise RuntimeError(f"Collision group membership mismatch in lane {lane}")
+            groups.append(group)
+        for group in groups:
+            group.CreateFilteredGroupsRel().SetTargets([other.GetPath() for other in groups
+                                                        if other.GetPath() != group.GetPath()])
+        table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(self.stage)
+        for lane, group in enumerate(groups):
+            for other_lane, other in enumerate(groups):
+                enabled = table.IsCollisionEnabled(group.GetPath(), other.GetPath())
+                if enabled != (lane == other_lane):
+                    raise RuntimeError(f"Unexpected collision group matrix {lane}, {other_lane}")
+
+    def initialize_shared_pool(self):
+        """Bind views once and disable parked actors without changing topology."""
+        for obj in self.pending_initialization:
+            obj.initialize()
+        self.pending_initialization.clear()
+        for lane in range(self.num_envs):
+            objects = self._rigid_and_dynamic_objects[lane]
+            pool = self._shared_rigid_pool[lane]
+            if len(objects) != 10:
+                raise RuntimeError(f"Expected ten preallocated bottles in lane {lane}, got {len(objects)}")
+            for obj in objects.values():
+                pool[(obj.model_name, obj.model_id)] = obj
+                obj.park_for_reset()
+            objects.clear()
+            # Pool actors are not active layout records.  In particular, lanes
+            # omitted from a first partial reset must expose no fake bottles.
+            manager = self.layout_manager
+            records = manager.object_records_by_type["Rigid"]
+            for record in records.layout_records_by_env[lane]:
+                manager.instance_type_by_env[lane].pop(record["inst_name"], None)
+            records.clear_env(lane)
+            idle_layout = deepcopy(manager.saved_layouts[lane])
+            idle_layout["Rigid"] = {"bottle": []}
+            manager.set_saved_layout(lane, idle_layout)
+            self.config[f"env{lane}"]["Rigid"] = {"bottle": []}
+
     def post_init(self):
         """Post-initialization logic.
         Initialize objects created in the initialize() method here.
@@ -224,6 +312,8 @@ class SceneManager:
                     if not isinstance(reference, str) or resolve_path(reference) != usd_path:
                         raise ValueError(f"Shared reset requires the catalog USD reference for {name}")
                     obj = pool.get((category, model))
+                    if getattr(self, "_shared_preallocate", False) and obj is None:
+                        raise RuntimeError(f"Missing preallocated shared rigid {(category, model)} in lane {env_id}")
                     if obj is not None:
                         config = DictConfig(record)
                         deep_resolve_paths(config)
@@ -273,6 +363,8 @@ class SceneManager:
                     key = (category, record["category_idx"])
                     name = record["inst_name"]
                     if key not in pool:
+                        if getattr(self, "_shared_preallocate", False):
+                            raise RuntimeError(f"Missing preallocated shared rigid {key} in lane {env_id}")
                         self.spawn_category_objects(env_id, category, [record])
                         pool[key] = objects[name]
                     else:
