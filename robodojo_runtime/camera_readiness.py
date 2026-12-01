@@ -60,6 +60,34 @@ def read_replicator_annotator(read, *, device, camera, annotator, not_ready, pro
     """Translate only Replicator's known missing overscan metadata failure."""
     try:
         return read(device=device)
+    except IndexError as error:
+        # Replicator resizes before its own empty-buffer/cache check. Only a
+        # genuine empty 1-D buffer for a 2-D annotator is transient here.
+        caller = None
+        frame = error.__traceback__
+        while frame is not None and frame.tb_next is not None:
+            caller, frame = frame, frame.tb_next
+        code = frame.tb_frame.f_code if frame is not None else None
+        path = code.co_filename.replace("\\", "/") if code else ""
+        local = frame.tb_frame.f_locals if frame else {}
+        data, params = local.get("data"), local.get("data_params")
+        parent = caller.tb_frame if caller else None
+        owner = parent.f_locals.get("cls") if parent else None
+        annotator_id = parent.f_locals.get("annotator_id") if parent else None
+        if (str(error) == "tuple index out of range"
+                and code is not None and code.co_name == "_resize_data_for_overscan"
+                and path.endswith("/omni/replicator/core/scripts/utils/annotator_utils.py")
+                and getattr(data, "shape", None) == (0,)
+                and getattr(data, "size", None) == 0
+                and isinstance(params, dict) and params.get("is2DArray") is True
+                and parent is not None and parent.f_code.co_name == "get_data"
+                and owner is not None and getattr(owner, "__name__", None) == "AnnotatorCache"
+                and annotator_id is not None):
+            # The vendor would clear this cache after handling an empty array,
+            # but its resize raised before reaching that branch.
+            owner.clear(annotator_id)
+            raise not_ready(f"Camera {camera}: annotator {annotator} returned an empty 2D buffer") from error
+        raise
     except TypeError as error:
         frame = error.__traceback__
         while frame is not None and frame.tb_next is not None:
