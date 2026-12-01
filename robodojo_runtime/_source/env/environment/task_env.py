@@ -8,7 +8,7 @@ from env.scene_manager.scene_manager import SceneManager
 
 
 class TaskEnv(BaseEnv):
-    def __init__(self, config, app, **kwargs):
+    def __init__(self, config, app, *, per_camera_render_products=False, **kwargs):
         self.sim_config = config.sim
         self.scene_config = config.scene
         self.num_envs = self.sim_config.scene.num_envs
@@ -53,11 +53,13 @@ class TaskEnv(BaseEnv):
         )
         from env.camera_manager.capture.tiled_capture_manager import TiledCaptureManager
 
+        capture_options = {"per_camera_render_products": True} if per_camera_render_products else {}
         self.capture_manager = TiledCaptureManager(
             self.num_envs,
             self.capture_config,
             self.camera_manager,
             self.device,
+            **capture_options,
         )
 
     def _setup_scene(self, sim):
@@ -93,8 +95,17 @@ class TaskEnv(BaseEnv):
         self.robot_manager.control_robot(meta_control_list=meta_control_list)
 
     def close(self):
-        self.capture_manager.destroy()
-        self.camera_manager.destroy()
-        self.robot_manager.close()
-        self.scene_manager.close()
-        super().close()
+        errors = []
+        for release in (
+            self.capture_manager.destroy,
+            self.camera_manager.destroy,
+            self.robot_manager.close,
+            self.scene_manager.close,
+            super().close,
+        ):
+            try:
+                release()
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise ExceptionGroup("Could not close RoboDojo task environment", errors)

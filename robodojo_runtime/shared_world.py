@@ -15,6 +15,7 @@ from robodojo_runtime.bridge import (
     NativeEnv,
     _control_info_from_action,
     _reset_layouts,
+    _shared_world_camera_mode,
     _training_observation,
 )
 from robodojo_runtime.worker_lifecycle import (
@@ -227,6 +228,102 @@ def _verify_state(env, lane, expected):
                 )
 
 
+def _publish_reset_transforms(env):
+    """Make restored body poses visible to mounted cameras without a physics tick."""
+    sim = env.sim.sim
+    if env.use_fabric:
+        sim.forward()
+    else:
+        # IsaacLab forward() only publishes Fabric. CPU PhysX cameras and
+        # the renderer read the articulated poses from USD.
+        sim.physics_sim_view.update_articulations_kinematic()
+        env.physics_interface.update_transformations(False, True)
+
+
+def _publish_selected_rigid_to_usd(env, lanes):
+    """Publish selected PhysX poses without changing their velocities or ticking physics."""
+    from isaacsim.core.prims import XFormPrim
+
+    for lane in lanes:
+        for body in _active_rigid_bodies(env.scene_manager, lane).values():
+            view = body._rigid_prim_view
+            position, orientation = view.get_world_poses()
+            linear = body.get_linear_velocity().clone()
+            angular = body.get_angular_velocity().clone()
+            XFormPrim.set_world_poses(view, positions=position, orientations=orientation, usd=True)
+            # USD pose authoring can clear PhysX velocities, even with no tick.
+            body.set_linear_velocity(linear)
+            body.set_angular_velocity(angular)
+
+
+class _CameraFrameBarrier:
+    """Track the first post-change scene update and each selected product's frame."""
+
+    def __init__(self, paths):
+        self.paths = set(paths)
+        self.target = None
+        self.seen = {}
+
+    def pre_update(self, frame):
+        if self.target is None:
+            self.target = int(frame)
+
+    def rendered(self, path, frame):
+        if path in self.paths:
+            self.seen[path] = int(frame)
+
+    def ready(self):
+        return self.target is not None and all(
+            self.seen.get(path, -1) >= self.target for path in self.paths
+        )
+
+
+def _render_camera_products(env, lanes):
+    """Wait until each selected product renders the first scene update after this call."""
+    import time
+    import carb.eventdispatcher
+    import omni.kit.app
+    import omni.usd
+    from omni.syntheticdata import _syntheticdata
+
+    manager = env.capture_manager
+    paths = {manager._camera_views[cam][lane]._render_product_path
+             for cam in range(manager.num_cams) for lane in lanes}
+    barrier = _CameraFrameBarrier(paths)
+
+    def pre_update(event):
+        barrier.pre_update(event["SWHFrameNumber"] or event["frameNumber"])
+
+    interface = _syntheticdata.acquire_syntheticdata_interface()
+
+    def rendered(event):
+        payload = event.payload
+        path = str(interface.parse_rendered_simulation_event(
+            payload["product_path_handle"], payload["results"]
+        )[0])
+        barrier.rendered(path, payload["swh_frame_number"])
+
+    pre_subscription = carb.eventdispatcher.get_eventdispatcher().observe_event(
+        event_name=omni.kit.app.GLOBAL_EVENT_PRE_UPDATE,
+        on_event=pre_update, observer_name="robodojo-camera-swh-barrier",
+    )
+    render_subscription = omni.usd.get_context().get_rendering_event_stream().create_subscription_to_pop_by_type(
+        int(omni.usd.StageRenderingEventType.NEW_FRAME), rendered, name="robodojo-camera-swh-barrier",
+    )
+    try:
+        started = time.monotonic()
+        for _ in range(30):
+            env.render()
+            if barrier.ready():
+                return
+            if time.monotonic() - started > 30:
+                break
+        raise TimeoutError("Timed out waiting for selected RoboDojo camera products")
+    finally:
+        pre_subscription = None
+        render_subscription = None
+
+
 def _validate_layouts(layouts, existing_fixtures):
     for layout in layouts:
         if set(layout) != {"Rigid", *_FIXTURE_KEYS} or not layout["Table"].get("static", True):
@@ -257,7 +354,13 @@ class SharedWorld(NativeEnv):
             or config.get("env_cfg_type", "arx_x5") != "arx_x5"
         ):
             raise ValueError("shared_world supports put_bottles_into_dustbin with arx_x5")
-        super().__init__(config, n_envs=n_envs, fast_shutdown=fast_shutdown)
+        super().__init__(
+            config,
+            n_envs=n_envs,
+            fast_shutdown=fast_shutdown,
+            per_camera_render_products=_shared_world_camera_mode(config) == "per_camera",
+        )
+        self._per_camera = _shared_world_camera_mode(config) == "per_camera"
         self._terminated = [False] * n_envs
         self._truncated = [False] * n_envs
         self._last_obs = [None] * n_envs
@@ -349,9 +452,9 @@ class SharedWorld(NativeEnv):
             env.success[lane] = True
             env.end_flag[lane] = False
             env.take_action_cnt[lane] = 0
-        # Refresh articulated link poses and Fabric transforms for observations
-        # and reward baselines without taking a physics step.
-        env.sim.sim.forward()
+        _publish_reset_transforms(env)
+        if self._per_camera and not env.use_fabric:
+            _publish_selected_rigid_to_usd(env, lanes)
         for lane, (state, _) in zip(lanes, states, strict=True):
             _verify_state(env, lane, state)
         env.robot_manager.control_manager.reset_selected(lanes)
@@ -373,7 +476,10 @@ class SharedWorld(NativeEnv):
         env = self.env
         deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
         for attempt in range(_CAMERA_READY_ATTEMPTS):
-            env.render()
+            if getattr(self, "_per_camera", False):
+                _render_camera_products(env, lanes)
+            else:
+                env.render()
             try:
                 raw = env.obs_manager.get_obs(env_idx_list=lanes)
                 break

@@ -193,10 +193,17 @@ def test_truncation_and_eval_fair_never_read_reward(native):
 
 def test_close_order_even_if_capture_fails(native, monkeypatch):
     events = []
+    native.env.sim = SimpleNamespace(close=lambda: events.append("scene"))
     native.app = SimpleNamespace(close=lambda: events.append("app"))
-    monkeypatch.setattr(native, "_close_capture_manager", lambda: events.append("capture"))
+
+    def fail_capture():
+        events.append("capture")
+        raise RuntimeError("failed to release a camera")
+
+    monkeypatch.setattr(native, "_close_capture_manager", fail_capture)
     monkeypatch.setattr(native, "_stop_replicator", lambda: events.append("replicator"))
-    native.close(False)
+    with pytest.raises(RuntimeError, match="failed to release a camera"):
+        native.close(False)
     native.close()
     assert events == ["capture", "replicator", "app"]
 

@@ -53,13 +53,53 @@ def test_shared_vector_routes_global_seeds_and_dictionary_actions(monkeypatch):
     assert events == [("construct", True, 4), ("reset", [3, 1], [8, 6]), ("step", (4, 2, 14)), ("close", False)]
 
 
-def test_shared_worker_replies_before_kit_shutdown(monkeypatch):
+@pytest.mark.parametrize("mode", [None, False, [], "atlas"])
+def test_vector_rejects_unknown_shared_world_camera_mode(mode):
+    with pytest.raises(ValueError, match="shared_world_camera_mode"):
+        bridge.VectorEnv({"shared_world": True, "shared_world_camera_mode": mode}, 1, [0])
+
+
+def test_per_camera_mode_requires_shared_world():
+    with pytest.raises(ValueError, match="requires shared_world=True"):
+        bridge.VectorEnv({"shared_world_camera_mode": "per_camera"}, 1, [0])
+
+
+def test_per_camera_products_belong_to_the_live_world_only(monkeypatch):
+    config = {
+        "task_name": "put_bottles_into_dustbin",
+        "shared_world": True,
+        "shared_world_camera_mode": "per_camera",
+    }
+    calls = []
+
+    def native_init(self, config, *, n_envs, fast_shutdown, per_camera_render_products=False, gpu=None):
+        calls.append((n_envs, fast_shutdown, per_camera_render_products))
+        self.env = SimpleNamespace(obs_manager=SimpleNamespace(instruction=["reset"] * n_envs))
+
+    monkeypatch.setattr(bridge.NativeEnv, "__init__", native_init)
+    monkeypatch.setattr(bridge.NativeEnv, "close", lambda *args: calls.append("close"))
+    monkeypatch.setattr(shared_world, "_reset_validated", lambda *args: None)
+    monkeypatch.setattr(shared_world, "_export_state", lambda env, lane: lane)
+    connection = SimpleNamespace(send=calls.append, close=lambda: calls.append("disconnect"))
+    shared_world.SharedWorld(config, 4, fast_shutdown=True)
+    shared_world._candidate_worker(connection, config, ["layout3", "layout1"], [18, 10], None)
+    assert calls == [
+        (4, True, True),
+        (2, True, False),
+        (True, [(0, "reset"), (1, "reset")]),
+        "disconnect",
+        "close",
+    ]
+
+
+@pytest.mark.parametrize("n_envs", [4])
+def test_worker_replies_before_kit_shutdown(monkeypatch, n_envs):
     closing = threading.Event()
     release = threading.Event()
 
     class Scene:
-        def __init__(self, config, count, *, fast_shutdown):
-            assert count == 4 and fast_shutdown
+        def __init__(self, config, count=None, *, fast_shutdown=False):
+            assert count == n_envs and fast_shutdown == (n_envs is not None)
 
         def close(self, clear_cache):
             assert clear_cache
@@ -67,8 +107,9 @@ def test_shared_worker_replies_before_kit_shutdown(monkeypatch):
             release.wait(5)
 
     monkeypatch.setattr(shared_world, "SharedWorld", Scene)
+    monkeypatch.setattr(bridge, "NativeEnv", Scene)
     owner, worker = multiprocessing.Pipe()
-    thread = threading.Thread(target=bridge._worker, args=(worker, {}, 4))
+    thread = threading.Thread(target=bridge._worker, args=(worker, {}, n_envs))
     thread.start()
     try:
         assert owner.poll(5) and owner.recv() == (True, None)
@@ -80,6 +121,22 @@ def test_shared_worker_replies_before_kit_shutdown(monkeypatch):
         owner.close()
         thread.join(5)
     assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("use_fabric", [False, True])
+def test_reset_publishes_current_articulation_transforms_without_stepping(use_fabric):
+    events = []
+    sim = SimpleNamespace(
+        forward=lambda: events.append("fabric"),
+        physics_sim_view=SimpleNamespace(update_articulations_kinematic=lambda: events.append("kinematics")),
+    )
+    env = SimpleNamespace(
+        use_fabric=use_fabric,
+        sim=SimpleNamespace(sim=sim),
+        physics_interface=SimpleNamespace(update_transformations=lambda *args: events.append(("usd", args))),
+    )
+    shared_world._publish_reset_transforms(env)
+    assert events == (["fabric"] if use_fabric else ["kinematics", ("usd", (False, True))])
 
 
 def test_shared_frames_latch_independent_rewards_done_and_terminal_observation(monkeypatch):
@@ -467,3 +524,124 @@ def test_camera_retry_stops_at_deadline(monkeypatch):
     world.env = SimpleNamespace(render=lambda: None, obs_manager=SimpleNamespace(get_obs=not_ready))
     with pytest.raises(RuntimeError, match="not ready after 1 renders.*camera A rgb empty"):
         world._capture([0])
+
+
+
+def test_swh_barrier_requires_each_selected_product_from_post_change_update():
+    barrier = shared_world._CameraFrameBarrier(["left", "right"])
+    barrier.rendered("left", 40)
+    barrier.rendered("right", 40)
+    assert not barrier.ready()
+    barrier.pre_update(41)
+    barrier.pre_update(42)
+    barrier.rendered("left", 41)
+    barrier.rendered("unrelated", 100)
+    assert not barrier.ready()
+    barrier.rendered("right", 40)
+    assert not barrier.ready()
+    barrier.rendered("right", 41)
+    assert barrier.ready()
+
+
+def test_per_camera_capture_waits_before_read_and_keeps_peer(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
+                        SimpleNamespace(CameraNotReady=type("CameraNotReady", (RuntimeError,), {})))
+    scene = object.__new__(shared_world.SharedWorld)
+    scene._per_camera = True
+    events = []
+    scene.env = SimpleNamespace(obs_manager=SimpleNamespace(
+        get_obs=lambda **kw: events.append(("read", kw["env_idx_list"])) or {1: {"instruction": "task"}}
+    ))
+    scene._last_obs = ["peer", None]
+    monkeypatch.setattr(shared_world, "_render_camera_products", lambda env, lanes: events.append(("barrier", lanes)))
+    monkeypatch.setattr(shared_world, "_training_observation", lambda raw, instruction: "current")
+    scene._capture([1])
+    assert events == [("barrier", [1]), ("read", [1])]
+    assert scene._last_obs == ["peer", "current"]
+
+
+def test_swh_barrier_times_out_when_product_never_completes(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    carb = ModuleType("carb")
+    carb.eventdispatcher = ModuleType("carb.eventdispatcher")
+    carb.eventdispatcher.get_eventdispatcher = lambda: SimpleNamespace(observe_event=lambda **kw: object())
+    omni = ModuleType("omni")
+    omni.kit = ModuleType("omni.kit")
+    omni.kit.app = ModuleType("omni.kit.app")
+    omni.kit.app.GLOBAL_EVENT_PRE_UPDATE = "pre"
+    omni.usd = ModuleType("omni.usd")
+    omni.usd.StageRenderingEventType = SimpleNamespace(NEW_FRAME=1)
+    omni.usd.get_context = lambda: SimpleNamespace(get_rendering_event_stream=lambda: SimpleNamespace(
+        create_subscription_to_pop_by_type=lambda *args, **kwargs: object()
+    ))
+    omni.syntheticdata = ModuleType("omni.syntheticdata")
+    omni.syntheticdata._syntheticdata = SimpleNamespace(acquire_syntheticdata_interface=lambda: object())
+    for name, value in (("carb", carb), ("carb.eventdispatcher", carb.eventdispatcher),
+                        ("omni", omni), ("omni.kit", omni.kit), ("omni.kit.app", omni.kit.app),
+                        ("omni.usd", omni.usd), ("omni.syntheticdata", omni.syntheticdata)):
+        monkeypatch.setitem(sys.modules, name, value)
+    calls = []
+    view = SimpleNamespace(_render_product_path="camera")
+    env = SimpleNamespace(capture_manager=SimpleNamespace(_camera_views=[[view]], num_cams=1),
+                          render=lambda: calls.append("render"))
+    with pytest.raises(TimeoutError, match="camera products"):
+        shared_world._render_camera_products(env, [0])
+    assert len(calls) == 30
+
+
+def test_publish_selected_rigid_preserves_velocity_and_does_not_touch_peers(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    class Value:
+        def __init__(self, value):
+            self.value = value
+
+        def clone(self):
+            return Value(self.value)
+
+    class Body:
+        def __init__(self, name):
+            self.name = name
+            self.linear, self.angular = Value(3), Value(4)
+            self._rigid_prim_view = self
+
+        def get_world_poses(self):
+            return "position", "orientation"
+
+        def get_linear_velocity(self):
+            return self.linear
+
+        def get_angular_velocity(self):
+            return self.angular
+
+        def set_linear_velocity(self, value):
+            self.linear = value
+
+        def set_angular_velocity(self, value):
+            self.angular = value
+
+    peer, selected = Body("peer"), Body("selected")
+    calls = []
+
+    class XFormPrim:
+        @staticmethod
+        def set_world_poses(view, *, positions, orientations, usd):
+            calls.append((view.name, positions, orientations, usd))
+            view.linear.value = view.angular.value = 0
+
+    isaacsim = ModuleType("isaacsim")
+    isaacsim.core = ModuleType("isaacsim.core")
+    isaacsim.core.prims = ModuleType("isaacsim.core.prims")
+    isaacsim.core.prims.XFormPrim = XFormPrim
+    for name, module in (("isaacsim", isaacsim), ("isaacsim.core", isaacsim.core),
+                         ("isaacsim.core.prims", isaacsim.core.prims)):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(shared_world, "_active_rigid_bodies", lambda scene, lane: {"body": [peer, selected][lane]})
+    shared_world._publish_selected_rigid_to_usd(SimpleNamespace(scene_manager=None), [1])
+    assert calls == [("selected", "position", "orientation", True)]
+    assert (selected.linear.value, selected.angular.value) == (3, 4)
+    assert (peer.linear.value, peer.angular.value) == (3, 4)

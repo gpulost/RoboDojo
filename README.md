@@ -129,6 +129,17 @@ Fixed layouts replay saved poses and random mode samples saved templates
 with fresh simulation seeds. Other tasks and robot configurations should
 use isolated slots.
 
+With `shared_world=True`, set `shared_world_camera_mode="per_camera"` to
+allocate a separate render product for each lane's head and wrist cameras.
+The default shared-world camera mode is `"tiled"`. Both layouts expose RGB,
+depth, intrinsics and extrinsics in the same global lane order. Independent
+products reduce the observed tile-position RGB shifts. Differences in pixel
+shading and depth at object boundaries can remain relative to isolated slots.
+On Isaac Sim 5.1 with CPU PhysX, per-camera capture publishes reset poses and
+waits for the corresponding scene update without advancing physics. Warm-reset
+RGB can still differ substantially from an isolated warm-reset reference; this
+mode does not guarantee pixel parity.
+
 Spawned processes require an application entry point guarded with
 `if __name__ == "__main__"`. The shared world runs in one live Isaac process.
 A dedicated CPU supervisor uses Linux pidfds and subreaper support to clean up

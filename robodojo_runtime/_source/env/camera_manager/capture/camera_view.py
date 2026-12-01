@@ -126,6 +126,14 @@ wp.overload(
     },
 )
 
+wp.overload(
+    reshape_tiled_image,
+    {
+        "tiled_image_buffer": wp.array(dtype=wp.uint32),
+        "batched_image": wp.array(dtype=wp.uint32, ndim=4),
+    },
+)
+
 
 class CameraView(XFormPrim):
     """Provides high level functions to deal tiled/batched data from cameras
@@ -215,23 +223,38 @@ class CameraView(XFormPrim):
             visibilities=visibilities,
             reset_xform_properties=reset_xform_properties,
         )
-        self._output_annotators = output_annotators
-        self._annotators = dict()
+        self._annotators = {}
         self.camera_resolution = camera_resolution
-        self._tiled_render_product = None
-        self._setup_tiled_sensor()
+        self._render_product = None
+        self._render_product_path = None
+        try:
+            self._setup_tiled_sensor(output_annotators)
+        except BaseException as error:
+            for cleanup in (self.detach_annotators, self.destroy_render_product):
+                try:
+                    cleanup()
+                except Exception as cleanup_error:
+                    error.add_note(f"CameraView setup cleanup failed: {cleanup_error!r}")
+            raise
 
-    def __del__(self):
-        XFormPrim.__del__(self)
-        self._clean_up_tiled_sensor()
+    def detach_annotators(self):
+        """Detach every annotator while its render product still exists."""
+        annotators, self._annotators = self._annotators, {}
+        errors = []
+        for annotator in annotators.values():
+            try:
+                annotator.detach([self._render_product_path])
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise ExceptionGroup(f"Could not detach annotators from {self._render_product_path}", errors)
 
-    def _clean_up_tiled_sensor(self):
-        """Clean up the sensor by detaching annotators and destroying render products, and removing related prims."""
-        if self._tiled_render_product is not None:
-            # detach annotators from render product
-            self._tiled_annotator.detach([self._tiled_render_product.path])
-            # delete tiled render products
-            self._tiled_render_product.destroy()
+    def destroy_render_product(self):
+        """Release the render product once its annotators are detached."""
+        product, self._render_product = self._render_product, None
+        self._render_product_path = None
+        if product is not None:
+            product.destroy()
 
     def _get_tiled_resolution(self, num_cameras, resolution) -> Tuple[int, int]:
         """Calculate the resolution for the tiled sensor based on the number of cameras and individual camera resolution.
@@ -248,10 +271,8 @@ class CameraView(XFormPrim):
 
         return (num_columns * resolution[0], num_rows * resolution[1])
 
-    def _setup_tiled_sensor(self):
+    def _setup_tiled_sensor(self, output_annotators):
         """Set up the tiled sensor, compute resolutions, attach annotators, and initiate the render process."""
-        self._clean_up_tiled_sensor()
-
         self.tiled_resolution = self._get_tiled_resolution(len(self.prims), self.camera_resolution)
         self._render_product = rep.create.render_product_tiled(
             cameras=self.prim_paths,
@@ -260,27 +281,19 @@ class CameraView(XFormPrim):
         )
         # define the annotators based on defined types
         self._render_product_path = self._render_product.path
-        for annotator_type in self._output_annotators:
-            # check for supported annotator
-            if annotator_type not in ANNOTATOR_SPEC:
+        for annotator_type in output_annotators:
+            spec = ANNOTATOR_SPEC.get(annotator_type)
+            if spec is None:
                 raise ValueError(
                     f"Unsupported annotator type: {annotator_type}. Supported types are {list(ANNOTATOR_SPEC.keys())}"
                 )
-            # get annotator
-            if annotator_type == "rgba" or annotator_type == "rgb":
-                self._annotators["rgba"] = rep.AnnotatorRegistry.get_annotator(
-                    "rgb", device="cuda", do_array_copy=False
-                )
-            elif annotator_type == "depth" or annotator_type == "distance_to_image_plane":
-                self._annotators["distance_to_image_plane"] = rep.AnnotatorRegistry.get_annotator(
-                    "distance_to_image_plane", device="cuda", do_array_copy=False
-                )
-            else:
-                self._annotators[annotator_type] = rep.AnnotatorRegistry.get_annotator(
-                    annotator_type, device="cuda", do_array_copy=False
-                )
-        # attach the annotator to the render product
-        for annotator in self._annotators.values():
+            name = spec["name"]
+            if name in self._annotators:
+                continue
+            annotator = rep.AnnotatorRegistry.get_annotator(
+                "rgb" if name == "rgba" else name, device="cuda", do_array_copy=False
+            )
+            self._annotators[name] = annotator
             annotator.attach(self._render_product_path)
 
     def get_data(

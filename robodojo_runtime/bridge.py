@@ -47,6 +47,15 @@ JOINT_KEYS = (
 DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
 
 
+def _shared_world_camera_mode(task_config: dict) -> str:
+    mode = task_config.get("shared_world_camera_mode", "tiled")
+    if not isinstance(mode, str) or mode not in ("tiled", "per_camera"):
+        raise ValueError("shared_world_camera_mode must be 'tiled' or 'per_camera'")
+    if mode == "per_camera" and task_config.get("shared_world") is not True:
+        raise ValueError("shared_world_camera_mode='per_camera' requires shared_world=True")
+    return mode
+
+
 def _random_reset(env) -> None:
     """Choose a saved template and a fresh simulation seed for each reset."""
     template = env.seed_manager.get_seed_scene_info(
@@ -315,6 +324,7 @@ class NativeEnv:
         n_envs: int = 1,
         fast_shutdown: bool = False,
         gpu: GPUIdentity | None = None,
+        per_camera_render_products: bool = False,
     ):
         self._closed = False
         self.env = None
@@ -377,10 +387,18 @@ class NativeEnv:
             if shared and config.sim.get("device", "cpu") != "cpu":
                 raise ValueError("shared_world requires RoboDojo CPU PhysX")
             kwargs = {"shared_world": True} if shared else {}
+            if per_camera_render_products:
+                kwargs["per_camera_render_products"] = True
             self.env = create_collect_env(config, self.app, **kwargs)
+            if per_camera_render_products and not getattr(
+                getattr(self.env, "capture_manager", None), "per_camera_render_products", False
+            ):
+                raise ValueError("RoboDojo source does not support per-camera render products")
             if self.env.num_envs != n_envs:
                 raise ValueError(f"Task limits the scene to {self.env.num_envs} of {n_envs} lanes")
         except BaseException:
+            if per_camera_render_products and fast_shutdown:
+                logger.exception("Failed to start the RoboDojo per-camera scene")
             try:
                 self.close(False)
             except Exception:
@@ -490,6 +508,9 @@ class NativeEnv:
         try:
             try:
                 self._close_capture_manager()
+            except Exception:
+                logger.exception("Failed to release RoboDojo camera products")
+                raise
             finally:
                 if self.app is not None:
                     if shared:
@@ -500,9 +521,7 @@ class NativeEnv:
             if self.app is not None:
                 try:
                     if shared:
-                        # IsaacLab's STOP subscription renders until the
-                        # timeline plays again. Close the scene first to
-                        # unsubscribe before SimulationApp closes its stage.
+                        # Unsubscribe before the app closes its stage.
                         scene = getattr(self.env, "sim", None)
                         if scene is not None:
                             scene.close()
@@ -522,12 +541,12 @@ class NativeEnv:
             manager = getattr(getattr(self.env, "obs_manager", None), "capture_manager", None)
         destroy = getattr(manager, "destroy", None)
         if callable(destroy):
-            # RoboDojo's CameraView destructor still refers to the old tiled
-            # sensor fields; detach its current annotators before destroy().
-            for camera in manager.tiled_cameras:
-                for annotator in camera._annotators.values():
-                    annotator.detach([camera._render_product_path])
-                camera._annotators.clear()
+            if not hasattr(manager, "per_camera_render_products"):
+                # Older external source trees leave detaching to the bridge.
+                for camera in manager.tiled_cameras:
+                    for annotator in camera._annotators.values():
+                        annotator.detach([camera._render_product_path])
+                    camera._annotators.clear()
             destroy()
 
     @staticmethod
@@ -629,7 +648,8 @@ class VectorEnv:
 
     task_config accepts task_name, env_cfg_type, source_root, save_dir,
     cuda_device, headless, random, max_episode_steps, action_dims, shared_world
-    and shared_world_timeouts.
+    and shared_world_timeouts. shared_world_camera_mode defaults to tiled;
+    per_camera creates one render product per lane and camera.
     Vector actions and state use left arm, right arm, left gripper, right
     gripper ordering; action_dims defaults to (6, 6, 1, 1) for ARX-X5.
     Dictionary chunks have those four joint keys, each shaped (N, H, width).
@@ -649,6 +669,7 @@ class VectorEnv:
         shared_world = task_config.get("shared_world", False)
         if not isinstance(shared_world, bool):
             raise ValueError("shared_world must be a boolean")
+        _shared_world_camera_mode(task_config)
         if shared_world:
             self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
             return
