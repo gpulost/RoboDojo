@@ -35,7 +35,7 @@ import pytest
 
 from robodojo_runtime import bridge, shared_world
 from robodojo_runtime.worker_lifecycle import (
-    FramedSocket, _guard_parent_death, _supervise, _wait_supervisor_exit, open_pidfd,
+    FramedSocket, _guard_parent_death, _supervise, _wait_supervisor_exit, open_pidfd, shared_timeouts,
 )
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process ownership")
@@ -45,6 +45,17 @@ _CANDIDATE_WORKER = shared_world._candidate_worker
 _HANGING_SEED = 13
 _CLEANUP_ALLOWANCE = 6
 _UNCLOSED_WORLD = None
+
+
+@pytest.mark.parametrize("value", [0, -1, float('inf'), float('nan'), True, '30'])
+def test_candidate_close_timeout_validation(value):
+    assert shared_timeouts({})['candidate_close'] == 30
+    with pytest.raises(ValueError, match='candidate_close'):
+        shared_timeouts({'shared_world_timeouts': {'candidate_close': value}})
+
+
+def test_candidate_close_timeout_override():
+    assert shared_timeouts({'shared_world_timeouts': {'candidate_close': 1.25}})['candidate_close'] == 1.25
 
 
 def _death_test_candidate(channel):
@@ -321,6 +332,11 @@ class _CpuCandidate:
     def close(self, clear_cache):
         if self.env.config.get("test_camera_retry") in ("close_error", "success_close_error", "ordinary_close_error", "unstable_close_error"):
             raise ValueError("injected candidate close failure")
+        delay = self.env.config.get("test_candidate_close_delay", 0)
+        if delay:
+            (Path(self.env.config["test_directory"]) / "candidate-close-started").touch()
+            time.sleep(delay)
+            (Path(self.env.config["test_directory"]) / "candidate-close-completed").touch()
 
 
 def _settle_candidate(env, layouts, seeds):
@@ -456,6 +472,30 @@ def _slow_reset(directory):
         assert config["shared_world_timeouts"]["call"] < time.monotonic() - start
         assert env.env_seeds == [0, 7]
         assert env.get_obs() == [0, 7]
+        _assert_reaped(_read_process(directory / "candidate-7.pid"))
+    finally:
+        env.close(False)
+
+
+def _candidate_close_deadline(directory, timeout, delay, succeeds):
+    config = _config(directory, test_candidate_close_delay=delay,
+                     timeouts={"reset": 8, "candidate": 4, "candidate_close": timeout})
+    env = _create(config)
+    try:
+        start = time.monotonic()
+        if succeeds:
+            env.reset(env_idx=[1], env_seeds=[0, 7])
+            assert env.get_obs() == [0, 7]
+            assert time.monotonic() - start >= delay
+        else:
+            with pytest.raises(RuntimeError, match="Could not safely clean up RoboDojo reset candidate"):
+                env.reset(env_idx=[1], env_seeds=[0, 7])
+            with pytest.raises(RuntimeError, match="needs to be recreated"):
+                env.get_obs()
+            assert not (directory / "candidate-close-completed").exists()
+        assert (directory / "candidate-close-started").is_file()
+        if succeeds:
+            assert (directory / "candidate-close-completed").is_file()
         _assert_reaped(_read_process(directory / "candidate-7.pid"))
     finally:
         env.close(False)
@@ -741,6 +781,8 @@ def _cleanup_failed_scenario(directory):
         pytest.param(_call_timeout, ("partial_reply",), id="partial-reply-timeout"),
         pytest.param(_call_timeout, ("blocked_request",), id="blocked-request-timeout"),
         pytest.param(_slow_reset, (), id="slow-reset"),
+        pytest.param(_candidate_close_deadline, (1.5, 0.3, True), id="candidate-graceful-close"),
+        pytest.param(_candidate_close_deadline, (0.3, 3.0, False), id="candidate-forced-close"),
         pytest.param(_camera_retry, ("once",), id="camera-timeout-retry"),
         pytest.param(_camera_retry, ("always",), id="camera-retry-exhausted"),
         pytest.param(_camera_retry, ("unrelated",), id="camera-like-error-not-retried"),

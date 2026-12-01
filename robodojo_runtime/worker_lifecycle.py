@@ -32,8 +32,7 @@ from multiprocessing.reduction import ForkingPickler
 from multiprocessing.util import Finalize
 
 
-_DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "close": 15}
-_CANDIDATE_CLOSE = 5
+_DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "candidate_close": 30, "close": 15}
 _TERMINATE_GRACE = 2
 _KILL_GRACE = 3
 _SUPERVISOR_GRACE = _TERMINATE_GRACE + _KILL_GRACE + 2
@@ -44,7 +43,7 @@ logger = logging.getLogger(__name__)
 def shared_timeouts(config):
     overrides = config.get("shared_world_timeouts", {})
     if not isinstance(overrides, Mapping) or set(overrides) - _DEFAULT_TIMEOUTS.keys():
-        raise ValueError("shared_world_timeouts accepts startup, call, reset, candidate and close")
+        raise ValueError("shared_world_timeouts accepts startup, call, reset, candidate, candidate_close and close")
     timeouts = dict(_DEFAULT_TIMEOUTS)
     for name, value in overrides.items():
         if (
@@ -302,22 +301,28 @@ def _supervise(control, sock, worker, n_envs):
                 pass  # The caller may have exited before the tree was reaped.
 
 
-def finish_candidate(process, pidfd, *, received):
+def finish_candidate(process, pidfd, *, received, close_timeout, status=None):
     """Reap the disposable process before accepting its snapshot or reporting failure."""
     if pidfd is None:  # Startup input has yet to reach the candidate.
         return _reap_gated_process(process), False
     try:
         forced = False
-        if not wait([pidfd], timeout=_CANDIDATE_CLOSE if received else 0):
+        start = time.monotonic()
+        if not wait([pidfd], timeout=close_timeout if received else 0):
             forced = True
             if received:
                 logger.warning(
-                    "Terminating RoboDojo reset candidate %s after Kit close timeout", process.pid
+                    "Terminating RoboDojo reset candidate %s after Kit close timeout: status=%s elapsed=%.3fs limit=%.3fs",
+                    process.pid, status, time.monotonic() - start, close_timeout,
                 )
             _signal_pidfd(pidfd, signal.SIGTERM)
             if not wait([pidfd], timeout=_TERMINATE_GRACE):
                 _signal_pidfd(pidfd, signal.SIGKILL)
-        return _reap(process, pidfd, time.monotonic() + _KILL_GRACE), forced
+        pid = process.pid
+        exitcode = _reap(process, pidfd, time.monotonic() + _KILL_GRACE)
+        logger.info("RoboDojo reset candidate %s reaped: status=%s exit=%s forced=%s elapsed=%.3fs",
+                    pid, status, exitcode, forced, time.monotonic() - start)
+        return exitcode, forced
     finally:
         os.close(pidfd)
 

@@ -204,7 +204,10 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
         finally:
             parent.close()
             try:
-                exitcode, forced = finish_candidate(process, pidfd, received=received)
+                exitcode, forced = finish_candidate(
+                    process, pidfd, received=received,
+                    close_timeout=shared_timeouts(config)["candidate_close"], status=status,
+                )
                 if received and (forced or exitcode != 0):
                     raise RuntimeError(
                         f"Candidate did not close normally (exit={exitcode}, forced={forced})"

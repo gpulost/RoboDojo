@@ -162,6 +162,7 @@ these defaults.
 | `call` | 120 | Ordinary RPCs such as `step`, `get_obs`, and `check_seeds` |
 | `reset` | 900 | Full reset RPC, including candidate preparation, cleanup, and live restore |
 | `candidate` | 600 | Total budget for candidate startup, settling, snapshot transfer, and any retry |
+| `candidate_close` | 30 | Graceful candidate teardown after a complete result arrives |
 | `close` | 15 | Close acknowledgement and, separately, graceful Kit exit |
 
 The RPC deadline applies to sending the request and receiving the complete
@@ -170,9 +171,12 @@ bounded cleanup. Create a fresh `VectorEnv` before continuing. A candidate
 timeout that reaches the caller as a reset error leaves a usable live scene
 eligible for retry because the candidate runs before live restore. Allow room
 in `reset` for the candidate budget, candidate cleanup, and live restore when
-tuning for slower hosts. Once a complete snapshot arrives, the candidate has
-up to five seconds for graceful Kit exit. Forced cleanup uses a two-second
-termination grace followed by up to three seconds for kill and reaping.
+tuning for slower hosts. Once a complete result arrives, each candidate has a
+separate `candidate_close` grace for teardown; this grace is not part of the
+`candidate` deadline, but the outer `reset` RPC deadline still applies and can
+end it early. A forced or nonzero candidate exit always rejects its snapshot and
+invalidates the live world. Forced cleanup uses a two-second termination grace
+followed by up to three seconds for kill and reaping.
 If a candidate exhausts its bounded camera-readiness attempts, the runtime
 reaps it and tries one fresh candidate with the same layouts and seeds within
 the remaining candidate budget. Other errors do not trigger a camera rebuild.
