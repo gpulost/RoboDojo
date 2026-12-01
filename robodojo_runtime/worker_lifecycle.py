@@ -62,6 +62,28 @@ def _remaining(deadline):
     return max(0, deadline - time.monotonic())
 
 
+def _wait_supervisor_exit(process, timeout):
+    """Wait for a child to become waitable, rather than for pipe EOF.
+
+    On Linux a multiprocessing sentinel pipe can reach EOF while the child
+    is still completing exit; a following waitpid(WNOHANG) can then return 0.
+    A pidfd only becomes readable after the task reaches an exited state.
+    """
+    if process.exitcode is not None:
+        return True
+    try:
+        pidfd = open_pidfd(process.pid)
+    except ProcessLookupError:
+        # Another multiprocessing cleanup may already have reaped the child.
+        if process.exitcode is not None:
+            return True
+        raise
+    try:
+        return bool(wait([pidfd], timeout=timeout))
+    finally:
+        os.close(pidfd)
+
+
 class FramedSocket:
     """Use one deadline for every blocking operation in a pickled exchange."""
 
@@ -381,7 +403,7 @@ class SharedWorker:
             ok, result = self._request("close", (clear_cache,), self._deadline("close"))
             if not ok:
                 raise RuntimeError(result)
-            if not wait([self._process.sentinel], timeout=self._timeouts["close"]):
+            if not _wait_supervisor_exit(self._process, self._timeouts["close"]):
                 raise TimeoutError("RoboDojo shared worker did not exit after close acknowledgement")
         except BaseException as error:
             self._abort(error)
@@ -407,7 +429,9 @@ class SharedWorker:
                         self._control.shutdown(socket.SHUT_WR)
                     with suppress(OSError):
                         self._rpc.socket.shutdown(socket.SHUT_RDWR)
-                self._process.join(_SUPERVISOR_GRACE if force else 0)
+                if force and not _wait_supervisor_exit(self._process, _SUPERVISOR_GRACE):
+                    raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
+                self._process.join(0)
                 if self._process.exitcode is None:
                     raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
                 supervisor_exit = self._process.exitcode

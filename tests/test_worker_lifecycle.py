@@ -22,6 +22,7 @@ import struct
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ import numpy as np
 import pytest
 
 from robodojo_runtime import bridge, shared_world
-from robodojo_runtime.worker_lifecycle import open_pidfd
+from robodojo_runtime.worker_lifecycle import _wait_supervisor_exit, open_pidfd
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process ownership")
 
@@ -40,6 +41,34 @@ _CANDIDATE_WORKER = shared_world._candidate_worker
 _HANGING_SEED = 13
 _CLEANUP_ALLOWANCE = 6
 _UNCLOSED_WORLD = None
+
+
+def test_supervisor_wait_requires_process_exit_not_sentinel_eof():
+    """Sentinel readability alone does not imply waitpid can reap a child."""
+    from multiprocessing.connection import wait
+
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(read_fd)
+        os.close(write_fd)
+        time.sleep(0.5)
+        os._exit(0)
+    os.close(write_fd)
+    process = SimpleNamespace(pid=child, exitcode=None)
+    try:
+        assert wait([read_fd], timeout=1)  # EOF can precede process exit.
+        assert not _wait_supervisor_exit(process, 0.05)
+        assert _wait_supervisor_exit(process, 2)
+        waited, status = os.waitpid(child, os.WNOHANG)
+        assert waited == child and os.waitstatus_to_exitcode(status) == 0
+        child = None
+    finally:
+        os.close(read_fd)
+        if child is not None:
+            with suppress(ProcessLookupError):
+                os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
 
 
 class _ProcessIdentity(NamedTuple):
