@@ -583,19 +583,22 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
 
 class _RemoteEnv:
     def __init__(self, task_config: dict, *, n_envs: int | None = None):
+        self._shared_worker = None
+        if n_envs is not None:
+            from robodojo_runtime.worker_lifecycle import SharedWorker
+
+            self._shared_worker = SharedWorker(_worker, task_config, n_envs)
+            return
         context = multiprocessing.get_context("spawn")
         self.connection, child = context.Pipe()
-        self.shared = n_envs is not None
-        self.process = context.Process(target=_worker, args=(child, task_config, n_envs))
+        self.process = context.Process(target=_worker, args=(child, task_config))
         self.process.start()
         child.close()
         try:
-            if self.shared and not self.connection.poll(600):
-                raise TimeoutError("Timed out starting the RoboDojo shared world")
             self._receive()
         except BaseException:
             self.connection.close()
-            self._join(check_exit=False)
+            self.process.join()
             raise
 
     def _receive(self):
@@ -605,45 +608,28 @@ class _RemoteEnv:
         return result
 
     def call(self, method: str, *args):
+        if self._shared_worker is not None:
+            return self._shared_worker.call(method, *args)
         self.connection.send((method, args))
         return self._receive()
 
     def close(self, clear_cache: bool):
+        if self._shared_worker is not None:
+            self._shared_worker.close(clear_cache)
+            return
         try:
-            if self.shared:
-                self.connection.send(("close", (clear_cache,)))
-                if not self.connection.poll(15):
-                    raise TimeoutError("Timed out closing the RoboDojo shared world")
-                self._receive()
-            else:
-                self.call("close", clear_cache)
+            self.call("close", clear_cache)
         finally:
             self.connection.close()
-            self._join()
-
-    def _join(self, *, check_exit=True):
-        if not self.shared:
             self.process.join()
-            return
-        self.process.join(timeout=15)
-        if self.process.is_alive():
-            logger.warning("Terminating RoboDojo shared worker %s after teardown timeout", self.process.pid)
-            self.process.terminate()
-            self.process.join(timeout=2)
-        if self.process.is_alive():
-            self.process.kill()
-            self.process.join()
-        exitcode = self.process.exitcode
-        self.process.close()
-        if check_exit and exitcode:
-            raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
 
 
 class VectorEnv:
     """RLinf bridge with globally indexed reset seeds.
 
     task_config accepts task_name, env_cfg_type, source_root, save_dir,
-    cuda_device, headless, random, max_episode_steps, action_dims and shared_world.
+    cuda_device, headless, random, max_episode_steps, action_dims, shared_world
+    and shared_world_timeouts.
     Vector actions and state use left arm, right arm, left gripper, right
     gripper ordering; action_dims defaults to (6, 6, 1, 1) for ARX-X5.
     Dictionary chunks have those four joint keys, each shaped (N, H, width).
@@ -751,15 +737,14 @@ class VectorEnv:
 
     def close(self, clear_cache: bool = True) -> None:
         """Close every owned slot even if one slot reports a cleanup error."""
-        if self._closed:
-            return
-        owns_app = self.n_envs == 1 and self._shared is None
-        if owns_app and threading.current_thread() is not threading.main_thread():
-            raise RuntimeError("Isaac teardown must run on the main thread")
-        self._closed = True
         if self._shared is not None:
             self._shared.close(clear_cache)
             return
+        if self._closed:
+            return
+        if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("Isaac teardown must run on the main thread")
+        self._closed = True
         errors = []
         for env in self.envs:
             try:

@@ -1,10 +1,11 @@
 """One Isaac scene with independent RoboDojo episode boundaries."""
 
 from copy import deepcopy
-import logging
 import multiprocessing
 import random
+import socket
 import threading
+import time
 import traceback
 
 import numpy as np
@@ -16,11 +17,19 @@ from robodojo_runtime.bridge import (
     _reset_layouts,
     _training_observation,
 )
+from robodojo_runtime.worker_lifecycle import (
+    FramedSocket,
+    finish_candidate,
+    open_pidfd,
+    shared_timeouts,
+)
 
-logger = logging.getLogger(__name__)
-_CANDIDATE_TIMEOUT = 600
 _FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
 _BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
+
+
+class _CandidateCleanupError(RuntimeError):
+    pass
 
 
 def _as_numpy(value):
@@ -107,39 +116,46 @@ def _candidate_worker(connection, config, layouts, seeds, gpu):
             native.close(False)
 
 
+def _start_candidate(sock, worker):
+    with sock:
+        connection = FramedSocket(sock)
+        try:
+            args = connection.recv()
+        except EOFError:
+            return
+        worker(connection, *args)
+
+
 def _prepare_candidate(config, layouts, seeds, gpu):
     """Settle the requested episodes in a disposable stage before touching peers."""
+    deadline = time.monotonic() + shared_timeouts(config)["candidate"]
     context = multiprocessing.get_context("spawn")
-    parent, child = context.Pipe(duplex=False)
-    process = context.Process(target=_candidate_worker, args=(child, config, layouts, seeds, gpu))
-    try:
+    parent, child = socket.socketpair()
+    with parent, child:
+        process = context.Process(target=_start_candidate, args=(child, _candidate_worker))
         process.start()
-    except BaseException:
-        parent.close()
         child.close()
-        raise
-    child.close()
-    try:
-        if not parent.poll(_CANDIDATE_TIMEOUT):
-            raise TimeoutError("Timed out preparing RoboDojo reset candidate")
+        received = False
+        pidfd = None
         try:
-            ok, result = parent.recv()
-        except EOFError as error:
+            pidfd = open_pidfd(process.pid)
+            connection = FramedSocket(parent)
+            connection.send((config, layouts, seeds, gpu), deadline)
+            ok, result = connection.recv(deadline)
+            received = True
+            if not ok:
+                raise RuntimeError(result)
+            return result
+        except TimeoutError as error:
+            raise TimeoutError("Timed out preparing RoboDojo reset candidate") from error
+        except (EOFError, OSError) as error:
             raise RuntimeError("RoboDojo reset candidate exited without a snapshot") from error
-        if not ok:
-            raise RuntimeError(result)
-        return result
-    finally:
-        parent.close()
-        process.join(timeout=5)
-        if process.is_alive():
-            logger.warning("Reset candidate Isaac teardown timed out, terminating worker %s", process.pid)
-            process.terminate()
-            process.join(timeout=2)
-        if process.is_alive():
-            process.kill()
-            process.join()
-        process.close()
+        finally:
+            parent.close()
+            try:
+                finish_candidate(process, pidfd, received=received)
+            except Exception as error:
+                raise _CandidateCleanupError("Could not reap RoboDojo reset candidate") from error
 
 
 def _restore_state(env, lane, state):
@@ -288,7 +304,11 @@ class SharedWorld(NativeEnv):
                 raise
             self._usable = True
         else:
-            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
+            try:
+                states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
+            except _CandidateCleanupError:
+                self._usable = False
+                raise
             self._usable = False
             self._apply_reset(lanes, layouts, seeds, states)
             self._usable = True

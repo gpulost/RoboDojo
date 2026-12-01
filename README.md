@@ -130,8 +130,40 @@ with fresh simulation seeds. Other tasks and robot configurations should
 use isolated slots.
 
 Spawned processes require an application entry point guarded with
-`if __name__ == "__main__"`. The shared world runs in one owned worker
-process. Restore transfers observable pose, velocity and control state.
+`if __name__ == "__main__"`. The shared world runs in one live Isaac process.
+A dedicated CPU supervisor uses Linux pidfds and subreaper support to clean up
+that worker's private process group, including any reset candidate still running
+when the live worker exits. Each candidate inherits the live worker's session
+and GPU assignment.
+
+Shared-world deadlines are configured in the `shared_world_timeouts` mapping
+inside `task_config`. Values are positive finite seconds and omitted keys use
+these defaults.
+
+| Key | Default | Covers |
+| --- | ---: | --- |
+| `startup` | 600 | Live worker initialization and readiness reply |
+| `call` | 120 | Ordinary RPCs such as `step`, `get_obs`, and `check_seeds` |
+| `reset` | 900 | Full reset RPC, including candidate preparation, cleanup, and live restore |
+| `candidate` | 600 | Candidate startup, settling, and snapshot transfer |
+| `close` | 15 | Close acknowledgement and, separately, graceful Kit exit |
+
+The RPC deadline applies to sending the request and receiving the complete
+reply. A live RPC timeout or disconnect closes the shared vector and starts
+bounded cleanup. Create a fresh `VectorEnv` before continuing. A candidate
+timeout that reaches the caller as a reset error leaves a usable live scene
+eligible for retry because the candidate runs before live restore. Allow room
+in `reset` for the candidate budget, candidate cleanup, and live restore when
+tuning for slower hosts. Once a complete snapshot arrives, the candidate has
+up to five seconds for graceful Kit exit. Forced cleanup uses a two-second
+termination grace followed by up to three seconds for kill and reaping.
+
+`VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
+Close during an active call cancels the call and reaps the worker tree.
+Close can be called again after cleanup. The isolated-slot path uses its
+existing lifecycle and configuration.
+
+Restore transfers observable pose, velocity and control state.
 PhysX solver and contact caches are private to the scene, so exact
 contact-rich trajectory parity requires independent verification.
 

@@ -13,6 +13,7 @@ def test_shared_vector_routes_global_seeds_and_dictionary_actions(monkeypatch):
 
     class Scene:
         def __init__(self, config, *, n_envs):
+            self.closed = False
             events.append(("construct", config["shared_world"], n_envs))
 
         def call(self, method, *args):
@@ -32,7 +33,9 @@ def test_shared_vector_routes_global_seeds_and_dictionary_actions(monkeypatch):
             return [seed < 2 for seed in seeds]
 
         def close(self, clear_cache):
-            events.append(("close", clear_cache))
+            if not self.closed:
+                self.closed = True
+                events.append(("close", clear_cache))
 
     monkeypatch.setattr(bridge, "_RemoteEnv", Scene)
     env = bridge.VectorEnv({"shared_world": True}, 4, [0, 1, 2, 3])

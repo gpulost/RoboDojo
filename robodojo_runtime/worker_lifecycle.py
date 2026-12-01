@@ -1,0 +1,426 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Bounded IPC and Linux process ownership for a shared RoboDojo world."""
+
+import ctypes
+import logging
+import math
+import multiprocessing
+import os
+import platform
+import signal
+import socket
+import struct
+import threading
+import time
+from collections.abc import Mapping
+from contextlib import suppress
+from multiprocessing.connection import wait
+from multiprocessing.reduction import ForkingPickler
+from multiprocessing.util import Finalize
+
+
+_DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "close": 15}
+_CANDIDATE_CLOSE = 5
+_TERMINATE_GRACE = 2
+_KILL_GRACE = 3
+_SUPERVISOR_GRACE = _TERMINATE_GRACE + _KILL_GRACE + 2
+_FRAME_SIZE = struct.Struct("!Q")
+logger = logging.getLogger(__name__)
+
+
+def shared_timeouts(config):
+    overrides = config.get("shared_world_timeouts", {})
+    if not isinstance(overrides, Mapping) or set(overrides) - _DEFAULT_TIMEOUTS.keys():
+        raise ValueError("shared_world_timeouts accepts startup, call, reset, candidate and close")
+    timeouts = dict(_DEFAULT_TIMEOUTS)
+    for name, value in overrides.items():
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"shared_world_timeouts.{name} must be positive finite seconds")
+        timeouts[name] = value
+    return timeouts
+
+
+def _remaining(deadline):
+    return max(0, deadline - time.monotonic())
+
+
+class FramedSocket:
+    """Use one deadline for every blocking operation in a pickled exchange."""
+
+    def __init__(self, sock):
+        self.socket = sock
+
+    def _set_timeout(self, deadline):
+        timeout = None if deadline is None else _remaining(deadline)
+        if timeout == 0:
+            raise TimeoutError
+        self.socket.settimeout(timeout)
+
+    def send(self, value, deadline=None):
+        payload = ForkingPickler.dumps(value)
+        self._set_timeout(deadline)
+        self.socket.sendall(_FRAME_SIZE.pack(len(payload)))
+        self._set_timeout(deadline)
+        self.socket.sendall(payload)
+
+    def _read(self, view, deadline):
+        while view:
+            self._set_timeout(deadline)
+            size = self.socket.recv_into(view)
+            if not size:
+                raise EOFError
+            view = view[size:]
+
+    def recv(self, deadline=None):
+        header = bytearray(_FRAME_SIZE.size)
+        self._read(memoryview(header), deadline)
+        (size,) = _FRAME_SIZE.unpack(header)
+        payload = bytearray(size)
+        self._read(memoryview(payload), deadline)
+        return ForkingPickler.loads(payload)
+
+    def close(self):
+        self.socket.close()
+
+
+def _set_subreaper():
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+
+
+def _pidfd_syscall(number, *args):
+    # Python builds with older headers can omit the wrappers. The two shared
+    # GPU binding architectures use the same Linux pidfd syscall numbers.
+    if platform.system() != "Linux" or platform.machine() not in {"x86_64", "aarch64"}:
+        raise RuntimeError("RoboDojo shared workers require Linux pidfd support")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    result = libc.syscall(number, *args)
+    if result < 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    return result
+
+
+def open_pidfd(pid):
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    return _pidfd_syscall(434, pid, 0)
+
+
+def _signal_pidfd(pidfd, sig):
+    with suppress(ProcessLookupError):
+        if hasattr(signal, "pidfd_send_signal"):
+            signal.pidfd_send_signal(pidfd, sig)
+        else:
+            _pidfd_syscall(424, pidfd, sig, None, 0)
+
+
+def _start_live(gate, sock, worker, n_envs):
+    with gate, sock:
+        os.setsid()
+        gate.sendall(b"R")
+        # The supervisor must know it owns the session before any native
+        # initialization or descendant launch. EOF cancels this launch.
+        if gate.recv(1) != b"S":
+            return
+        gate.close()
+        channel = FramedSocket(sock)
+        try:
+            config = channel.recv()
+        except EOFError:
+            return
+        worker(channel, config, n_envs)
+
+
+def _reap(process, pidfd, deadline):
+    if not wait([pidfd], timeout=_remaining(deadline)):
+        raise TimeoutError(f"Could not reap RoboDojo process {process.pid} after SIGKILL")
+    exitcode = process.exitcode  # Reap the direct child through multiprocessing.
+    process.join(0)
+    process.close()
+    return exitcode
+
+
+def _reap_gated_process(process):
+    process.join(_KILL_GRACE)
+    exitcode = process.exitcode
+    if exitcode is None:
+        raise TimeoutError(f"Could not reap gated RoboDojo process {process.pid}")
+    process.close()
+    return exitcode
+
+
+def _signal_group(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _reap_live_tree(process, pidfd, owns_group, abort):
+    if owns_group:
+        # No Process polling, joining or child launch precedes these signals.
+        # The unreaped session leader pins this PGID even if it already died.
+        if abort and not wait([pidfd], timeout=0):
+            _signal_group(process.pid, signal.SIGTERM)
+            wait([pidfd], timeout=_TERMINATE_GRACE)
+        _signal_group(process.pid, signal.SIGKILL)
+    else:
+        _signal_pidfd(pidfd, signal.SIGKILL)
+    deadline = time.monotonic() + _KILL_GRACE
+    exitcode = _reap(process, pidfd, deadline)
+    # Only the dedicated subreaper runs this wait. Its sole child created the
+    # session so any remaining children are adopted from that live worker.
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return exitcode
+        if not pid:
+            remaining = _remaining(deadline)
+            if not remaining:
+                raise TimeoutError("Could not reap RoboDojo shared worker descendants")
+            time.sleep(min(0.01, remaining))
+
+
+def _supervise(control, sock, worker, n_envs):
+    process = pidfd = owner_pidfd = None
+    owns_group = False
+    abort = True
+    exitcode = error = None
+    with control, sock:
+        try:
+            owner_pid = multiprocessing.parent_process().pid
+            if os.getppid() != owner_pid:
+                return
+            owner_pidfd = open_pidfd(owner_pid)
+            if os.getppid() != owner_pid:
+                return
+            # Stay available to reap if the caller's own group is shut down.
+            os.setsid()
+            _set_subreaper()
+            # Keep the session leader waitable even if the caller ignores SIGCHLD.
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            context = multiprocessing.get_context("spawn")
+            gate, child_gate = socket.socketpair()
+            with gate, child_gate:
+                live = context.Process(target=_start_live, args=(child_gate, sock, worker, n_envs))
+                live.start()
+                process = live
+                child_gate.close()
+                sock.close()
+                pidfd = open_pidfd(process.pid)
+                cancellation = {control, owner_pidfd}
+                watch = [*cancellation, pidfd]
+                ready = wait([*watch, gate])
+                if ready == [gate] and gate.recv(1) == b"R":
+                    owns_group = True
+                    gate.sendall(b"S")
+                    abort = not cancellation.isdisjoint(wait(watch))
+        except Exception as failure:
+            error = f"RoboDojo shared worker supervisor failed: {failure}"
+        finally:
+            sock.close()
+            if owner_pidfd is not None:
+                os.close(owner_pidfd)
+            if process is not None:
+                try:
+                    if pidfd is None:  # Native startup is still gated.
+                        process.kill()
+                        exitcode = _reap_gated_process(process)
+                    else:
+                        exitcode = _reap_live_tree(process, pidfd, owns_group, abort)
+                except Exception as failure:
+                    error = str(failure)
+                finally:
+                    if pidfd is not None:
+                        os.close(pidfd)
+            try:
+                FramedSocket(control).send((exitcode, error), time.monotonic() + 1)
+            except (EOFError, OSError):
+                pass  # The caller may have exited before the tree was reaped.
+
+
+def finish_candidate(process, pidfd, *, received):
+    """Reap the disposable process before accepting its snapshot or reporting failure."""
+    if pidfd is None:  # Startup input has yet to reach the candidate.
+        _reap_gated_process(process)
+        return
+    try:
+        if not wait([pidfd], timeout=_CANDIDATE_CLOSE if received else 0):
+            if received:
+                logger.warning(
+                    "Terminating RoboDojo reset candidate %s after Kit close timeout", process.pid
+                )
+            _signal_pidfd(pidfd, signal.SIGTERM)
+            if not wait([pidfd], timeout=_TERMINATE_GRACE):
+                _signal_pidfd(pidfd, signal.SIGKILL)
+        _reap(process, pidfd, time.monotonic() + _KILL_GRACE)
+    finally:
+        os.close(pidfd)
+
+
+def _close_owner_sockets(control, rpc):
+    # Finalize runs before multiprocessing waits for non-daemon children.
+    for sock in (control, rpc):
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_WR)
+        sock.close()
+
+
+class SharedWorker:
+    """Own a shared world's RPC lifecycle and its dedicated process supervisor."""
+
+    def __init__(self, worker, config, n_envs):
+        self._timeouts = shared_timeouts(config)
+        self._state = threading.Lock()
+        self._done = threading.Event()
+        self._busy = self._closed = False
+        caller, live = socket.socketpair()
+        control, supervisor = socket.socketpair()
+        self._rpc = FramedSocket(caller)
+        self._control = control
+        self._process = multiprocessing.get_context("spawn").Process(
+            target=_supervise, args=(supervisor, live, worker, n_envs)
+        )
+        deadline = self._deadline("startup")
+        with live, supervisor:
+            try:
+                self._process.start()
+            except BaseException:
+                caller.close()
+                control.close()
+                raise
+        self._finalizer = Finalize(self, _close_owner_sockets, (control, caller), exitpriority=10)
+        try:
+            self._rpc.send(config, deadline)
+            ok, result = self._rpc.recv(deadline)
+            if not ok:
+                raise RuntimeError(result)
+        except BaseException as error:
+            self._abort(error)
+            if isinstance(error, TimeoutError):
+                raise TimeoutError("Timed out starting the RoboDojo shared world") from error
+            if isinstance(error, (EOFError, OSError)):
+                raise RuntimeError("RoboDojo shared worker exited during startup") from error
+            raise
+
+    def _deadline(self, name):
+        return time.monotonic() + self._timeouts[name]
+
+    def _request(self, method, args, deadline):
+        self._rpc.send((method, args), deadline)
+        return self._rpc.recv(deadline)
+
+    def call(self, method, *args):
+        with self._state:
+            if self._closed:
+                raise RuntimeError("RoboDojo shared world is closed")
+            if self._busy:
+                raise RuntimeError("A RoboDojo shared world call is already in progress")
+            self._busy = True
+        try:
+            deadline = self._deadline("reset" if method == "reset" else "call")
+            ok, result = self._request(method, args, deadline)
+        except BaseException as error:
+            with self._state:
+                closing = self._closed
+                self._closed = True
+            if not closing:
+                self._abort(error)
+            if closing:
+                raise RuntimeError("RoboDojo shared world was closed during the call") from error
+            if isinstance(error, TimeoutError):
+                raise TimeoutError(f"Timed out in RoboDojo shared world {method}") from error
+            if isinstance(error, (EOFError, OSError)):
+                raise RuntimeError(f"RoboDojo shared worker exited during {method}") from error
+            raise
+        else:
+            with self._state:
+                if self._closed:
+                    raise RuntimeError("RoboDojo shared world was closed during the call")
+                self._busy = False
+            if not ok:
+                raise RuntimeError(result)
+            return result
+
+    def close(self, clear_cache):
+        with self._state:
+            closing = self._closed
+            self._closed = True
+            busy = self._busy
+        if closing:
+            if not self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE):
+                raise TimeoutError("Timed out waiting for RoboDojo shared world cleanup")
+            return
+        if busy:
+            self._shutdown(force=True)
+            return
+        try:
+            ok, result = self._request("close", (clear_cache,), self._deadline("close"))
+            if not ok:
+                raise RuntimeError(result)
+            if not wait([self._process.sentinel], timeout=self._timeouts["close"]):
+                raise TimeoutError("RoboDojo shared worker did not exit after close acknowledgement")
+        except BaseException as error:
+            self._abort(error)
+            if isinstance(error, TimeoutError):
+                raise TimeoutError("Timed out closing the RoboDojo shared world") from error
+            if isinstance(error, (EOFError, OSError)):
+                raise RuntimeError("RoboDojo shared worker exited before acknowledging close") from error
+            raise
+        self._shutdown(force=False)
+
+    def _abort(self, original_error):
+        try:
+            self._shutdown(force=True)
+        except Exception as cleanup_error:
+            original_error.add_note(str(cleanup_error))
+
+    def _shutdown(self, *, force):
+        try:
+            with self._control:
+                if force:
+                    # Wake the supervisor and any thread blocked on this RPC.
+                    with suppress(OSError):
+                        self._control.shutdown(socket.SHUT_WR)
+                    with suppress(OSError):
+                        self._rpc.socket.shutdown(socket.SHUT_RDWR)
+                self._process.join(_SUPERVISOR_GRACE if force else 0)
+                if self._process.exitcode is None:
+                    raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
+                supervisor_exit = self._process.exitcode
+                self._process.close()
+                if supervisor_exit:
+                    raise RuntimeError(f"RoboDojo shared worker supervisor exited with code {supervisor_exit}")
+                status = FramedSocket(self._control)
+                exitcode, error = status.recv(time.monotonic() + 1)
+                if error:
+                    raise RuntimeError(error)
+                if not force and exitcode:
+                    raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
+        finally:
+            self._finalizer.cancel()
+            self._rpc.close()
+            self._done.set()
