@@ -123,10 +123,13 @@ class RobotManager:
         for env_idx in env_idx_list:
             self.control_manager.update_prev_control(env_idx, MetaControl(state_dict[env_idx]))
 
-    def set_origin_endpose(self):
+    def set_origin_endpose(self, env_idx_list=None):
+        if env_idx_list is None:
+            env_idx_list = range(self.num_envs)
+        env_idx_list = list(env_idx_list)
         for idx, robot in enumerate(self.robot_list):
             delta_endpose = self.get_delta_endpose(robot)
-            for env_idx in range(self.num_envs):
+            for env_idx in env_idx_list:
                 self.robot_origin_endpose[env_idx][robot.arm_name] = deepcopy(delta_endpose[env_idx])
 
     def get_real_endpose(self, robot, env_idx_list=None, is_relative=True):

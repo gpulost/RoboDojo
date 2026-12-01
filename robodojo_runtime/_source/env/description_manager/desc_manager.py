@@ -52,6 +52,22 @@ class DescManager:
         for env_idx in range(self.num_envs):
             self.get_random_description(env_idx=env_idx)
 
+    def reset_selected(self, env_idx_list):
+        indices = list(env_idx_list)
+        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
+            raise IndexError("invalid or duplicate lane index")
+        for env_idx in indices:
+            self.instruction[env_idx] = []
+            self.get_random_description(env_idx=env_idx)
+
+    def get_one_description_for(self, env_idx):
+        if not 0 <= env_idx < self.num_envs:
+            raise IndexError("invalid lane index")
+        if not self.instruction[env_idx]:
+            return ""
+        self._set_env_seed(env_idx)
+        return np.random.choice(self.instruction[env_idx])
+
     def get_random_description(self, env_idx):
         if self.templates[env_idx] is None:
             return
@@ -77,11 +93,4 @@ class DescManager:
                     break
 
     def get_one_description(self):
-        desc = []
-        for env_idx in range(self.num_envs):
-            if len(self.instruction[env_idx]) > 0:
-                self._set_env_seed(env_idx)
-                desc.append(np.random.choice(self.instruction[env_idx]))
-            else:
-                desc.append("")
-        return desc
+        return [self.get_one_description_for(env_idx) for env_idx in range(self.num_envs)]

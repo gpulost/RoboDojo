@@ -133,3 +133,12 @@ class ControlManager:  # Control sequences for all environments
     def reset(self):  # clean all queue
         self.control_queue = [ControlSeq() for _ in range(self.num_envs)]  # create queue
         self.prev_control = [dict() for _ in range(self.num_envs)]
+
+    def reset_selected(self, env_idx_list):
+        """Clear only the specified lanes' pending and previous controls."""
+        indices = list(env_idx_list)
+        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
+            raise IndexError("invalid or duplicate lane index")
+        for idx in indices:
+            self.control_queue[idx] = ControlSeq()
+            self.prev_control[idx] = {}

@@ -73,6 +73,12 @@ class ObsManager:
         self.desc_manager.reset()
         self.instruction = self.desc_manager.get_one_description()
 
+    def reset_selected(self, env_idx_list):
+        indices = list(env_idx_list)
+        self.desc_manager.reset_selected(indices)
+        for env_idx in indices:
+            self.instruction[env_idx] = self.desc_manager.get_one_description_for(env_idx)
+
     def get_obs(self, env_idx_list=None):  # batch
         if env_idx_list is None:
             env_idx_list = range(self.num_envs)
