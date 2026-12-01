@@ -1,7 +1,16 @@
+import isaaclab.envs.direct_rl_env as direct_rl_env
 from isaaclab.envs.direct_rl_env import DirectRLEnv
+
+from robodojo_runtime.headless_viewport import headless_viewport_controller
 
 
 class CustomDirectRLEnv(DirectRLEnv):
+    def __init__(self, *args, **kwargs):
+        # DirectRLEnv treats headless RTX sensors as viewport rendering. The
+        # interactive viewport controller is unrelated to sensor products.
+        with headless_viewport_controller(direct_rl_env):
+            super().__init__(*args, **kwargs)
+
     def sim_step(self, render: bool = True):
         is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
 
