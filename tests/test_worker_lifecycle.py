@@ -319,7 +319,7 @@ class _CpuCandidate:
         self.env = SimpleNamespace(config=config, obs_manager=SimpleNamespace())
 
     def close(self, clear_cache):
-        if self.env.config.get("test_camera_retry") in ("close_error", "success_close_error", "ordinary_close_error"):
+        if self.env.config.get("test_camera_retry") in ("close_error", "success_close_error", "ordinary_close_error", "unstable_close_error"):
             raise ValueError("injected candidate close failure")
 
 
@@ -341,6 +341,8 @@ def _settle_candidate(env, layouts, seeds):
             raise RuntimeError("Candidate camera was not ready after 20 attempts")
         if mode == "ordinary_close_error":
             raise ValueError("original candidate failure")
+        if mode in ("unstable_close_error", "unstable_fixed"):
+            raise shared_world._CandidateUnstable([0], "UnStableError: unstable fixture")
         if mode in ("always", "close_error") or (mode == "once" and not previous):
             raise CandidateCameraTimeout("test structured timeout")
     if hanging:
@@ -510,9 +512,24 @@ def _candidate_with_close_error(directory, mode):
             assert "original candidate failure" in str(exc.value)
         if mode == "close_error":
             assert "test structured timeout" in str(exc.value)
+        if mode == "unstable_close_error":
+            assert "_CandidateCleanupError" in str(exc.value) and "UnStableError" in str(exc.value)
+            (directory / "unstable-cleanup-error.txt").write_text(str(exc.value))
         assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
         with pytest.raises(RuntimeError, match="needs to be recreated"):
             env.get_obs()
+    finally:
+        env.close(False)
+
+
+def _fixed_unstable_ipc(directory):
+    env = _create(_config(directory, test_camera_retry="unstable_fixed", timeouts={"reset": 12, "candidate": 10}))
+    try:
+        with pytest.raises(RuntimeError, match="UnStableError") as exc:
+            env.reset(env_idx=[1], env_seeds=[0, 7])
+        assert "_CandidateUnstable" in str(exc.value)
+        assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
+        (directory / "fixed-unstable-error.txt").write_text(str(exc.value))
     finally:
         env.close(False)
 
@@ -717,6 +734,8 @@ def _cleanup_failed_scenario(directory):
         pytest.param(_candidate_with_close_error, ("close_error",), id="camera-timeout-close-error"),
         pytest.param(_candidate_with_close_error, ("success_close_error",), id="success-close-error"),
         pytest.param(_candidate_with_close_error, ("ordinary_close_error",), id="ordinary-error-and-close-error"),
+        pytest.param(_candidate_with_close_error, ("unstable_close_error",), id="unstable-and-close-error"),
+        pytest.param(_fixed_unstable_ipc, (), id="fixed-unstable-ipc"),
         pytest.param(_candidate_timeout, (), id="candidate-timeout"),
         pytest.param(_reset_timeout, (), id="reset-timeout"),
         pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),

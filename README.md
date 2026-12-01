@@ -175,7 +175,14 @@ up to five seconds for graceful Kit exit. Forced cleanup uses a two-second
 termination grace followed by up to three seconds for kill and reaping.
 If a candidate exhausts its bounded camera-readiness attempts, the runtime
 reaps it and tries one fresh candidate with the same layouts and seeds within
-the remaining candidate budget. Other candidate errors are not retried.
+the remaining candidate budget. Other errors do not trigger a camera rebuild.
+For `random=true`, a candidate with a confirmed unstable layout resamples only
+the failed lanes, using temporary lane RNGs. At most eight layout selections
+are tried under the same candidate deadline; each selection may itself use one
+camera-readiness rebuild, for at most sixteen candidate processes. Successful
+reset commits the selected RNG states; exhaustion reports an unstable scene and
+leaves the live scene and its lane RNGs unchanged. Fixed-layout resets do not
+resample layouts inside the runtime.
 
 `VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
 Close during an active call cancels the call and reaps the worker tree.

@@ -1,4 +1,7 @@
 import multiprocessing
+import random
+import sys
+import traceback
 import threading
 from types import SimpleNamespace
 
@@ -6,6 +9,107 @@ import numpy as np
 import pytest
 
 from robodojo_runtime import bridge, shared_world
+
+
+def _stability_world(monkeypatch, *, random_mode):
+    world = object.__new__(shared_world.SharedWorld)
+    world.env = SimpleNamespace(sim=object(), seed_manager=SimpleNamespace(
+        seed_info=list(range(1000)), get_seed_scene_info=lambda i: i),
+        scene_manager=SimpleNamespace(validate_shared_rigid_layouts=lambda *args: None))
+    world._closed = False
+    world._usable = True
+    world._initialized = [True] * 4
+    world._terminated = [False] * 4
+    world._truncated = [False] * 4
+    world._last_obs = [None] * 4
+    world._layout_rngs = [random.Random(800 + i) for i in range(4)]
+    world._fixtures = world._gpu = None
+    world.random = random_mode
+    world.task_config = {}
+    world._apply_reset = lambda lanes, layouts, seeds, states: None
+    monkeypatch.setattr(shared_world, '_validate_layouts', lambda layouts, fixtures: None)
+    return world
+
+
+def test_random_unstable_resamples_only_failed_lane_and_commits(monkeypatch):
+    world = _stability_world(monkeypatch, random_mode=True)
+    before = [r.getstate() for r in world._layout_rngs]
+    calls = []
+    def prepare(config, layouts, seeds, gpu, *, deadline):
+        calls.append((list(layouts), list(seeds), deadline))
+        if len(calls) == 1:
+            raise shared_world._CandidateUnstable([0], 'UnStableError: lane 0')
+        return []
+    monkeypatch.setattr(shared_world, '_prepare_candidate', prepare)
+    world.reset([3, 1], [7, 5])
+    assert len(calls) == 2 and calls[0][2] == calls[1][2]
+    assert (calls[0][0][0], calls[0][1][0]) != (calls[1][0][0], calls[1][1][0])
+    assert (calls[0][0][1], calls[0][1][1]) == (calls[1][0][1], calls[1][1][1])
+    for lane in (0, 2): assert world._layout_rngs[lane].getstate() == before[lane]
+    assert all(world._layout_rngs[lane].getstate() != before[lane] for lane in (1, 3))
+
+
+def test_random_unstable_exhaustion_is_bounded_and_rolls_back(monkeypatch):
+    world = _stability_world(monkeypatch, random_mode=True)
+    before = [r.getstate() for r in world._layout_rngs]
+    calls = []
+    def prepare(config, layouts, seeds, gpu, *, deadline):
+        calls.append((list(layouts), list(seeds), deadline))
+        raise shared_world._CandidateUnstable([1], 'UnStableError: lane 1')
+    monkeypatch.setattr(shared_world, '_prepare_candidate', prepare)
+    with pytest.raises(shared_world.RandomSceneUnstableExhausted, match='remains unstable') as exc:
+        world.reset([3, 1], [7, 5])
+    assert len(calls) == 8 and len({c[2] for c in calls}) == 1
+    assert len({(c[0][0], c[1][0]) for c in calls}) == 1
+    assert len({(c[0][1], c[1][1]) for c in calls}) == 8
+    assert 'UnStableError' not in str(exc.value)
+    assert world._usable and [r.getstate() for r in world._layout_rngs] == before
+
+
+def test_random_unstable_with_camera_retry_has_one_shared_bound(monkeypatch):
+    world = _stability_world(monkeypatch, random_mode=True)
+    calls = []
+    def once(config, layouts, seeds, gpu, deadline):
+        calls.append((list(layouts), list(seeds), deadline))
+        if len(calls) % 2:
+            return 'camera_timeout', 'camera was not ready'
+        return 'unstable', {'lanes': (0,), 'detail': 'UnStableError: unstable'}
+    monkeypatch.setattr(shared_world, '_prepare_candidate_once', once)
+    before = [r.getstate() for r in world._layout_rngs]
+    with pytest.raises(shared_world.RandomSceneUnstableExhausted) as exc:
+        world.reset([3, 1], [7, 5])
+    assert len(calls) == 16 and len({c[2] for c in calls}) == 1
+    for i in range(0, 16, 2): assert calls[i] == calls[i + 1]
+    assert 'UnStableError' not in ''.join(traceback.format_exception(exc.value))
+    assert [r.getstate() for r in world._layout_rngs] == before
+
+
+def test_fixed_unstable_does_not_resample(monkeypatch):
+    world = _stability_world(monkeypatch, random_mode=False)
+    calls=[]
+    def prepare(config, layouts, seeds, gpu):
+        calls.append((layouts, seeds))
+        raise shared_world._CandidateUnstable([0], 'UnStableError: fixed layout')
+    monkeypatch.setattr(shared_world, '_prepare_candidate', prepare)
+    with pytest.raises(shared_world._CandidateUnstable, match='UnStableError'):
+        world.reset([3, 1], [7, 5])
+    assert calls == [([7, 5], [7, 5])]
+
+
+def test_all_unstable_vendor_exception_uses_recorded_lane_flags(monkeypatch):
+    class VendorUnstable(Exception): pass
+    monkeypatch.setitem(sys.modules, 'utils', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'utils.cluttered_generator', SimpleNamespace(UnStableError=VendorUnstable))
+    env = SimpleNamespace(success=[False, False])
+    def fail(*args, **kwargs):
+        raise VendorUnstable('all unstable')
+    monkeypatch.setattr(shared_world, '_reset_layouts', fail)
+    with pytest.raises(shared_world._CandidateUnstable) as exc:
+        shared_world._reset_validated(env, [1, 2], [3, 4])
+    assert exc.value.lanes == (0, 1)
+    env.success = [True, True]
+    with pytest.raises(VendorUnstable):
+        shared_world._reset_validated(env, [1, 2], [3, 4])
 
 
 def test_camera_retry_respects_one_shared_candidate_deadline(monkeypatch):

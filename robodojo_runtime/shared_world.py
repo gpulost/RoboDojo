@@ -1,6 +1,7 @@
 """One Isaac scene with independent RoboDojo episode boundaries."""
 
 from copy import deepcopy
+import logging
 import multiprocessing
 import os
 import random
@@ -32,10 +33,22 @@ _FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
 _CAMERA_READY_TIMEOUT = 30
 _CAMERA_READY_ATTEMPTS = 20
 _BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
+_RANDOM_STABILITY_ATTEMPTS = 8
+logger = logging.getLogger(__name__)
 
 
 class _CandidateCleanupError(RuntimeError):
     pass
+
+
+class _CandidateUnstable(RuntimeError):
+    def __init__(self, lanes, detail):
+        super().__init__(detail)
+        self.lanes = tuple(lanes)
+
+
+class RandomSceneUnstableExhausted(RuntimeError):
+    """Random scene selection exhausted its stability budget."""
 
 
 def _as_numpy(value):
@@ -47,10 +60,16 @@ def _as_numpy(value):
 def _reset_validated(env, layouts, seeds):
     from utils.cluttered_generator import UnStableError
 
-    _reset_layouts(env, layouts, seeds, retry_candidate_camera=True)
+    try:
+        _reset_layouts(env, layouts, seeds, retry_candidate_camera=True)
+    except UnStableError as error:
+        unstable = [i for i, success in enumerate(env.success) if not success]
+        if unstable:
+            raise _CandidateUnstable(unstable, traceback.format_exc()) from error
+        raise
     unstable = [i for i, success in enumerate(env.success) if not success]
     if unstable:
-        raise UnStableError(f"Unstable scene in reset candidate lanes {unstable}")
+        raise _CandidateUnstable(unstable, f"UnStableError: Unstable scene in reset candidate lanes {unstable}")
 
 
 def _active_rigid_bodies(scene, lane):
@@ -114,6 +133,8 @@ def _candidate_worker(connection, config, layouts, seeds, gpu):
             for lane in range(len(seeds))
         ]
         connection.send(("ok", states))
+    except _CandidateUnstable as error:
+        connection.send(("unstable", {"lanes": error.lanes, "detail": str(error)}))
     except CandidateCameraTimeout:
         connection.send(("camera_timeout", traceback.format_exc()))
     except Exception:
@@ -135,9 +156,10 @@ def _start_candidate(sock, worker, parent_pid):
         worker(connection, *args)
 
 
-def _prepare_candidate(config, layouts, seeds, gpu):
+def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None):
     """Settle the requested episodes in a disposable stage before touching peers."""
-    deadline = time.monotonic() + shared_timeouts(config)["candidate"]
+    if deadline is None:
+        deadline = time.monotonic() + shared_timeouts(config)["candidate"]
     for attempt in range(2):
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out preparing RoboDojo reset candidate")
@@ -150,6 +172,8 @@ def _prepare_candidate(config, layouts, seeds, gpu):
             raise CandidateCameraTimeout(result)
         if status == "error":
             raise RuntimeError(result)
+        if status == "unstable":
+            raise _CandidateUnstable(result["lanes"], result["detail"])
         raise RuntimeError(f"Unknown reset candidate status: {status!r}")
 
 
@@ -186,7 +210,7 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
                         f"Candidate did not close normally (exit={exitcode}, forced={forced})"
                     )
             except Exception as error:
-                detail = f"; original candidate failure:\n{result}" if status in ("error", "camera_timeout") else ""
+                detail = f"; original candidate failure:\n{result}" if status in ("error", "camera_timeout", "unstable") else ""
                 raise _CandidateCleanupError(
                     f"Could not safely clean up RoboDojo reset candidate{detail}"
                 ) from error
@@ -446,17 +470,44 @@ class SharedWorld(NativeEnv):
             seeds = [pending_rngs[lane].randrange(1_000_000_000) for lane in lanes]
         else:
             layout_ids = seeds
-        layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
-        fixtures = _validate_layouts(layouts, self._fixtures)
-        env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
-        if env.sim is None:
-            self._catalog = _prepare_shared_catalog(env, fixtures)
-
-        try:
-            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
-        except _CandidateCleanupError:
-            self._usable = False
-            raise
+        deadline = time.monotonic() + shared_timeouts(self.task_config)["candidate"] if self.random else None
+        for attempt in range(_RANDOM_STABILITY_ATTEMPTS if self.random else 1):
+            layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
+            fixtures = _validate_layouts(layouts, self._fixtures)
+            env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
+            if env.sim is None:
+                self._catalog = _prepare_shared_catalog(env, fixtures)
+            try:
+                if self.random:
+                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu, deadline=deadline)
+                else:
+                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
+                break
+            except _CandidateCleanupError:
+                self._usable = False
+                raise
+            except _CandidateUnstable as error:
+                if not self.random:
+                    raise
+                failed = error.lanes
+                if not failed or len(set(failed)) != len(failed) or any(
+                    not isinstance(i, int) or i < 0 or i >= len(lanes) for i in failed
+                ):
+                    raise RuntimeError(f"Invalid unstable candidate lane indices: {failed}") from error
+                logger.warning(
+                    "Unstable random candidate attempt %d/%d: candidate_lanes=%s world_lanes=%s layout_ids=%s sim_seeds=%s",
+                    attempt + 1, _RANDOM_STABILITY_ATTEMPTS, list(failed),
+                    [lanes[i] for i in failed], list(layout_ids), list(seeds),
+                )
+                if attempt + 1 == _RANDOM_STABILITY_ATTEMPTS:
+                    raise RandomSceneUnstableExhausted(
+                        f"Random scene remains unstable after {_RANDOM_STABILITY_ATTEMPTS} attempts; "
+                        f"candidate lanes {list(failed)}, world lanes {[lanes[i] for i in failed]}"
+                    ) from None
+                for i in failed:
+                    rng = pending_rngs[lanes[i]]
+                    layout_ids[i] = rng.randrange(inventory_size)
+                    seeds[i] = rng.randrange(1_000_000_000)
         self._usable = False
         self._apply_reset(lanes, layouts, seeds, states)
         for lane, rng in pending_rngs.items():
