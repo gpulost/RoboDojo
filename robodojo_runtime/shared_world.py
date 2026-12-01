@@ -150,8 +150,8 @@ def _restore_state(env, lane, state):
     for name, (pos, rot, linear, angular) in bodies.items():
         obj = objects[name]
         obj.set_world_pose(position=pos + origin, orientation=rot)
-        obj.set_linear_velocity(linear)
-        obj.set_angular_velocity(angular)
+        obj.set_linear_velocity(torch.as_tensor(linear))
+        obj.set_angular_velocity(torch.as_tensor(angular))
 
     for actor, values in zip(env.robot_manager.robot_key, robots, strict=True):
         root, pos, vel, pos_target, vel_target, effort_target = (
@@ -219,7 +219,7 @@ def _validate_layouts(layouts, existing_fixtures):
 class SharedWorld(NativeEnv):
     """Batch one control frame at a time and latch terminal lane observations."""
 
-    def __init__(self, config, n_envs):
+    def __init__(self, config, n_envs, *, fast_shutdown=False):
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac shared world must run on the main thread")
         if (
@@ -227,7 +227,7 @@ class SharedWorld(NativeEnv):
             or config.get("env_cfg_type", "arx_x5") != "arx_x5"
         ):
             raise ValueError("shared_world supports put_bottles_into_dustbin with arx_x5")
-        super().__init__(config, n_envs=n_envs)
+        super().__init__(config, n_envs=n_envs, fast_shutdown=fast_shutdown)
         self._terminated = [False] * n_envs
         self._truncated = [False] * n_envs
         self._last_obs = [None] * n_envs

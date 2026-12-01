@@ -15,8 +15,8 @@
 """Lazy simulator bridge for RLinf and RPent.
 
 Each native scene is owned by one process. Isolated slots use spawned workers
-when there is more than one slot. The opt-in shared world runs on the caller's
-main thread. No simulator modules are imported at module load.
+when there is more than one slot. The opt-in shared world has one worker for
+the vector. No simulator modules are imported at module load.
 """
 
 from __future__ import annotations
@@ -539,14 +539,26 @@ class NativeEnv:
             rep.orchestrator.wait_until_complete()
 
 
-def _worker(connection, task_config: dict) -> None:
-    """Serve one native scene; EOF also releases owned simulator resources."""
+def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
+    """Serve one native scene on the worker's main thread."""
     native = None
+    clear_cache = False
     try:
-        native = NativeEnv(task_config)
+        if n_envs is None:
+            native = NativeEnv(task_config)
+        else:
+            from robodojo_runtime.shared_world import SharedWorld
+
+            native = SharedWorld(task_config, n_envs, fast_shutdown=True)
         connection.send((True, None))
         while True:
             method, args = connection.recv()
+            if method == "close" and n_envs is not None:
+                # Kit exits the owned process during fast shutdown. Let the
+                # caller receive the acknowledgement and reap the worker.
+                connection.send((True, None))
+                clear_cache = args[0]
+                break
             try:
                 result = getattr(native, method)(*args)
                 connection.send((True, result))
@@ -560,22 +572,25 @@ def _worker(connection, task_config: dict) -> None:
         connection.send((False, traceback.format_exc()))
     finally:
         if native is not None:
-            native.close(False)
+            native.close(clear_cache)
         connection.close()
 
 
 class _RemoteEnv:
-    def __init__(self, task_config: dict):
+    def __init__(self, task_config: dict, *, n_envs: int | None = None):
         context = multiprocessing.get_context("spawn")
         self.connection, child = context.Pipe()
-        self.process = context.Process(target=_worker, args=(child, task_config))
+        self.shared = n_envs is not None
+        self.process = context.Process(target=_worker, args=(child, task_config, n_envs))
         self.process.start()
         child.close()
         try:
+            if self.shared and not self.connection.poll(600):
+                raise TimeoutError("Timed out starting the RoboDojo shared world")
             self._receive()
         except BaseException:
             self.connection.close()
-            self.process.join()
+            self._join(check_exit=False)
             raise
 
     def _receive(self):
@@ -590,10 +605,33 @@ class _RemoteEnv:
 
     def close(self, clear_cache: bool):
         try:
-            self.call("close", clear_cache)
+            if self.shared:
+                self.connection.send(("close", (clear_cache,)))
+                if not self.connection.poll(15):
+                    raise TimeoutError("Timed out closing the RoboDojo shared world")
+                self._receive()
+            else:
+                self.call("close", clear_cache)
         finally:
             self.connection.close()
+            self._join()
+
+    def _join(self, *, check_exit=True):
+        if not self.shared:
             self.process.join()
+            return
+        self.process.join(timeout=15)
+        if self.process.is_alive():
+            logger.warning("Terminating RoboDojo shared worker %s after teardown timeout", self.process.pid)
+            self.process.terminate()
+            self.process.join(timeout=2)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join()
+        exitcode = self.process.exitcode
+        self.process.close()
+        if check_exit and exitcode:
+            raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
 
 
 class VectorEnv:
@@ -621,9 +659,7 @@ class VectorEnv:
         if not isinstance(shared_world, bool):
             raise ValueError("shared_world must be a boolean")
         if shared_world:
-            from robodojo_runtime.shared_world import SharedWorld
-
-            self._shared = SharedWorld(dict(task_config), n_envs)
+            self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
             return
         try:
             for index in range(n_envs):
@@ -656,7 +692,7 @@ class VectorEnv:
         if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
             raise IndexError("invalid or duplicate environment index")
         if self._shared is not None:
-            self._shared.reset(indices, [seeds[index] for index in indices])
+            self._shared.call("reset", indices, [seeds[index] for index in indices])
             for index in indices:
                 self.env_seeds[index] = seeds[index]
             return
@@ -667,7 +703,7 @@ class VectorEnv:
     def get_obs(self) -> list[dict]:
         """Return observations for every slot in slot order."""
         if self._shared is not None:
-            return self._shared.get_obs()
+            return self._shared.call("get_obs")
         return [self._call(i, "get_obs") for i in range(self.n_envs)]
 
     def step(self, actions) -> tuple:
@@ -689,7 +725,7 @@ class VectorEnv:
         if not np.isfinite(actions).all():
             raise ValueError("actions must be finite")
         results = (
-            self._shared.step(actions)
+            self._shared.call("step", actions)
             if self._shared is not None
             else [self._call(i, "step", actions[i]) for i in range(self.n_envs)]
         )
@@ -705,14 +741,14 @@ class VectorEnv:
     def check_seeds(self, seeds: list[int]) -> list[bool]:
         """Validate seeds against the native layout inventory."""
         if self._shared is not None:
-            return self._shared.check_seeds(seeds)
+            return self._shared.call("check_seeds", seeds)
         return self._call(0, "check_seeds", seeds)
 
     def close(self, clear_cache: bool = True) -> None:
         """Close every owned slot even if one slot reports a cleanup error."""
         if self._closed:
             return
-        owns_app = self.n_envs == 1 or self._shared is not None
+        owns_app = self.n_envs == 1 and self._shared is None
         if owns_app and threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac teardown must run on the main thread")
         self._closed = True

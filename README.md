@@ -126,8 +126,8 @@ with fresh simulation seeds. Other tasks and robot configurations should
 use isolated slots.
 
 Spawned processes require an application entry point guarded with
-`if __name__ == "__main__"`. The shared world also requires the caller's
-main thread. Restore transfers observable pose, velocity and control state.
+`if __name__ == "__main__"`. The shared world runs in one owned worker
+process. Restore transfers observable pose, velocity and control state.
 PhysX solver and contact caches are private to the scene, so exact
 contact-rich trajectory parity requires independent verification.
 
