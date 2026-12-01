@@ -65,7 +65,7 @@ def _random_reset(env) -> None:
     _reset_layouts(env, [template] * env.num_envs, fresh)
 
 
-def _reset_layouts(env, layouts, seeds) -> None:
+def _reset_layouts(env, layouts, seeds, *, retry_candidate_camera=False) -> None:
     """Run the normal task reset with explicit layouts and simulation seeds."""
     env.traj_recorder.reset_all()
     env.env_seeds = seeds
@@ -82,7 +82,10 @@ def _reset_layouts(env, layouts, seeds) -> None:
             cls.reset(env, seed=seeds)
             break
     env.obs_manager.reset()
-    env.setup_scene()
+    if retry_candidate_camera:
+        env.setup_scene(retry_candidate_camera=True)
+    else:
+        env.setup_scene()
     env.robot_manager.set_origin_endpose()
     env.robot_manager.set_robot_init_state()
     env.reward_manager.init_state()

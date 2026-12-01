@@ -14,6 +14,8 @@ import omni.replicator.core as rep
 import torch
 import warp as wp
 
+from robodojo_runtime.camera_readiness import read_replicator_annotator
+
 class CameraNotReady(RuntimeError):
     """A render product has not produced its first sensor frame yet."""
 
@@ -336,7 +338,10 @@ class CameraView(XFormPrim):
         else:
             output_device = "cuda"
         # get the linear sensor data from the tiled annotator and (if needed) slice it to get only the RGB data
-        data = self._annotators[spec["name"]].get_data(device=output_device)
+        data = read_replicator_annotator(
+            self._annotators[spec["name"]].get_data, device=output_device,
+            camera=self.prim_paths, annotator=annotator_type, not_ready=CameraNotReady,
+        )
         # check whether returned data is a dict (used for segmentation)
         if isinstance(data, dict):
             tiled_data: wp.array = data["data"]

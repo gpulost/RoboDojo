@@ -46,7 +46,7 @@ def _as_numpy(value):
 def _reset_validated(env, layouts, seeds):
     from utils.cluttered_generator import UnStableError
 
-    _reset_layouts(env, layouts, seeds)
+    _reset_layouts(env, layouts, seeds, retry_candidate_camera=True)
     unstable = [i for i, success in enumerate(env.success) if not success]
     if unstable:
         raise UnStableError(f"Unstable scene in reset candidate lanes {unstable}")

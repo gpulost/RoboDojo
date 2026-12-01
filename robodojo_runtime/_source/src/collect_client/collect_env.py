@@ -172,7 +172,7 @@ def create_collect_env(config, app, **kwargs):
             # this, get_reward() sees a non-empty check list and reports 0.
             self.run_reward()
 
-        def setup_scene(self):
+        def setup_scene(self, *, retry_candidate_camera=False):
             self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
             success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(self)
             unstable_envs = [idx for idx in set(unstable_envs) if idx < self.num_envs]
@@ -188,7 +188,12 @@ def create_collect_env(config, app, **kwargs):
                 self.sim_step()
                 if idx % 5 == 0:
                     self.render()
-                    self.obs_manager.get_obs()
+                    if retry_candidate_camera:
+                        from env.camera_manager.capture.camera_view import CameraNotReady
+                        from robodojo_runtime.camera_readiness import retry_candidate_observation
+                        retry_candidate_observation(self.obs_manager.get_obs, self.render, CameraNotReady)
+                    else:
+                        self.obs_manager.get_obs()
 
         def close(self):
             self.obs_manager.reset()
