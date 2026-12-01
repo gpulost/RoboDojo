@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from copy import deepcopy
+import random
 from typing import Any, Dict, List
 
 from isaacsim.core.utils.prims import delete_prim, is_prim_path_valid
@@ -73,6 +74,7 @@ class SceneManager:
 
         # Object storage structure: [env_id][obj_key] = object
         self._rigid_and_dynamic_objects: List[Dict[str, Any]] = [{} for _ in range(num_envs)]
+        self._shared_rigid_pool = [{} for _ in range(num_envs)]
         self._articulation_objects: List[Dict[str, ArticulationObject]] = [{} for _ in range(num_envs)]
         self._garment_objects: List[Dict[str, GarmentObject]] = [{} for _ in range(num_envs)]
         self._geometry_objects: List[Dict[str, GeometryObject]] = [{} for _ in range(num_envs)]
@@ -190,6 +192,59 @@ class SceneManager:
             self.relocate_stale_objects(env_idx)
             if self._tables[env_idx] is not None:
                 self._tables[env_idx].relocate_offscreen()
+
+    def reload_selected_rigid(self, env_ids, layouts):
+        """Rebind selected bottles without deleting live PhysX actors."""
+        for env_id, layout in zip(env_ids, layouts, strict=True):
+            self.layout_manager.set_saved_layout(env_id, layout)
+            config_key = f"env{env_id}"
+            has_fixtures = self._tables[env_id] is not None
+            config = self.layout_manager.load_saved_layout(
+                env_id, rigid_only=has_fixtures, reseed=False,
+            )
+            if has_fixtures:
+                self.config[config_key]["Rigid"] = config["Rigid"]
+            else:
+                self.config[config_key] = config
+                rng_state = random.getstate()
+                try:
+                    self.reload_ground(env_id)
+                finally:
+                    random.setstate(rng_state)
+                self.reload_room(env_id)
+                self.reload_table(env_id)
+                self.spawn_scene_objects(env_id, exclude_types=["rigid"])
+                self._tables[env_id].apply_saved_pose()
+                for obj in self._geometry_objects[env_id].values():
+                    obj.apply_saved_pose()
+
+            objects = self._rigid_and_dynamic_objects[env_id]
+            pool = self._shared_rigid_pool[env_id]
+            active = {(obj.model_name, obj.model_id): obj for obj in objects.values()}
+            pool.update(active)
+            requested = {
+                (category, record["category_idx"])
+                for category, records in config["Rigid"].items()
+                for record in records
+            }
+            for key in active.keys() - requested:
+                active[key].park_for_reset()
+            objects.clear()
+            for category, records in config["Rigid"].items():
+                for record in records:
+                    key = (category, record["category_idx"])
+                    name = record["inst_name"]
+                    if key not in pool:
+                        self.spawn_category_objects(env_id, category, [record])
+                        pool[key] = objects[name]
+                    else:
+                        obj = pool[key]
+                        if key not in active:
+                            obj.activate_for_reset()
+                        objects[name] = obj
+        for obj in self.pending_initialization:
+            obj.initialize()
+        self.pending_initialization.clear()
 
     def apply_saved_poses(self, env_idx_list: List[int]):
         """Restore all scene objects to their saved eval-layout poses.

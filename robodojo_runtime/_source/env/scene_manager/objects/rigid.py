@@ -245,6 +245,21 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         if self._default_angular_velocity is not None:
             self.set_angular_velocity(torch.tensor(self._default_angular_velocity))
 
+    def park_for_reset(self):
+        """Keep a pooled bottle away from active collision and camera space."""
+        position = np.array(self.env_origin, dtype=np.float32)
+        position[2] += 1000.0 + 10.0 * self.model_id
+        self.set_world_pose(position=position)
+        self._apply_default_velocities()
+        self._rigid_prim_view.disable_gravities()
+        UsdGeom.Imageable(self.stage.GetPrimAtPath(self.prim_path)).MakeInvisible()
+
+    def activate_for_reset(self):
+        """Restore pooled bottle visibility and gravity before state restore."""
+        self._rigid_prim_view.enable_gravities()
+        if self.visible:
+            UsdGeom.Imageable(self.stage.GetPrimAtPath(self.prim_path)).MakeVisible()
+
     def destroy(self):
         self._rigid_prim_view.disable_gravities()
         self._geometry_prim_view.disable_collision()

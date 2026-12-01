@@ -537,8 +537,8 @@ class RewardManager:
                 )
                 i += 1
 
-    def _final_check(self):
-        for env_idx in range(self.num_envs):
+    def _final_check(self, indices):
+        for env_idx in indices:
             if len(self.final_check_list[env_idx]) == 0:
                 continue
             if not self.func_parser._check_env_success(env_idx):
@@ -553,8 +553,8 @@ class RewardManager:
             if success:
                 self.final_check_list[env_idx].pop(0)
 
-    def _final_score(self):
-        for env_idx in range(self.num_envs):
+    def _final_score(self, indices):
+        for env_idx in indices:
             if len(self.final_score_list[env_idx]) == 0:
                 continue
             if not self.func_parser._check_env_success(env_idx):
@@ -568,25 +568,23 @@ class RewardManager:
                 self.final_score_completed_count,
             )
 
-    def get_reward(self, final_check=True):
-        reward_lst = []
+    def get_reward(self, final_check=True, *, env_idx_list=None):
+        indices = range(self.num_envs) if env_idx_list is None else list(env_idx_list)
+        reward_lst = [0.0] * self.num_envs
         if final_check:
-            self._final_check()
-            self._final_score()
-        for env_idx in range(self.num_envs):
+            self._final_check(indices)
+            self._final_score(indices)
+        for env_idx in indices:
             if not self.func_parser._check_env_success(env_idx):
-                reward_lst.append(0.0)
                 continue
             if (
                 len(self.check_list[env_idx]) == 0
                 and len(self.final_check_list[env_idx]) == 0
                 and len(self.trigger_check_list[env_idx]) == 0
             ):
-                reward_lst.append(1.0)
-            else:
-                reward_lst.append(0.0)
+                reward_lst[env_idx] = 1.0
 
-        for env_idx in range(self.num_envs):
+        for env_idx in indices:
             if not self.func_parser._check_env_success(env_idx):
                 reward_lst[env_idx] = 0.0
                 continue
@@ -600,7 +598,7 @@ class RewardManager:
                     reward_lst[env_idx] = 0.0
                     break
 
-        for env_idx in range(self.num_envs):
+        for env_idx in indices:
             if not self.func_parser._check_env_success(env_idx):
                 reward_lst[env_idx] = 0.0
                 continue
@@ -620,7 +618,12 @@ class RewardManager:
                     reward_lst[env_idx] = 0.0
                     break
 
-        if any(
+        if env_idx_list is not None:
+            if self._gated_score_lst is None:
+                self._gated_score_lst = self.get_score()
+            for env_idx in indices:
+                self._gated_score_lst[env_idx] = self._score_for_env(env_idx, reward_lst[env_idx])
+        elif any(
             self.score_meta[env_idx]["mode"] is not None or self.final_score_meta[env_idx]["mode"] is not None
             for env_idx in range(self.num_envs)
         ):

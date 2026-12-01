@@ -108,13 +108,28 @@ Observations include `full_image`, optional wrist images, flat `state`,
 Step returns observations, chunk-total rewards, latched termination/truncation
 arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
 
-One slot runs on the caller's main thread. Multiple slots use spawned processes,
-one Isaac application per slot, because native reset and physics affect the
-whole scene. Protect application entry points with `if __name__ == "__main__"`.
-Partial resets use a full, globally indexed seed list and leave other slots
-untouched. Multi-slot operation has CPU contract coverage only; GPU throughput,
-resource use, rollout behavior and task success remain unverified.
+By default one slot runs on the caller's main thread and multiple slots use
+one spawned Isaac application per slot. Partial resets take a full, globally
+indexed seed list.
 
-The bridge is outside `_source/`; the validated vendored tree is unchanged.
+Set `task_config.shared_world = True` for the ARX-X5
+`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. One live application
+advances the vector together, and each lane keeps its own episode counters,
+reward state and terminal observation while shared physics continues. Once the world is running, reset
+settles the requested layouts in a temporary Isaac process on the same GPU
+then installs the selected lane states without advancing shared physics.
+The live scene keeps a bounded pool of bottle assets per lane to preserve
+PhysX views across resets. The reset process adds transient GPU memory and
+startup time. Use a single Vulkan ICD and one visible CUDA GPU per application.
+Fixed layouts replay saved poses and random mode samples saved templates
+with fresh simulation seeds. Other tasks and robot configurations should
+use isolated slots.
+
+Spawned processes require an application entry point guarded with
+`if __name__ == "__main__"`. The shared world also requires the caller's
+main thread. Restore transfers observable pose, velocity and control state.
+PhysX solver and contact caches are private to the scene, so exact
+contact-rich trajectory parity requires independent verification.
+
 `assets_root()` defaults to the code root, or `ROBODOJO_ASSETS_ROOT` when
 set, and always names the directory **containing** `Assets/`.

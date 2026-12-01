@@ -14,9 +14,9 @@
 
 """Lazy simulator bridge for RLinf and RPent.
 
-Each native scene is owned by one process. A single slot runs on the caller's
-main thread; multiple slots use spawned workers because CollectEnv resets and
-advances the whole Isaac scene. No simulator modules are imported at module load.
+Each native scene is owned by one process. Isolated slots use spawned workers
+when there is more than one slot. The opt-in shared world runs on the caller's
+main thread. No simulator modules are imported at module load.
 """
 
 from __future__ import annotations
@@ -47,31 +47,29 @@ DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
 
 
 def _random_reset(env) -> None:
-    """Fresh random layout: random template + large random env seed.
-
-    Mirrors the official eval's random-layout rollout (eval_env.py): the std
-    template only stores placement CONFIG and ClutteredGenerator samples actual
-    object positions from the ENV SEED, so a random template + fresh seed =
-    a fresh layout. The naive collect_env ``random_mode`` (saved_layouts=None)
-    leaves the scene EMPTY — do not use it.
-    """
+    """Choose a saved template and a fresh simulation seed for each reset."""
     template = env.seed_manager.get_seed_scene_info(
         random.randrange(len(env.seed_manager.seed_info))
     )
     fresh = [random.randrange(0, 1_000_000_000) for _ in range(env.num_envs)]
+    _reset_layouts(env, [template] * env.num_envs, fresh)
+
+
+def _reset_layouts(env, layouts, seeds) -> None:
+    """Run the normal task reset with explicit layouts and simulation seeds."""
     env.traj_recorder.reset_all()
-    env.env_seeds = fresh
+    env.env_seeds = seeds
     env.success = [True] * env.num_envs
     env.end_flag = [False] * env.num_envs
     env.take_action_cnt = [0] * env.num_envs
-    env.current_env_seed_map = dict(enumerate(fresh))
-    for idx in range(env.num_envs):
-        env.scene_manager.layout_manager.set_saved_layout(idx, template)
+    env.current_env_seed_map = dict(enumerate(seeds))
+    for idx, layout in enumerate(layouts):
+        env.scene_manager.layout_manager.set_saved_layout(idx, layout)
     # Bypass CollectEnv.reset (it would overwrite the template via
     # get_seed_scene_info(env_seed)); call the task-class reset directly.
     for cls in type(env).__mro__[1:]:
         if "reset" in cls.__dict__:
-            cls.reset(env, seed=fresh)
+            cls.reset(env, seed=seeds)
             break
     env.obs_manager.reset()
     env.setup_scene()
@@ -278,10 +276,38 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
     return result
 
 
+def _training_observation(native, instruction):
+    if (
+        not isinstance(instruction, str)
+        or not instruction.strip()
+        or "<" in instruction
+        or ">" in instruction
+    ):
+        raise ValueError("RoboDojo instruction is empty or contains unresolved template markers")
+    obs = {
+        "state": np.concatenate(
+            [np.asarray(native["state"][key]).reshape(-1) for key in JOINT_KEYS]
+        ).astype(np.float32),
+        "instruction": instruction,
+        "vision": native["vision"],
+    }
+    for camera, key in (
+        ("cam_head", "full_image"),
+        ("cam_left_wrist", "left_wrist_image"),
+        ("cam_right_wrist", "right_wrist_image"),
+    ):
+        color = native["vision"].get(camera, {}).get("color")
+        if color is not None:
+            obs[key] = np.asarray(color, dtype=np.uint8)
+    if "full_image" not in obs:
+        raise ValueError("RoboDojo observation requires cam_head.color")
+    return obs
+
+
 class NativeEnv:
     """Own one steppable scene and its Isaac application on the main thread."""
 
-    def __init__(self, task_config: dict):
+    def __init__(self, task_config: dict, *, n_envs: int = 1):
         self._closed = False
         self.env = None
         self.app = None
@@ -306,8 +332,22 @@ class NativeEnv:
         self._last_obs = None
         from isaaclab.app import AppLauncher
 
+        if task_config.get("shared_world", False):
+            # Vulkan still sees physical ordinals when CUDA is restricted to a
+            # single device. Keep physics on CUDA's process-local ordinal.
+            class SingleGPUAppLauncher(AppLauncher):
+                def _resolve_device_settings(self, launcher_args):
+                    super()._resolve_device_settings(launcher_args)
+                    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+                    if visible.isdecimal():
+                        launcher_args["active_gpu"] = int(visible)
+
+            launcher = SingleGPUAppLauncher
+        else:
+            launcher = AppLauncher
+
         parser = argparse.ArgumentParser()
-        AppLauncher.add_app_launcher_args(parser)
+        launcher.add_app_launcher_args(parser)
         args = parser.parse_args([])
         args.headless = task_config.get("headless", True)
         args.enable_cameras = True
@@ -317,15 +357,24 @@ class NativeEnv:
         )
         args.task = task_config["task_name"]
         args.env_cfg_type = task_config.get("env_cfg_type", "arx_x5")
-        args.num_envs = 1
+        args.num_envs = n_envs
         args.cuda_device = task_config.get("cuda_device", 0)
         args.save_dir = task_config.get("save_dir", os.getcwd())
-        self.app = AppLauncher(args).app
+        if task_config.get("shared_world", False):
+            args.multi_gpu = False
+            args.fast_shutdown = False
+        self.app = launcher(args).app
         try:
             # The source tree imports Isaac modules, so import it only after launch.
             from src.collect_client.collect_env import create_collect_env
 
-            self.env = create_collect_env(_build_env_cfg(args), self.app)
+            config = _build_env_cfg(args)
+            if task_config.get("shared_world", False) and config.sim.get("device", "cpu") != "cpu":
+                raise ValueError("shared_world requires RoboDojo CPU PhysX")
+            kwargs = {"shared_world": True} if task_config.get("shared_world", False) else {}
+            self.env = create_collect_env(config, self.app, **kwargs)
+            if self.env.num_envs != n_envs:
+                raise ValueError(f"Task limits the scene to {self.env.num_envs} of {n_envs} lanes")
         except BaseException:
             try:
                 self.close(False)
@@ -364,25 +413,8 @@ class NativeEnv:
         if self._last_obs is not None and (self._terminated or self._truncated):
             return self._last_obs
         native = self.get_native_obs()
-        obs = {
-            "state": np.concatenate(
-                [np.asarray(native["state"][k]).reshape(-1) for k in JOINT_KEYS]
-            ).astype(np.float32),
-            "instruction": native["instruction"],
-            "vision": native["vision"],
-        }
-        for camera, key in (
-            ("cam_head", "full_image"),
-            ("cam_left_wrist", "left_wrist_image"),
-            ("cam_right_wrist", "right_wrist_image"),
-        ):
-            color = native["vision"].get(camera, {}).get("color")
-            if color is not None:
-                obs[key] = np.asarray(color, dtype=np.uint8)
-        if "full_image" not in obs:
-            raise ValueError("RoboDojo observation requires cam_head.color")
-        self._last_obs = obs
-        return obs
+        self._last_obs = _training_observation(native, native["instruction"])
+        return self._last_obs
 
     def apply_action(
         self, action: dict, action_type: str = "joint", *, eval_fair: bool = False
@@ -449,15 +481,31 @@ class NativeEnv:
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac teardown must run on the main thread")
         self._closed = True
+        shared = self.task_config.get("shared_world", False)
         try:
             try:
                 self._close_capture_manager()
             finally:
                 if self.app is not None:
-                    self._stop_replicator()
+                    if shared:
+                        self._stop_replicator(wait=False)
+                    else:
+                        self._stop_replicator()
         finally:
             if self.app is not None:
-                self.app.close()
+                try:
+                    if shared:
+                        # IsaacLab's STOP subscription renders until the
+                        # timeline plays again. Close the scene first to
+                        # unsubscribe before SimulationApp closes its stage.
+                        scene = getattr(self.env, "sim", None)
+                        if scene is not None:
+                            scene.close()
+                finally:
+                    if shared:
+                        self.app.close(wait_for_replicator=False)
+                    else:
+                        self.app.close()
             if clear_cache:
                 import gc
 
@@ -478,7 +526,7 @@ class NativeEnv:
             destroy()
 
     @staticmethod
-    def _stop_replicator() -> None:
+    def _stop_replicator(*, wait: bool = True) -> None:
         import omni.replicator.core as rep
         from omni.syntheticdata import SyntheticData
 
@@ -487,7 +535,8 @@ class NativeEnv:
         SyntheticData.Get().reset(usd=False)
         rep.orchestrator.set_capture_on_play(False)
         rep.orchestrator.stop()
-        rep.orchestrator.wait_until_complete()
+        if wait:
+            rep.orchestrator.wait_until_complete()
 
 
 def _worker(connection, task_config: dict) -> None:
@@ -548,14 +597,16 @@ class _RemoteEnv:
 
 
 class VectorEnv:
-    """RLinf bridge with isolated slots and globally indexed reset seeds.
+    """RLinf bridge with globally indexed reset seeds.
 
     task_config accepts task_name, env_cfg_type, source_root, save_dir,
-    cuda_device, headless, random, max_episode_steps, and action_dims.
+    cuda_device, headless, random, max_episode_steps, action_dims and shared_world.
     Vector actions and state use left arm, right arm, left gripper, right
     gripper ordering; action_dims defaults to (6, 6, 1, 1) for ARX-X5.
     Dictionary chunks have those four joint keys, each shaped (N, H, width).
     """
+
+    supports_shared_world = True
 
     def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
         if n_envs <= 0 or len(env_seeds) != n_envs:
@@ -565,6 +616,15 @@ class VectorEnv:
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         self._closed = False
         self.envs = []
+        self._shared = None
+        shared_world = task_config.get("shared_world", False)
+        if not isinstance(shared_world, bool):
+            raise ValueError("shared_world must be a boolean")
+        if shared_world:
+            from robodojo_runtime.shared_world import SharedWorld
+
+            self._shared = SharedWorld(dict(task_config), n_envs)
+            return
         try:
             for index in range(n_envs):
                 config = dict(task_config)
@@ -595,12 +655,19 @@ class VectorEnv:
         )
         if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
             raise IndexError("invalid or duplicate environment index")
+        if self._shared is not None:
+            self._shared.reset(indices, [seeds[index] for index in indices])
+            for index in indices:
+                self.env_seeds[index] = seeds[index]
+            return
         for index in indices:
             self._call(index, "reset", seeds[index])
             self.env_seeds[index] = seeds[index]
 
     def get_obs(self) -> list[dict]:
         """Return observations for every slot in slot order."""
+        if self._shared is not None:
+            return self._shared.get_obs()
         return [self._call(i, "get_obs") for i in range(self.n_envs)]
 
     def step(self, actions) -> tuple:
@@ -621,7 +688,11 @@ class VectorEnv:
             raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
         if not np.isfinite(actions).all():
             raise ValueError("actions must be finite")
-        results = [self._call(i, "step", actions[i]) for i in range(self.n_envs)]
+        results = (
+            self._shared.step(actions)
+            if self._shared is not None
+            else [self._call(i, "step", actions[i]) for i in range(self.n_envs)]
+        )
         obs, rewards, terminated, truncated, infos = zip(*results)
         return (
             list(obs),
@@ -633,15 +704,21 @@ class VectorEnv:
 
     def check_seeds(self, seeds: list[int]) -> list[bool]:
         """Validate seeds against the native layout inventory."""
+        if self._shared is not None:
+            return self._shared.check_seeds(seeds)
         return self._call(0, "check_seeds", seeds)
 
     def close(self, clear_cache: bool = True) -> None:
         """Close every owned slot even if one slot reports a cleanup error."""
         if self._closed:
             return
-        if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
+        owns_app = self.n_envs == 1 or self._shared is not None
+        if owns_app and threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac teardown must run on the main thread")
         self._closed = True
+        if self._shared is not None:
+            self._shared.close(clear_cache)
+            return
         errors = []
         for env in self.envs:
             try:

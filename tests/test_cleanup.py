@@ -38,6 +38,7 @@ def test_env_close_releases_recording_capture_and_replicator_in_order(monkeypatc
     facade = object.__new__(bridge.NativeEnv)
     facade.env = env
     facade.app = SimpleNamespace(close=lambda: events.append("app"))
+    facade.task_config = {}
     facade._closed = False
     monkeypatch.setattr(
         bridge.NativeEnv,

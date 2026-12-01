@@ -1,0 +1,393 @@
+"""One Isaac scene with independent RoboDojo episode boundaries."""
+
+from copy import deepcopy
+import logging
+import multiprocessing
+import random
+import threading
+import traceback
+
+import numpy as np
+
+from robodojo_runtime.bridge import (
+    JOINT_KEYS,
+    NativeEnv,
+    _control_info_from_action,
+    _reset_layouts,
+    _training_observation,
+)
+
+logger = logging.getLogger(__name__)
+_CANDIDATE_TIMEOUT = 600
+_FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
+_BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
+
+
+def _as_numpy(value):
+    if hasattr(value, "detach"):
+        value = value.detach().cpu().numpy()
+    return np.array(value, copy=True)
+
+
+def _reset_validated(env, layouts, seeds):
+    from utils.cluttered_generator import UnStableError
+
+    _reset_layouts(env, layouts, seeds)
+    unstable = [i for i, success in enumerate(env.success) if not success]
+    if unstable:
+        raise UnStableError(f"Unstable scene in reset candidate lanes {unstable}")
+
+
+def _active_rigid_bodies(scene, lane):
+    return {
+        (record["label"], record["category_idx"]):
+            scene._rigid_and_dynamic_objects[lane][record["inst_name"]]
+        for record in scene.layout_manager.get_layout_records(lane, "Rigid")
+    }
+
+
+def _export_state(env, lane):
+    origin = _as_numpy(env.env_origins[lane])
+    bodies = {}
+    for name, obj in _active_rigid_bodies(env.scene_manager, lane).items():
+        pos, rot = obj.get_world_pose()
+        bodies[name] = (
+            _as_numpy(pos) - origin,
+            _as_numpy(rot),
+            _as_numpy(obj.get_linear_velocity()),
+            _as_numpy(obj.get_angular_velocity()),
+        )
+
+    robots = []
+    for actor in env.robot_manager.robot_key:
+        data = actor.data
+        view = actor.root_physx_view
+        root = _as_numpy(data.root_state_w[lane])
+        root[:3] -= origin
+        robots.append((
+            root,
+            _as_numpy(view.get_dof_positions()[lane]),
+            _as_numpy(view.get_dof_velocities()[lane]),
+            _as_numpy(data.joint_pos_target[lane]),
+            _as_numpy(data.joint_vel_target[lane]),
+            _as_numpy(data.joint_effort_target[lane]),
+        ))
+
+    cameras = [
+        tuple(_as_numpy(v) for v in xform.get_local_pose())
+        for xform in env.camera_manager.cameras_xform[lane]
+    ]
+    groups = (*bodies.values(), *robots, *cameras)
+    if not all(np.isfinite(value).all() for group in groups for value in group):
+        raise ValueError("Reset candidate contains non-finite simulator state")
+    return bodies, robots, cameras
+
+
+def _candidate_worker(connection, config, layouts, seeds):
+    native = None
+    try:
+        native = NativeEnv(config, n_envs=len(seeds))
+        _reset_validated(native.env, layouts, seeds)
+        states = [
+            (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
+            for lane in range(len(seeds))
+        ]
+        connection.send((True, states))
+    except Exception:
+        connection.send((False, traceback.format_exc()))
+    finally:
+        connection.close()
+        if native is not None:
+            native.close(False)
+
+
+def _prepare_candidate(config, layouts, seeds):
+    """Settle the requested episodes in a disposable stage before touching peers."""
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe(duplex=False)
+    process = context.Process(target=_candidate_worker, args=(child, config, layouts, seeds))
+    try:
+        process.start()
+    except BaseException:
+        parent.close()
+        child.close()
+        raise
+    child.close()
+    try:
+        if not parent.poll(_CANDIDATE_TIMEOUT):
+            raise TimeoutError("Timed out preparing RoboDojo reset candidate")
+        try:
+            ok, result = parent.recv()
+        except EOFError as error:
+            raise RuntimeError("RoboDojo reset candidate exited without a snapshot") from error
+        if not ok:
+            raise RuntimeError(result)
+        return result
+    finally:
+        parent.close()
+        process.join(timeout=5)
+        if process.is_alive():
+            logger.warning("Reset candidate Isaac teardown timed out, terminating worker %s", process.pid)
+            process.terminate()
+            process.join(timeout=2)
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+
+
+def _restore_state(env, lane, state):
+    import torch
+
+    bodies, robots, cameras = state
+    scene = env.scene_manager
+    objects = _active_rigid_bodies(scene, lane)
+    if set(bodies) != set(objects):
+        raise RuntimeError(f"Reset candidate rigid bodies differ from shared lane {lane}")
+    origin = _as_numpy(env.env_origins[lane])
+    for name, (pos, rot, linear, angular) in bodies.items():
+        obj = objects[name]
+        obj.set_world_pose(position=pos + origin, orientation=rot)
+        obj.set_linear_velocity(linear)
+        obj.set_angular_velocity(angular)
+
+    for actor, values in zip(env.robot_manager.robot_key, robots, strict=True):
+        root, pos, vel, pos_target, vel_target, effort_target = (
+            torch.as_tensor(value, device=actor.device).unsqueeze(0) for value in values
+        )
+        root = root.clone()
+        root[:, :3] += env.env_origins[lane]
+        ids = torch.tensor([lane], device=actor.device)
+        actor.reset(ids)
+        actor.write_root_state_to_sim(root, env_ids=ids)
+        actor.write_joint_state_to_sim(pos, vel, env_ids=ids)
+        actor.set_joint_position_target(pos_target, env_ids=ids)
+        actor.set_joint_velocity_target(vel_target, env_ids=ids)
+        actor.set_joint_effort_target(effort_target, env_ids=ids)
+
+    manager = env.camera_manager
+    for xform, (pos, rot) in zip(manager.cameras_xform[lane], cameras, strict=True):
+        xform.set_local_pose(pos, rot)
+
+
+def _verify_state(env, lane, expected):
+    current_bodies, current_robots, current_cameras = _export_state(env, lane)
+    bodies, robots, cameras = expected
+    pairs = [(f"body {name}", current_bodies[name], target) for name, target in bodies.items()]
+    for kind, current, reference in (("robot", current_robots, robots), ("camera", current_cameras, cameras)):
+        pairs.extend(
+            (f"{kind} {i}", values, target)
+            for i, (values, target) in enumerate(zip(current, reference, strict=True))
+        )
+    for name, current, reference in pairs:
+        for component, (actual, target) in enumerate(zip(current, reference, strict=True)):
+            if component == 0 and name.startswith("robot"):
+                target = target.copy()
+                if np.dot(actual[3:7], target[3:7]) < 0:
+                    target[3:7] *= -1
+            elif component == 1 and not name.startswith("robot") and np.dot(actual, target) < 0:
+                target = -target
+            if not np.allclose(actual, target, atol=1e-5, rtol=0):
+                delta = float(np.max(np.abs(actual - target)))
+                raise RuntimeError(
+                    f"Shared lane {lane} diverged from reset candidate for {name} "
+                    f"component {component} (max abs difference {delta})"
+                )
+
+
+def _validate_layouts(layouts, existing_fixtures):
+    for layout in layouts:
+        if set(layout) != {"Rigid", *_FIXTURE_KEYS} or not layout["Table"].get("static", True):
+            raise ValueError("Shared reset requires rigid bottles and static fixtures")
+        bottles = layout["Rigid"].get("bottle", [])
+        labels = {bottle["label"] for bottle in bottles}
+        models = {bottle["category_idx"] for bottle in bottles}
+        if (set(layout["Rigid"]) != {"bottle"} or len(bottles) != 4
+                or labels != {"bottle0", "bottle1", "bottle2", "bottle3"}
+                or len(models) != 4 or not models <= _BOTTLE_MODELS):
+            raise ValueError("A shared layout must contain four distinct catalog bottles")
+        fixtures = {key: layout[key] for key in _FIXTURE_KEYS}
+        if existing_fixtures is None:
+            existing_fixtures = fixtures
+        if fixtures != existing_fixtures:
+            raise ValueError("Shared reset requires unchanged static fixtures and background")
+    return existing_fixtures
+
+
+class SharedWorld(NativeEnv):
+    """Batch one control frame at a time and latch terminal lane observations."""
+
+    def __init__(self, config, n_envs):
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("Isaac shared world must run on the main thread")
+        if (
+            config["task_name"] != "put_bottles_into_dustbin"
+            or config.get("env_cfg_type", "arx_x5") != "arx_x5"
+        ):
+            raise ValueError("shared_world supports put_bottles_into_dustbin with arx_x5")
+        super().__init__(config, n_envs=n_envs)
+        self._terminated = [False] * n_envs
+        self._truncated = [False] * n_envs
+        self._last_obs = [None] * n_envs
+        self._initialized = [False] * n_envs
+        self._usable = True
+        self._layout_rngs = [random.Random() for _ in range(n_envs)]
+        self._fixtures = None
+
+    def _require_usable(self):
+        if self._closed or not self._usable:
+            raise RuntimeError("RoboDojo shared world is closed or needs to be recreated after a failed restore")
+
+    def _require_initialized(self):
+        self._require_usable()
+        if not all(self._initialized):
+            raise RuntimeError("Reset every RoboDojo lane before requesting vector observations or stepping")
+
+    def reset(self, lanes, seeds):
+        self._require_usable()
+        if not lanes:
+            return
+        env = self.env
+        if self.random:
+            inventory_size = len(env.seed_manager.seed_info)
+            layout_ids = [self._layout_rngs[lane].randrange(inventory_size) for lane in lanes]
+            seeds = [self._layout_rngs[lane].randrange(1_000_000_000) for lane in lanes]
+        else:
+            layout_ids = seeds
+        layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
+        fixtures = _validate_layouts(layouts, self._fixtures)
+
+        if env.sim is None and len(lanes) == env.num_envs:
+            # The first full reset has no live peers and can settle in place.
+            by_lane = dict(zip(lanes, zip(layouts, seeds)))
+            ordered_layouts, ordered_seeds = zip(*(by_lane[i] for i in range(env.num_envs)))
+            self._fixtures = fixtures
+            _reset_validated(env, ordered_layouts, list(ordered_seeds))
+        else:
+            states = _prepare_candidate(self.task_config, layouts, seeds)
+            self._usable = False
+            self._apply_reset(lanes, layouts, seeds, states)
+            self._usable = True
+            self._fixtures = fixtures
+        for lane in lanes:
+            self._initialized[lane] = True
+            self._terminated[lane] = False
+            self._truncated[lane] = False
+            self._last_obs[lane] = None
+
+    def _apply_reset(self, lanes, layouts, seeds, states):
+        env = self.env
+        scene = env.scene_manager
+        all_seeds = list(env.env_seeds)
+        for lane, seed in zip(lanes, seeds):
+            all_seeds[lane] = seed
+        env._set_env_seeds_full(all_seeds)
+        scene.update_env_seeds(all_seeds)
+        env.robot_manager.update_env_seeds(all_seeds)
+        env.camera_manager.update_env_seeds(all_seeds)
+        if env.sim is None:
+            env.launch_sim(env.config)
+            env.robot_manager.reset()
+            env.capture_manager.reset()
+            scene.setup_scene = False
+
+        scene.reload_selected_rigid(lanes, layouts)
+        if self._fixtures is None:
+            scene._setup_background()
+        for lane, (state, instruction), seed in zip(lanes, states, seeds, strict=True):
+            _restore_state(env, lane, state)
+            env.obs_manager.instruction[lane] = instruction
+            env.obs_manager.desc_manager.instruction[lane] = [instruction]
+            env.traj_recorder.reset_env(lane)
+            env.current_env_seed_map[lane] = seed
+            env.success[lane] = True
+            env.end_flag[lane] = False
+            env.take_action_cnt[lane] = 0
+        # Refresh articulated link poses and Fabric transforms for observations
+        # and reward baselines without taking a physics step.
+        env.sim.sim.forward()
+        for lane, (state, _) in zip(lanes, states, strict=True):
+            _verify_state(env, lane, state)
+        env.robot_manager.control_manager.reset_selected(lanes)
+        env.robot_manager.set_origin_endpose(lanes)
+        env.robot_manager.set_robot_init_state(lanes)
+        reward_manager = env.reward_manager
+        reward_manager.reset_selected(lanes)
+        reward_manager.init_state(lanes)
+        with reward_manager.registration_lanes(lanes):
+            env.run_reward()
+            if hasattr(env, "get_score"):
+                env.get_score()
+
+    def _capture(self, lanes):
+        if not lanes:
+            return
+        env = self.env
+        env.render()
+        raw = env.obs_manager.get_obs(env_idx_list=lanes)
+        for lane in lanes:
+            self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])
+
+    def get_obs(self):
+        self._require_initialized()
+        self._capture([
+            lane for lane in range(self.env.num_envs)
+            if self._last_obs[lane] is None or not (self._terminated[lane] or self._truncated[lane])
+        ])
+        return list(self._last_obs)
+
+    def step(self, actions):
+        self._require_initialized()
+        try:
+            return self._step(actions)
+        except BaseException:
+            # A failed control, reward or terminal capture may follow a
+            # committed physics step. Replaying the chunk would advance it twice.
+            self._usable = False
+            raise
+
+    def _step(self, actions):
+        env = self.env
+        rewards = [0.0] * env.num_envs
+        executed = [0] * env.num_envs
+        limit = min(env.step_lim, self.task_config.get("max_episode_steps", env.step_lim))
+        split_points = np.cumsum(self.action_dims)[:-1]
+        for frame in actions.swapaxes(0, 1):
+            active = []
+            exhausted = []
+            for lane in range(env.num_envs):
+                if self._terminated[lane] or self._truncated[lane]:
+                    continue
+                if env.take_action_cnt[lane] >= env.step_lim or env.end_flag[lane]:
+                    self._truncated[lane] = True
+                    exhausted.append(lane)
+                else:
+                    active.append(lane)
+            self._capture(exhausted)
+            if not active:
+                break
+            controls = [
+                _control_info_from_action(env, dict(zip(JOINT_KEYS, np.split(frame[lane], split_points))), "joint")
+                for lane in active
+            ]
+            for lane in active:
+                env.take_action_cnt[lane] += 1
+            env.apply_targets(controls, active)
+            frame_rewards = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
+            # NativeEnv's success query also evaluates final checks.
+            successes = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
+            terminal = []
+            for lane in active:
+                executed[lane] += 1
+                rewards[lane] += float(frame_rewards[lane])
+                self._terminated[lane] = bool(successes[lane] > 1 - 1e-3)
+                self._truncated[lane] = bool(env.take_action_cnt[lane] >= limit or env.end_flag[lane])
+                if self._terminated[lane] or self._truncated[lane]:
+                    terminal.append(lane)
+            self._capture(terminal)
+        obs = self.get_obs()
+        return [
+            (obs[i], rewards[i], self._terminated[i], self._truncated[i],
+             {"success": self._terminated[i], "executed_steps": executed[i]})
+            for i in range(env.num_envs)
+        ]

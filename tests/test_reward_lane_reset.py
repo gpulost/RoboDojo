@@ -68,3 +68,16 @@ def test_registration_scope_restores_after_exception():
     with reward.registration_lanes([1]):
         with pytest.raises(ValueError):
             reward.check_single_env(0, [("not-selected", {})])
+
+
+def test_reward_evaluation_consumes_selected_final_checks_only():
+    reward = RewardManager(4)
+    reward.func_parser.env = SimpleNamespace(success=[True] * 4)
+    reward.check_once = lambda check, env_idx: True
+    reward.final_check([("final", {})])
+    reward._gated_score_lst = [10, 20, 30, 40]
+
+    assert reward.get_reward(env_idx_list=[3, 1]) == [0.0, 1.0, 0.0, 1.0]
+    assert reward.final_check_list == [[[("final", {})]], [], [[("final", {})]], []]
+    assert reward._gated_score_lst == [10, 0, 30, 0]
+    assert reward.get_reward() == [1.0] * 4

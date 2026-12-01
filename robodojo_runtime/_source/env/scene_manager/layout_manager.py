@@ -148,12 +148,20 @@ class LayoutManager:
             "Ground": [ClutteredGenerator() for _ in range(self.num_envs)],
         }
 
-    def load_saved_layout(self, env_idx):
-        self._set_env_seed(env_idx)
+    def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True):
+        if reseed:
+            self._set_env_seed(env_idx)
         env_config = deepcopy(self.saved_layouts[env_idx])
         if env_config is None:
             return None
-        self.clear_layout_state([env_idx])
+        if rigid_only:
+            records = self.object_records_by_type["Rigid"]
+            for record in records.layout_records_by_env[env_idx]:
+                del self.instance_type_by_env[env_idx][record["inst_name"]]
+            records.clear_env(env_idx)
+            env_config = {"Rigid": env_config["Rigid"]}
+        else:
+            self.clear_layout_state([env_idx])
         for key, value in env_config.items():
             if key in ["Rigid", "Dynamic", "Geometry", "Articulation", "Garment", "Fluid"]:
                 for cat, inst_list in value.items():

@@ -85,8 +85,9 @@ def create_collect_env(config, app, **kwargs):
     task_name, task_class = task_registry.load_task_class(task_name)
 
     class CollectEnv(task_class):
-        def __init__(self, config, app, **kwargs):
+        def __init__(self, config, app, *, shared_world=False, **kwargs):
             super().__init__(config, app, **kwargs)
+            self.shared_world = shared_world
             self.collect_cfg = config.collect_cfg
             self.task_name = self.collect_cfg.get("task_name", None)
             self.save_dir = self.collect_cfg.get("save_dir", os.path.join(ROOT_DIR, "collect_result"))
@@ -195,6 +196,8 @@ def create_collect_env(config, app, **kwargs):
 
         def _post_setup_scene(self, sim):
             super()._post_setup_scene(sim)
+            if self.shared_world:
+                sim.scene.filter_collisions()
             self.obs_manager.initialize(self)
 
         # ---------------- stepping ----------------
