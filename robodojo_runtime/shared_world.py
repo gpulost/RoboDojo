@@ -86,7 +86,9 @@ def _export_state(env, lane):
 def _candidate_worker(connection, config, layouts, seeds):
     native = None
     try:
-        native = NativeEnv(config, n_envs=len(seeds))
+        # This process owns only the candidate and has sent its result before
+        # Kit's fast shutdown exits the process.
+        native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True)
         _reset_validated(native.env, layouts, seeds)
         states = [
             (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])

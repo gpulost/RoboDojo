@@ -307,7 +307,7 @@ def _training_observation(native, instruction):
 class NativeEnv:
     """Own one steppable scene and its Isaac application on the main thread."""
 
-    def __init__(self, task_config: dict, *, n_envs: int = 1):
+    def __init__(self, task_config: dict, *, n_envs: int = 1, fast_shutdown: bool = False):
         self._closed = False
         self.env = None
         self.app = None
@@ -362,7 +362,7 @@ class NativeEnv:
         args.save_dir = task_config.get("save_dir", os.getcwd())
         if task_config.get("shared_world", False):
             args.multi_gpu = False
-            args.fast_shutdown = False
+            args.fast_shutdown = fast_shutdown
         self.app = launcher(args).app
         try:
             # The source tree imports Isaac modules, so import it only after launch.
