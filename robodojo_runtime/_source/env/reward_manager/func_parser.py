@@ -24,18 +24,27 @@ class Func_Parser:
         self.robot_origin_endpose = [{} for _ in range(self.num_envs)]
         self.joint_ratio_transition_state = [{} for _ in range(self.num_envs)]
 
+    def reset_selected(self, env_idx_list):
+        for env_idx in env_idx_list:
+            self.pre_state[env_idx] = {}
+            self.robot_origin_endpose[env_idx] = {}
+            self.joint_ratio_transition_state[env_idx] = {}
+
     def initialize(self, env):
         self.env = env
         self.layout_manager: LayoutManager = env.scene_manager.layout_manager
         self.robot_manager: RobotManager = env.robot_manager
 
-    def init_state(self):
+    def init_state(self, env_idx_list=None):
+        if env_idx_list is None:
+            env_idx_list = range(self.num_envs)
+        env_idx_list = list(env_idx_list)
         types = [
             "Rigid",
             "Articulation",
             "Garment",
         ]
-        for env_idx in range(self.num_envs):
+        for env_idx in env_idx_list:
             if not self.env.success[env_idx]:
                 continue
             for type in types:
@@ -53,7 +62,7 @@ class Func_Parser:
 
         for robot in self.robot_manager.robot_list:
             real_endpose = self.robot_manager.get_real_endpose(robot)
-            for env_idx in range(self.num_envs):
+            for env_idx in env_idx_list:
                 if not self.env.success[env_idx]:
                     continue
                 self.robot_origin_endpose[env_idx][robot.arm_name] = deepcopy(real_endpose[env_idx])

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from typing import Any, List, Tuple
 
 from env.reward_manager.func_parser import Func_Parser
@@ -24,6 +25,7 @@ class RewardManager:
         self.final_score_completed_count = [0] * self.num_envs
         self.final_score_meta = [{"mode": None, "gradient": []} for _ in range(self.num_envs)]
         self._gated_score_lst = None
+        self._registration_envs = None
 
     def call_func_parser(self, Func: tuple, env_idx: int) -> float:
         assert len(Func) == 2, "Incorrect Func Length"
@@ -58,18 +60,58 @@ class RewardManager:
         self.env = env
         self.func_parser.initialize(env)
 
-    def init_state(self):
-        self.func_parser.init_state()
+    def reset_selected(self, env_idx_list):
+        """Clear episode-local reward state for selected global lane IDs."""
+        indices = list(env_idx_list)
+        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
+            raise IndexError("invalid or duplicate lane index")
+        self.func_parser.reset_selected(indices)
+        list_fields = (
+            "check_list", "final_check_list", "query_list", "trigger_check_list",
+            "trigger_query_list", "score_list", "score_achieved", "final_score_list",
+            "final_score_achieved",
+        )
+        for i in indices:
+            for field in list_fields:
+                getattr(self, field)[i] = []
+            self.score_completed_count[i] = 0
+            self.final_score_completed_count[i] = 0
+            self.score_meta[i] = {"mode": None, "gradient": []}
+            self.final_score_meta[i] = {"mode": None, "gradient": []}
+            self.score_trigger_meta[i] = None
+            if self._gated_score_lst is not None:
+                self._gated_score_lst[i] = 0.0
+
+    @contextmanager
+    def registration_lanes(self, env_idx_list):
+        """Restrict task reward registration while preserving other lanes."""
+        indices = list(env_idx_list)
+        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
+            raise IndexError("invalid or duplicate lane index")
+        previous = self._registration_envs
+        self._registration_envs = indices
+        try:
+            yield
+        finally:
+            self._registration_envs = previous
+
+    def _registration_indices(self):
+        return range(self.num_envs) if self._registration_envs is None else self._registration_envs
+
+    def init_state(self, env_idx_list=None):
+        self.func_parser.init_state(env_idx_list)
 
     def check(self, check_list: List[Tuple[Any, ...] | List[Tuple[Any, ...]]]):
-        for env_idx in range(self.num_envs):
+        for env_idx in self._registration_indices():
             self.check_list[env_idx].append(check_list)
 
     def check_single_env(self, env_idx: int, check_list: List[Tuple[Any, ...] | List[Tuple[Any, ...]]]):
+        if env_idx not in self._registration_indices():
+            raise ValueError("reward registration is outside the selected lanes")
         self.check_list[env_idx].append(check_list)
 
     def final_check(self, final_check_list: List[Tuple]):
-        for env_idx in range(self.num_envs):
+        for env_idx in self._registration_indices():
             self.final_check_list[env_idx].append(final_check_list)
 
     def _validate_score_args(
@@ -114,7 +156,7 @@ class RewardManager:
     ):
         self._validate_score_args(check_list, score_list, score_mode)
 
-        for env_idx in range(self.num_envs):
+        for env_idx in self._registration_indices():
             self.score_meta[env_idx] = {
                 "mode": score_mode,
                 "gradient": list(score_list),
@@ -168,6 +210,8 @@ class RewardManager:
         score_mode: str = "paired",
     ):
         """Register process-score checks for a single env (per-env variant)."""
+        if env_idx not in self._registration_indices():
+            raise ValueError("reward registration is outside the selected lanes")
         self._validate_score_args(check_list, score_list, score_mode)
         self.score_meta[env_idx] = {
             "mode": score_mode,
@@ -193,7 +237,7 @@ class RewardManager:
         """Register score checks that are evaluated with ``final_check``."""
         self._validate_score_args(check_list, score_list, score_mode)
 
-        for env_idx in range(self.num_envs):
+        for env_idx in self._registration_indices():
             self.final_score_meta[env_idx] = {
                 "mode": score_mode,
                 "gradient": list(score_list),
@@ -230,18 +274,18 @@ class RewardManager:
         )
 
     def trigger_check(self, condition_check_list: List[Tuple], check_list: List[Tuple], trigger_mode="level"):
-        for env_idx in range(self.num_envs):
+        for env_idx in self._registration_indices():
             self.trigger_check_list[env_idx].append((condition_check_list, check_list, trigger_mode, False))
 
     def query(self, query_list, aim_nums):
         if isinstance(aim_nums, int):
             aim_nums = [aim_nums] * self.num_envs
-        for env_idx in range(self.num_envs):
+        for env_idx in self._registration_indices():
             result = [query_list, aim_nums[env_idx], 0]
             self.query_list[env_idx].append(result)
 
     def trigger_query(self, condition_check_list, query_list, aim_num, trigger_mode="level"):
-        for env_idx in range(self.num_envs):
+        for env_idx in self._registration_indices():
             self.trigger_query_list[env_idx].append((condition_check_list, query_list, trigger_mode, False, aim_num, 0))
 
     def check_once(self, check, env_idx, op="or"):

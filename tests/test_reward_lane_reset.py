@@ -1,0 +1,70 @@
+from copy import deepcopy
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "robodojo_runtime" / "_source"))
+from env.reward_manager.reward_manager import RewardManager
+
+
+def test_selected_reward_reset_and_registration_preserve_peers():
+    reward = RewardManager(4)
+    reward.check([("old", {})])
+    reward.score([["old"]], [10])
+    reward.func_parser.pre_state = [{"lane": i} for i in range(4)]
+    reward._gated_score_lst = [1, 2, 3, 4]
+    peer_check = deepcopy(reward.check_list[0])
+    peer_score = deepcopy(reward.score_list[0])
+
+    reward.reset_selected([3, 1])
+    with reward.registration_lanes([3, 1]):
+        reward.check([("new", {})])
+        reward.score([["new"]], [20])
+
+    assert reward.check_list[0] == peer_check
+    assert reward.score_list[0] == peer_score
+    assert reward.check_list[1] == [[("new", {})]]
+    assert reward.check_list[3] == [[("new", {})]]
+    assert reward.func_parser.pre_state == [{"lane": 0}, {}, {"lane": 2}, {}]
+    assert reward._gated_score_lst == [1, 0, 3, 0]
+    reward.check([("after", {})])
+    assert all(row[-1] == [("after", {})] for row in reward.check_list)
+
+
+def test_selected_initial_state_only_changes_selected_lanes():
+    reward = RewardManager(4)
+    parser = reward.func_parser
+    parser.env = SimpleNamespace(success=[True] * 4)
+    parser.layout_manager = SimpleNamespace(
+        get_layout_records=lambda lane, kind: [{"inst_name": f"obj{lane}"}] if kind == "Rigid" else [],
+        get_instance_pose=lambda inst_name, env_idx: (np.array([env_idx, 0, 0]), np.array([1, 0, 0, 0])),
+    )
+    parser.robot_manager = SimpleNamespace(
+        robot_list=[SimpleNamespace(arm_name="arm")],
+        get_real_endpose=lambda robot: {i: [i] for i in range(4)},
+    )
+    parser.pre_state = [{"original": i} for i in range(4)]
+    reward.reset_selected([3, 1])
+    reward.init_state(iter([3, 1]))
+    assert parser.pre_state[0] == {"original": 0}
+    assert parser.pre_state[2] == {"original": 2}
+    np.testing.assert_array_equal(parser.pre_state[3]["obj3"]["pose"], [3, 0, 0, 1, 0, 0, 0])
+    assert parser.robot_origin_endpose[1]["arm"] == [1]
+    assert parser.robot_origin_endpose[0] == {}
+
+
+def test_registration_scope_restores_after_exception():
+    reward = RewardManager(2)
+    with pytest.raises(RuntimeError):
+        with reward.registration_lanes([1]):
+            raise RuntimeError("failed")
+    reward.check([("all", {})])
+    assert all(row == [[("all", {})]] for row in reward.check_list)
+    with pytest.raises(IndexError):
+        reward.reset_selected([1, 1])
+    with reward.registration_lanes([1]):
+        with pytest.raises(ValueError):
+            reward.check_single_env(0, [("not-selected", {})])
