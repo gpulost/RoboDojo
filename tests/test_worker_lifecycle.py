@@ -341,7 +341,7 @@ def _settle_candidate(env, layouts, seeds):
             raise RuntimeError("Candidate camera was not ready after 20 attempts")
         if mode == "ordinary_close_error":
             raise ValueError("original candidate failure")
-        if mode in ("unstable_close_error", "unstable_fixed"):
+        if mode in ("unstable_close_error", "unstable_fixed", "stability_always"):
             raise shared_world._CandidateUnstable([0], "UnStableError: unstable fixture")
         if mode in ("always", "close_error") or (mode == "once" and not previous):
             raise CandidateCameraTimeout("test structured timeout")
@@ -530,6 +530,20 @@ def _fixed_unstable_ipc(directory):
         assert "_CandidateUnstable" in str(exc.value)
         assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
         (directory / "fixed-unstable-error.txt").write_text(str(exc.value))
+    finally:
+        env.close(False)
+
+
+def _random_stability_exhaustion_ipc(directory):
+    env = _create(_config(directory, test_random=True, test_camera_retry="stability_always", timeouts={"reset": 15, "candidate": 12}))
+    try:
+        before = env._shared.call("rng_snapshot")
+        with pytest.raises(RuntimeError, match="RandomSceneUnstableExhausted") as exc:
+            env.reset(env_idx=[1], env_seeds=[0, 7])
+        assert "UnStableError" not in str(exc.value)
+        assert len(list(directory.glob("camera-attempt-*.pid"))) == 8
+        assert env._shared.call("rng_snapshot") == before
+        assert env.get_obs() == [0, 0]
     finally:
         env.close(False)
 
@@ -736,6 +750,7 @@ def _cleanup_failed_scenario(directory):
         pytest.param(_candidate_with_close_error, ("ordinary_close_error",), id="ordinary-error-and-close-error"),
         pytest.param(_candidate_with_close_error, ("unstable_close_error",), id="unstable-and-close-error"),
         pytest.param(_fixed_unstable_ipc, (), id="fixed-unstable-ipc"),
+        pytest.param(_random_stability_exhaustion_ipc, (), id="random-stability-exhaustion-ipc"),
         pytest.param(_candidate_timeout, (), id="candidate-timeout"),
         pytest.param(_reset_timeout, (), id="reset-timeout"),
         pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),
