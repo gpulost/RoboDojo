@@ -2,13 +2,14 @@ import isaaclab.envs.direct_rl_env as direct_rl_env
 from isaaclab.envs.direct_rl_env import DirectRLEnv
 
 from robodojo_runtime.headless_viewport import headless_viewport_controller
+from robodojo_runtime.startup_deep_profile import trace_simulator_startup
 
 
 class CustomDirectRLEnv(DirectRLEnv):
     def __init__(self, *args, **kwargs):
         # DirectRLEnv treats headless RTX sensors as viewport rendering. The
         # interactive viewport controller is unrelated to sensor products.
-        with headless_viewport_controller(direct_rl_env):
+        with headless_viewport_controller(direct_rl_env), trace_simulator_startup():
             super().__init__(*args, **kwargs)
 
     def sim_step(self, render: bool = True):

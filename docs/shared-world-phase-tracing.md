@@ -37,3 +37,10 @@ and pool initialization boundaries. It records aggregate RSS/PSS, anonymous,
 private/shared, swap and transparent huge-page counters only. Reading smaps can
 add overhead; use separate on/off runs and do not interpret RSS as private heap
 or automatically attribute anonymous pages to a particular allocator.
+
+During simulator construction only, opt-in deep tracing temporarily wraps
+IsaacLab and Isaac Sim reset, the two startup renders and scene update methods;
+all methods are restored even when startup fails. Nested wall durations and
+optional process memory points help distinguish core reset from render and
+scene update, but `core_reset` may itself include multiple native operations.
+It does not edit installed Isaac code or identify a specific native allocator.
