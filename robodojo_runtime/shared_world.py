@@ -540,6 +540,11 @@ class SharedWorld(NativeEnv):
         self._episode_metadata = [None] * n_envs
         if config["task_name"] == "general_pickup":
             self.env.scene_manager._shared_include_clutter = True
+        capacity = config.get("experimental_jit_pool_capacity")
+        if capacity is not None:
+            if config["task_name"] != "general_pickup" or type(capacity) is not int or capacity < 11:
+                raise ValueError("experimental_jit_pool_capacity requires general_pickup and an integer >= 11")
+            self.env.scene_manager._shared_jit_capacity = capacity
         self._fixtures = None
 
     def world_topology(self):
@@ -642,8 +647,17 @@ class SharedWorld(NativeEnv):
             # Every lane and model must exist before the first physics play.
             representatives = self._catalog
             pickup = self.task_config.get("task_name") == "general_pickup"
+            jit = getattr(scene, "_shared_jit_capacity", None) is not None
+            by_lane = dict(zip(lanes, layouts, strict=True))
+            pool_sizes = []
             for lane in range(env.num_envs):
-                pooled = deepcopy(layouts[0])
+                pooled = deepcopy(by_lane.get(lane, layouts[0]))
+                if jit:
+                    pool_sizes.append(sum(len(records) for records in pooled["Rigid"].values()))
+                    if pool_sizes[-1] > scene._shared_jit_capacity:
+                        raise ValueError("initial layout exceeds experimental JIT pool capacity")
+                    scene.layout_manager.set_saved_layout(lane, pooled)
+                    continue
                 if pickup:
                     pooled["Rigid"] = {}
                     for index, ((kind, category, model), record) in enumerate(sorted(representatives.items())):
@@ -663,6 +677,8 @@ class SharedWorld(NativeEnv):
                 scene.layout_manager.set_saved_layout(lane, pooled)
             scene._shared_preallocate = True
             scene._shared_pool_size = len(representatives)
+            if jit:
+                scene._shared_pool_sizes = pool_sizes
             env.launch_sim(env.config)
             if env.sim.sim.cfg.enable_scene_query_support:
                 raise RuntimeError("shared_world requires scene query support to be disabled")

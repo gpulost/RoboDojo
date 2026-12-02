@@ -177,6 +177,26 @@ def test_pickup_pool_separates_rigid_and_clutter_with_same_model(scene, tmp_path
         assert f"/{kind}/toy/00002/" in obj.usd_path
 
 
+def test_jit_rebind_respects_capacity_and_keeps_peer(scene, monkeypatch):
+    first = bottle_layout([1, 2, 3, 4], 0)
+    second = bottle_layout([4, 5, 6, 7], 1)
+    spawn_cold_bottles(scene, 0, first)
+    spawn_cold_bottles(scene, 1, first)
+    peer_objects = dict(scene._rigid_and_dynamic_objects[1])
+    peer_records = deepcopy(scene.layout_manager.get_layout_records(1, 'Rigid'))
+    events = []
+    monkeypatch.setattr(scene, '_jit_remove_actor', lambda lane, obj: events.append(('remove',lane,obj.model_id)))
+    monkeypatch.setattr(scene, '_jit_add_actor', lambda lane, obj: events.append(('add',lane,obj.model_id)))
+    scene._shared_jit_capacity = 4
+    scene._shared_preallocate = True
+    scene.reload_selected_rigid([0], [second])
+    assert set(scene._shared_rigid_pool[0]) == {('bottle', 4), ('bottle', 5), ('bottle', 6), ('bottle', 7)}
+    assert sorted(x[2] for x in events if x[0] == 'remove') == [1, 2, 3]
+    assert sorted(x[2] for x in events if x[0] == 'add') == [5, 6, 7]
+    assert scene._rigid_and_dynamic_objects[1] == peer_objects
+    assert scene.layout_manager.get_layout_records(1, 'Rigid') == peer_records
+
+
 def test_pool_reuses_actual_paths_and_refreshes_saved_defaults(scene):
     layout0 = bottle_layout([41, 60, 25, 22], 0)
     layout3 = bottle_layout([5, 22, 50, 25], 1)
@@ -320,6 +340,40 @@ def real_usd_modules():
     pytest.importorskip("pxr")
     from pxr import Usd, UsdGeom, UsdPhysics
     return Usd, UsdGeom, UsdPhysics
+
+
+def test_jit_collision_collection_add_remove_on_real_usd(real_usd_modules, scene, monkeypatch):
+    Usd, UsdGeom, UsdPhysics = real_usd_modules
+    stage = Usd.Stage.CreateInMemory()
+    scene.stage = stage
+    groups = []
+    for lane in range(2):
+        group = UsdPhysics.CollisionGroup.Define(stage, f'/World/collisions/group{lane}')
+        collection = group.GetCollidersCollectionAPI()
+        collection.CreateExpansionRuleAttr().Set('explicitOnly')
+        fixture = UsdGeom.Cube.Define(stage, f'/World/envs/env_{lane}/fixture')
+        UsdPhysics.CollisionAPI.Apply(fixture.GetPrim())
+        collection.CreateIncludesRel().SetTargets([fixture.GetPath()])
+        groups.append(group)
+    groups[0].CreateFilteredGroupsRel().SetTargets([groups[1].GetPath()])
+    groups[1].CreateFilteredGroupsRel().SetTargets([groups[0].GetPath()])
+    actor = UsdGeom.Xform.Define(stage, '/World/envs/env_0/rigid/new')
+    shape = UsdGeom.Cube.Define(stage, '/World/envs/env_0/rigid/new/collision')
+    UsdPhysics.CollisionAPI.Apply(shape.GetPrim())
+    pxr = sys.modules['pxr']
+    monkeypatch.setattr(pxr, 'Usd', Usd, raising=False)
+    monkeypatch.setattr(pxr, 'UsdPhysics', UsdPhysics, raising=False)
+    obj = SimpleNamespace(prim_path=str(actor.GetPath()), park_for_reset=lambda: None)
+    scene._jit_add_actor(0, obj)
+    a = groups[0].GetCollidersCollectionAPI()
+    b = groups[1].GetCollidersCollectionAPI()
+    assert {str(p) for p in a.GetIncludesRel().GetTargets()} == {'/World/envs/env_0/fixture', str(shape.GetPath())}
+    assert {str(p) for p in b.GetIncludesRel().GetTargets()} == {'/World/envs/env_1/fixture'}
+    table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
+    assert not table.IsCollisionEnabled(groups[0].GetPath(), groups[1].GetPath())
+    scene._jit_change_collision_group(0, obj, add=False)
+    assert {str(p) for p in a.GetIncludesRel().GetTargets()} == {'/World/envs/env_0/fixture'}
+    assert {str(p) for p in b.GetIncludesRel().GetTargets()} == {'/World/envs/env_1/fixture'}
 
 
 @pytest.mark.parametrize("global_shape", [False, True])

@@ -1,5 +1,6 @@
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+import logging
 import random
 from typing import Any, Dict, List
 
@@ -26,6 +27,8 @@ from env.scene_manager.objects.room import Room
 from env.scene_manager.objects.table import Table
 from env.seeding import seed_everywhere
 from utils.path import *
+
+logger = logging.getLogger(__name__)
 
 
 class SceneManager:
@@ -207,7 +210,8 @@ class SceneManager:
         for lane in range(self.num_envs):
             objects = self._rigid_and_dynamic_objects[lane]
             pool = self._shared_rigid_pool[lane]
-            expected = getattr(self, "_shared_pool_size", 10)
+            expected = (self._shared_pool_sizes[lane] if hasattr(self, "_shared_pool_sizes")
+                        else getattr(self, "_shared_pool_size", 10))
             if len(objects) != expected:
                 raise RuntimeError(f"Expected {expected} preallocated objects in lane {lane}, got {len(objects)}")
             for obj in objects.values():
@@ -322,7 +326,8 @@ class SceneManager:
                         raise ValueError(f"Shared reset requires the catalog USD reference for {name}")
                     key = self._shared_pool_key(category, model, record)
                     obj = pool.get(key)
-                    if getattr(self, "_shared_preallocate", False) and obj is None:
+                    if (getattr(self, "_shared_preallocate", False) and obj is None
+                            and getattr(self, "_shared_jit_capacity", None) is None):
                         raise RuntimeError(f"Missing preallocated shared rigid {(category, model)} in lane {env_id}")
                     if obj is not None:
                         config = DictConfig(record)
@@ -337,6 +342,18 @@ class SceneManager:
             pool = self._shared_rigid_pool[env_id]
             active = self._active_rigid_models(env_id)
             pool.update(active)
+            if getattr(self, "_shared_jit_capacity", None) is not None:
+                from robodojo_runtime.jit_pool import plan_pool
+                desired = [self._shared_pool_key(category, record["category_idx"], record)
+                           for category, records in layout["Rigid"].items() for record in records]
+                evictions, _ = plan_pool(pool, desired, self._shared_jit_capacity)
+                logger.warning("Experimental JIT pool lane=%d active=%d pool=%d desired=%d evictions=%d capacity=%d",
+                               env_id, len(active), len(pool), len(desired), len(evictions), self._shared_jit_capacity)
+                for key in evictions:
+                    obj = pool.pop(key)
+                    active.pop(key, None)
+                    objects.pop(obj.instance_name, None)
+                    self._jit_remove_actor(env_id, obj)
             rigid_paths = {key: (obj.prim_path, obj.instance_name) for key, obj in pool.items()}
             self.layout_manager.set_saved_layout(env_id, layout)
             config_key = f"env{env_id}"
@@ -373,10 +390,14 @@ class SceneManager:
                     key = self._shared_pool_key(category, record["category_idx"], record)
                     name = record["inst_name"]
                     if key not in pool:
-                        if getattr(self, "_shared_preallocate", False):
+                        if (getattr(self, "_shared_preallocate", False)
+                                and getattr(self, "_shared_jit_capacity", None) is None):
                             raise RuntimeError(f"Missing preallocated shared rigid {key} in lane {env_id}")
                         self.spawn_category_objects(env_id, category, [record])
                         pool[key] = objects[name]
+                        if getattr(self, "_shared_jit_capacity", None) is not None:
+                            self._jit_add_actor(env_id, pool[key])
+                            logger.warning("Experimental JIT pool lane=%d added=%s", env_id, key)
                     else:
                         obj = pool[key]
                         deep_resolve_paths(record)
@@ -384,9 +405,47 @@ class SceneManager:
                         if key not in active:
                             obj.activate_for_reset()
                         objects[name] = obj
+                    if getattr(self, "_shared_jit_capacity", None) is not None:
+                        pool[key] = pool.pop(key)
         for obj in self.pending_initialization:
             obj.initialize()
         self.pending_initialization.clear()
+
+    def _jit_actor_colliders(self, obj):
+        from pxr import Usd, UsdPhysics
+        root = self.stage.GetPrimAtPath(obj.prim_path)
+        if not root.IsValid():
+            raise RuntimeError(f"Missing experimental JIT actor {obj.prim_path}")
+        return {prim.GetPath() for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies())
+                if prim.HasAPI(UsdPhysics.CollisionAPI)}
+
+    def _jit_change_collision_group(self, lane, obj, *, add):
+        from pxr import Usd, UsdPhysics
+        group = UsdPhysics.CollisionGroup.Get(self.stage, f"/World/collisions/group{lane}")
+        if not group or not group.GetPrim().IsValid():
+            raise RuntimeError(f"Missing experimental JIT collision group for lane {lane}")
+        collection = group.GetCollidersCollectionAPI()
+        relation = collection.GetIncludesRel()
+        paths = self._jit_actor_colliders(obj)
+        if not paths:
+            raise RuntimeError(f"JIT actor has no collider: {obj.prim_path}")
+        targets = set(relation.GetTargets())
+        if add and targets & paths:
+            raise RuntimeError("JIT collider already belongs to this lane")
+        if not add and not paths <= targets:
+            raise RuntimeError("JIT actor colliders absent from lane collision group")
+        relation.SetTargets(sorted((targets | paths) if add else (targets - paths), key=str))
+        actual = set(Usd.CollectionAPI.ComputeIncludedPaths(collection.ComputeMembershipQuery(), self.stage))
+        if actual != ((targets | paths) if add else (targets - paths)):
+            raise RuntimeError("JIT collider group membership did not update")
+
+    def _jit_add_actor(self, lane, obj):
+        self._jit_change_collision_group(lane, obj, add=True)
+
+    def _jit_remove_actor(self, lane, obj):
+        obj.park_for_reset()
+        self._jit_change_collision_group(lane, obj, add=False)
+        delete_prim(obj.prim_path)
 
     def apply_saved_poses(self, env_idx_list: List[int]):
         """Restore all scene objects to their saved eval-layout poses.

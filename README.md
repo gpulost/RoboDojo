@@ -154,6 +154,16 @@ No assets are included. The native 200-step limit and target-lift success check
 remain in the task; `world_topology()` additionally reports `task_name` and
 `native_step_limit` for this task.
 
+This branch also contains a research-only `experimental_jit_pool_capacity`
+option for `general_pickup` (integer >= 11). It initially spawns only the
+selected layout's bodies in each lane, and, at reset, evicts actors not needed
+by that lane before adding missing actors and updating its collision group.
+Layout sampling still uses the full available inventory. This changes topology
+while PhysX is running: CPU tests verify planning and USD collection membership
+only, not PhysX collision filtering, camera correctness, contact caches,
+memory reclamation or complete episodes. Do not use it for production rollout
+until those properties pass the corresponding GPU tests.
+
 For repeatable random workloads, optionally set nonnegative integer
 `layout_rng_seed` and `layout_rng_lane_offset`; the latter is the globally
 unique index of this vector's first lane. Each lane receives a SHA-256-derived
