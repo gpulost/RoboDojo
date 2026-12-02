@@ -57,3 +57,26 @@ def traced(name):
                 return fn(*args, **kwargs)
         return wrapper
     return decorate
+
+
+def record_process_memory(label):
+    """Optionally record Linux process memory at rare lifecycle boundaries."""
+    directory = os.environ.get("ROBODOJO_PERF_MEMORY_DIR")
+    if not directory:
+        return
+    try:
+        fields = {}
+        wanted = {"Rss", "Pss", "Anonymous", "Private_Clean", "Private_Dirty",
+                  "Shared_Clean", "Shared_Dirty", "Swap", "AnonHugePages"}
+        with open("/proc/self/smaps_rollup", encoding="ascii") as source:
+            for line in source:
+                name, separator, rest = line.partition(":")
+                if separator and name in wanted:
+                    fields[name + "_kib"] = int(rest.strip().split()[0])
+        record = {"pid": os.getpid(), "label": label,
+                  "monotonic_ns": time.monotonic_ns(), "fields": fields}
+        with open(os.path.join(directory, f"memory-{os.getpid()}.jsonl"), "a", encoding="utf-8") as output:
+            output.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except (OSError, ValueError, IndexError, TypeError):
+        # Passive diagnostic; preserve simulator result and exception.
+        pass

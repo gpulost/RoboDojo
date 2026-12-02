@@ -30,3 +30,10 @@ launch the simulation) and `candidate.setup_scene`. Within setup, the collector
 separates layout stability, warm renders, simulation steps, subsequent renders,
 and observation reads. Camera retry time is included in observation. These
 subphases remain wall-clock measures, not independent GPU profiler timings.
+
+`ROBODOJO_PERF_MEMORY_DIR` independently enables process `smaps_rollup`
+snapshots at preallocation, pool spawn, collision-group setup, simulator launch
+and pool initialization boundaries. It records aggregate RSS/PSS, anonymous,
+private/shared, swap and transparent huge-page counters only. Reading smaps can
+add overhead; use separate on/off runs and do not interpret RSS as private heap
+or automatically attribute anonymous pages to a particular allocator.

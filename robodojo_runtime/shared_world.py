@@ -1,6 +1,6 @@
 """One Isaac scene with independent RoboDojo episode boundaries."""
 
-from .perf_trace import phase, traced
+from .perf_trace import phase, traced, record_process_memory
 
 from copy import deepcopy
 import hashlib
@@ -670,10 +670,14 @@ class SharedWorld(NativeEnv):
                 scene.layout_manager.set_saved_layout(lane, pooled)
             scene._shared_preallocate = True
             scene._shared_pool_size = len(representatives)
-            env.launch_sim(env.config)
+            record_process_memory("startup.before_launch_sim")
+            with phase("startup.launch_sim"):
+                env.launch_sim(env.config)
+            record_process_memory("startup.after_launch_sim")
             if env.sim.sim.cfg.enable_scene_query_support:
                 raise RuntimeError("shared_world requires scene query support to be disabled")
             scene.initialize_shared_pool()
+            record_process_memory("startup.after_initialize_pool")
             env.robot_manager.reset()
             env.capture_manager.reset()
             scene.setup_scene = False

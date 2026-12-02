@@ -55,3 +55,16 @@ class PerfTraceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ProcessMemoryTraceTest(unittest.TestCase):
+    def test_opt_in_records_only_memory_counters(self):
+        from robodojo_runtime.perf_trace import record_process_memory
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(os.environ, {'ROBODOJO_PERF_MEMORY_DIR':directory}):
+                record_process_memory('checkpoint')
+            path=list(Path(directory).glob('memory-*.jsonl'))[0]
+            row=json.loads(path.read_text())
+            self.assertEqual(row['label'],'checkpoint')
+            self.assertGreater(row['fields']['Rss_kib'],0)
+            self.assertGreater(row['fields']['Pss_kib'],0)
+            self.assertNotIn('environment',row)
