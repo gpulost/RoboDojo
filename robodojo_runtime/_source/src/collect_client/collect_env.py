@@ -88,6 +88,12 @@ def create_collect_env(config, app, **kwargs):
         def __init__(self, config, app, *, shared_world=False, **kwargs):
             super().__init__(config, app, **kwargs)
             self.shared_world = shared_world
+            self._snapshot_gripper = (
+                shared_world and os.environ.get("ROBODOJO_SUBSTEP_GRIPPER_SNAPSHOT") == "1"
+            )
+            if self._snapshot_gripper:
+                import logging
+                logging.getLogger(__name__).info("RoboDojo substep gripper snapshots enabled")
             self.collect_cfg = config.collect_cfg
             self.task_name = self.collect_cfg.get("task_name", None)
             self.save_dir = self.collect_cfg.get("save_dir", os.path.join(ROOT_DIR, "collect_result"))
@@ -207,6 +213,15 @@ def create_collect_env(config, app, **kwargs):
 
         # ---------------- stepping ----------------
         def step(self, env_idx_list, decimation=1, *, preserve_unselected=False):
+            if self._snapshot_gripper and preserve_unselected and decimation == 1:
+                # Queue completion and target writes only read joint positions.
+                # End the snapshot before the physics step changes them.
+                from robodojo_runtime.perf_trace import phase
+                with phase("control.gripper_snapshot"), self.robot_manager.control_manager.gripper_snapshot():
+                    controls = self.robot_manager.control_manager.pop(env_idx_list, clear_unselected=False)
+                    super().step(meta_control_list=controls)
+                self.sim_step(render=False)
+                return
             meta_control_list = self.robot_manager.control_manager.pop(
                 env_idx_list, clear_unselected=not preserve_unselected
             )
