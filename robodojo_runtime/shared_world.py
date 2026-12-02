@@ -590,6 +590,7 @@ class SharedWorld(NativeEnv):
         self._fixtures = None
         self._prestart_enabled = enabled
         self._prestarted_candidate = None
+        self._cold_pool_audit = None
 
     def world_topology(self):
         """Report the actual Isaac process and scene size to the stage owner."""
@@ -601,6 +602,11 @@ class SharedWorld(NativeEnv):
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if self.task_config.get("task_name") == "general_pickup":
             info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
+            if info["pooled_geometry"] == "native_instance" and all(self._initialized):
+                if self._cold_pool_audit is None:
+                    from .pool_audit import read_native_pool
+                    self._cold_pool_audit = read_native_pool(self)
+                info["pool_audit"] = self._cold_pool_audit
         return [info]
 
     def _require_usable(self):

@@ -995,3 +995,60 @@ def test_pooled_geometry_rejects_unsupported_contract_before_sim(task, mode):
     with pytest.raises(ValueError, match="geometry"):
         shared_world.SharedWorld({"task_name": task, "headless": True,
                                   "shared_world_pooled_geometry": mode}, 2)
+
+
+def test_native_pool_topology_keeps_the_first_cold_snapshot(monkeypatch):
+    from robodojo_runtime import pool_audit
+
+    world = object.__new__(shared_world.SharedWorld)
+    world.env = SimpleNamespace(num_envs=2, step_lim=200)
+    world.task_config = {"task_name": "general_pickup", "shared_world_pooled_geometry": "native_instance"}
+    world._cold_pool_audit = None
+    world._initialized = [False, False]
+    calls = []
+    monkeypatch.setattr(pool_audit, "read_native_pool", lambda w: calls.append(w) or {"per_lane": [0, 1]})
+    assert "pool_audit" not in world.world_topology()[0]
+    world._initialized[:] = [True, True]
+    assert world.world_topology()[0]["pool_audit"] == {"per_lane": [0, 1]}
+    assert world.world_topology()[0]["pool_audit"] == {"per_lane": [0, 1]}
+    assert calls == [world]
+
+
+def test_native_audit_reads_instance_colliders_and_live_flags(monkeypatch):
+    pytest.importorskip("pxr")
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+    from robodojo_runtime import pool_audit
+
+    stage = Usd.Stage.CreateInMemory()
+    asset = Usd.Stage.CreateInMemory()
+    root = UsdGeom.Xform.Define(asset, "/asset").GetPrim()
+    asset.SetDefaultPrim(root)
+    collider = UsdGeom.Cube.Define(asset, "/asset/collision").GetPrim()
+    UsdPhysics.CollisionAPI.Apply(collider)
+    UsdPhysics.Scene.Define(stage, "/World/physicsScene")
+    pools, active, groups = [], [], []
+    for lane in range(2):
+        body = UsdGeom.Xform.Define(stage, f"/World/env_{lane}/asset").GetPrim()
+        body.GetReferences().AddReference(asset.GetRootLayer().identifier)
+        body.SetInstanceable(True)
+        UsdPhysics.RigidBodyAPI.Apply(body)
+        view = SimpleNamespace(count=1, max_shapes=1, get_disable_simulations=lambda: np.array([[0]]))
+        obj = SimpleNamespace(prim_path=str(body.GetPath()), _rigid_prim_view=SimpleNamespace(_physics_view=view))
+        pools.append({1: obj})
+        active.append({"bottle": obj})
+        group = UsdPhysics.CollisionGroup.Define(stage, f"/World/collisions/group{lane}")
+        group.GetCollidersCollectionAPI().CreateIncludesRel().SetTargets([body.GetPath().AppendChild("collision")])
+        group.GetCollidersCollectionAPI().CreateExpansionRuleAttr().Set(Usd.Tokens.explicitOnly)
+        groups.append(group)
+    for group in groups:
+        group.CreateFilteredGroupsRel().SetTargets([g.GetPath() for g in groups if g != group])
+    scene = SimpleNamespace(stage=stage, _shared_rigid_pool=pools, _rigid_and_dynamic_objects=active)
+    world = SimpleNamespace(env=SimpleNamespace(num_envs=2, scene_manager=scene,
+                            seed_manager=SimpleNamespace(seed_info=[{}, {}])), _catalog={1: {}})
+    monkeypatch.setattr(pool_audit, "_scene_statistics", lambda stage, path: {"nb_dynamic_rigids": 2})
+    result = pool_audit.read_native_pool(world)
+    assert result["collision_matrix_verified"] and result["unique_prototypes"] == 1
+    assert all(row["owned_colliders"] == row["physx_simulated_bodies"] == 1 for row in result["per_lane"])
+    active[1].clear()
+    with pytest.raises(RuntimeError, match="simulation flag"):
+        pool_audit.read_native_pool(world)
