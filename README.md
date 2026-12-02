@@ -132,6 +132,15 @@ It can increase reset latency and has not been shown to prevent GPU OOM.
 each running world. If a group step or reset fails, recreate the vector because
 a peer may have already advanced.
 
+Set `ROBODOJO_SUBSTEP_GRIPPER_SNAPSHOT=1` in the shared World process to
+enable experimental batched reads for ARX-X5 gripper control. The default is
+off. The controller samples the first measured joint of each gripper across
+lanes once for each control substep. Queue updates and arm target writes reuse
+those measurements for their usual clipping and mimic calculations. The
+snapshot expires before physics advances and also on a target-write exception.
+Set `ROBODOJO_PERF_TRACE_DIR` to an existing directory to inspect the
+`control.gripper_snapshot` count inside each `world.step` record.
+
 Each lane keeps its own episode counters,
 reward state and terminal observation while shared physics continues. Once the world is running, reset
 settles the requested layouts in a temporary Isaac process on the same GPU
