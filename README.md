@@ -255,7 +255,18 @@ For shared-world warm resets, `task_config.shared_world_warm_reset_extra_capture
 may be set to an integer from 0 to 8 (default `0`). With `1`, the first
 capture covering a previously initialized reset lane performs two complete
 render/read cycles and returns the second. Pending markers are cleared only
-after a successful capture and do not affect an unrelated lane's capture.
+after a successful capture of the reset lane. While any such marker is pending,
+a peer-only capture also performs the extra reads; terminal-latched lanes are
+not overwritten unless they are included in the capture.
 Cold-start camera warmup is unchanged. These reads do not explicitly step
 physics; nonempty data alone does not prove renderer freshness for every
 hardware and workload. This option needs real-scene validation before use.
+
+`task_config.shared_world_capture_extra_reads` (integer 0–8, default `0`)
+requests additional complete render/read cycles at **every** capture boundary,
+including ordinary step observations and terminal captures, as well as reset.
+With `1` the second valid read is returned; existing terminal-latched lanes
+remain latched. When both options are set, their maximum applies, not their
+sum. Cold-start 64-read warmup is unchanged. This opt-in addresses a measured
+one-frame lag but needs hardware- and workload-specific GPU validation;
+nonempty data alone is not a general proof of freshness.

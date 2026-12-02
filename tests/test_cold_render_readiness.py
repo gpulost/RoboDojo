@@ -63,13 +63,13 @@ def test_warm_reset_pending_discards_first_capture_without_touching_peer(monkeyp
     world._warm_reset_pending = {0}
     world._last_obs = ['old-reset', 'peer']
     world._capture([1])
-    assert len(calls) == 1 and world._warm_reset_pending == {0}
+    assert calls == [(1,), (1,)] and world._warm_reset_pending == {0}
     world._capture([0])
-    assert calls == [(1,), (0,), (0,)]
-    assert world._last_obs == [3, 1]
+    assert calls == [(1,), (1,), (0,), (0,)]
+    assert world._last_obs == [4, 2]
     assert world._warm_reset_pending == set()
     world._capture([0])
-    assert len(calls) == 4
+    assert len(calls) == 5
 
 
 def test_warm_reset_failed_second_capture_keeps_pending_and_prior_observation(monkeypatch):
@@ -99,3 +99,43 @@ def test_warm_reset_extra_capture_rejects_invalid_config(value):
 
 def test_warm_reset_capture_defaults_off():
     assert shared_world._warm_reset_extra_captures({}) == 0
+
+
+def test_warm_reset_get_obs_preserves_terminal_latch(monkeypatch):
+    world, calls = world_with_frames(monkeypatch)
+    world._cold_tiled_capture_pending = False
+    world.task_config = {'shared_world_warm_reset_extra_captures': 1}
+    world._warm_reset_pending = {0}
+    world._last_obs = ['before-reset', 'terminal-latched']
+    world._initialized = [True, True]
+    world.env.num_envs = 2
+    world._terminated = [False, True]
+    world._truncated = [False, False]
+    world._closed = False
+    world._usable = True
+    assert world.get_obs() == [2, 'terminal-latched']
+    assert calls == [(0,), (0,)]
+
+
+def test_extra_capture_applies_at_nonterminal_and_terminal_boundaries(monkeypatch):
+    world, calls = world_with_frames(monkeypatch)
+    world._cold_tiled_capture_pending = False
+    world.task_config = {'shared_world_capture_extra_reads': 1}
+    world._last_obs = ['initial', 'terminal-latched']
+    # An ordinary active-lane capture and a later terminal capture both return
+    # the second successful read, never advance physics, and leave the peer.
+    world._capture([0])
+    assert world._last_obs == [2, 'terminal-latched']
+    world._capture([0])
+    assert world._last_obs == [4, 'terminal-latched']
+    assert calls == [(0,), (0,), (0,), (0,)]
+
+
+@pytest.mark.parametrize('value', [-1, 9, True, 1.0, '1'])
+def test_global_extra_capture_rejects_invalid_config(value):
+    with pytest.raises(ValueError, match='must be an integer'):
+        shared_world._step_extra_captures({'shared_world_capture_extra_reads': value})
+
+
+def test_global_extra_capture_defaults_off():
+    assert shared_world._step_extra_captures({}) == 0

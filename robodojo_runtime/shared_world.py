@@ -55,6 +55,14 @@ class RandomSceneUnstableExhausted(RuntimeError):
     """Random scene selection exhausted its stability budget."""
 
 
+def _step_extra_captures(config):
+    """Opt-in bounded extra read/render cycles for every observation boundary."""
+    value = config.get("shared_world_capture_extra_reads", 0)
+    if type(value) is not int or not 0 <= value <= 8:
+        raise ValueError("shared_world_capture_extra_reads must be an integer from 0 through 8")
+    return value
+
+
 def _warm_reset_extra_captures(config):
     """Opt-in bounded extra read/render cycles after an already initialized lane resets."""
     value = config.get("shared_world_warm_reset_extra_captures", 0)
@@ -549,6 +557,7 @@ class SharedWorld(NativeEnv):
         if type(enabled) is not bool:
             raise ValueError("shared_world_prestart_candidate must be boolean")
         _warm_reset_extra_captures(config)
+        _step_extra_captures(config)
         super().__init__(
             config,
             n_envs=n_envs,
@@ -768,8 +777,11 @@ class SharedWorld(NativeEnv):
         # supported scene, not a generic material-readiness guarantee.
         config = getattr(self, "task_config", {})
         pending = getattr(self, "_warm_reset_pending", set())
-        warm = bool(pending.intersection(lanes))
-        extra = _warm_reset_extra_captures(config) if warm else 0
+        # Rendering is world-wide. Until the reset lanes have been returned,
+        # a peer-only capture must also skip the potentially stale first read.
+        warm = bool(pending)
+        warm_extra = _warm_reset_extra_captures(config) if warm else 0
+        extra = max(_step_extra_captures(config), warm_extra)
         reads = 64 if getattr(self, "_cold_tiled_capture_pending", False) else 1 + extra
         timeout = camera_timeout(config)
         rpc_deadline = getattr(self, "_rpc_deadline", None)
