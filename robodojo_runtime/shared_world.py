@@ -466,6 +466,9 @@ class SharedWorld(NativeEnv):
             per_camera_render_products=_shared_world_camera_mode(config) == "per_camera",
         )
         self._per_camera = _shared_world_camera_mode(config) == "per_camera"
+        # RTX may report a ready image before cold-start materials finish rendering.
+        # Warm only the first tiled capture; never advance the physics clock.
+        self._cold_tiled_capture_pending = not self._per_camera
         self._terminated = [False] * n_envs
         self._truncated = [False] * n_envs
         self._last_obs = [None] * n_envs
@@ -614,18 +617,24 @@ class SharedWorld(NativeEnv):
         from env.camera_manager.capture.camera_view import CameraNotReady
 
         env = self.env
-        deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
-        for attempt in range(_CAMERA_READY_ATTEMPTS):
-            if getattr(self, "_per_camera", False):
-                _render_camera_products(env, lanes)
-            else:
-                env.render()
-            try:
-                raw = env.obs_manager.get_obs(env_idx_list=lanes)
-                break
-            except CameraNotReady as error:
-                if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
-                    raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: {error}") from error
+        # A nonempty buffer does not guarantee that cold RTX materials have
+        # converged. 64 successful reads are a bounded warmup measured on the
+        # supported scene, not a generic material-readiness guarantee.
+        reads = 64 if getattr(self, "_cold_tiled_capture_pending", False) else 1
+        for _ in range(reads):
+            deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
+            for attempt in range(_CAMERA_READY_ATTEMPTS):
+                if getattr(self, "_per_camera", False):
+                    _render_camera_products(env, lanes)
+                else:
+                    env.render()
+                try:
+                    raw = env.obs_manager.get_obs(env_idx_list=lanes)
+                    break
+                except CameraNotReady as error:
+                    if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
+                        raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: {error}") from error
+        self._cold_tiled_capture_pending = False
         for lane in lanes:
             self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])
 
