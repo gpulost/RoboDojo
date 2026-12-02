@@ -79,15 +79,18 @@ def _reset_layouts(env, layouts, seeds, *, retry_candidate_camera=False) -> None
         env.scene_manager.layout_manager.set_saved_layout(idx, layout)
     # Bypass CollectEnv.reset (it would overwrite the template via
     # get_seed_scene_info(env_seed)); call the task-class reset directly.
-    for cls in type(env).__mro__[1:]:
-        if "reset" in cls.__dict__:
-            cls.reset(env, seed=seeds)
-            break
+    from robodojo_runtime.perf_trace import phase
+    with phase("candidate.task_reset"):
+        for cls in type(env).__mro__[1:]:
+            if "reset" in cls.__dict__:
+                cls.reset(env, seed=seeds)
+                break
     env.obs_manager.reset()
-    if retry_candidate_camera:
-        env.setup_scene(retry_candidate_camera=True)
-    else:
-        env.setup_scene()
+    with phase("candidate.setup_scene"):
+        if retry_candidate_camera:
+            env.setup_scene(retry_candidate_camera=True)
+        else:
+            env.setup_scene()
     env.robot_manager.set_origin_endpose()
     env.robot_manager.set_robot_init_state()
     env.reward_manager.init_state()

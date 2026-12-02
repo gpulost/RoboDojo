@@ -24,3 +24,9 @@ clock-reading and output overhead; establish A/A baseline and observer-on/off
 parity, and report measurement sample counts and boundaries. Use fixed actions,
 seeds and termination rules to validate environment parity before making
 closed-loop claims.
+
+The child `candidate.settle` includes both `candidate.task_reset` (which may
+launch the simulation) and `candidate.setup_scene`. Within setup, the collector
+separates layout stability, warm renders, simulation steps, subsequent renders,
+and observation reads. Camera retry time is included in observation. These
+subphases remain wall-clock measures, not independent GPU profiler timings.
