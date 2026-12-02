@@ -203,16 +203,25 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
             raise RuntimeError("RoboDojo reset candidate exited without a snapshot") from error
         finally:
             parent.close()
+            candidate_pid = process.pid
+            reaped = False
             try:
                 exitcode, forced = finish_candidate(
                     process, pidfd, received=received,
                     close_timeout=shared_timeouts(config)["candidate_close"], status=status,
                 )
+                reaped = True
+                logger.warning("RoboDojo reset candidate pid=%s received=%s status=%s exitcode=%s signal=%s forced_cleanup=%s",
+                               candidate_pid, received, status, exitcode,
+                               -exitcode if exitcode is not None and exitcode < 0 else None, forced)
                 if received and (forced or exitcode != 0):
                     raise RuntimeError(
                         f"Candidate did not close normally (exit={exitcode}, forced={forced})"
                     )
             except Exception as error:
+                if not reaped:
+                    logger.warning("RoboDojo reset candidate pid=%s cleanup failed; final exitcode/signal unavailable: %s",
+                                   candidate_pid, error)
                 detail = f"; original candidate failure:\n{result}" if status in ("error", "camera_timeout", "unstable") else ""
                 raise _CandidateCleanupError(
                     f"Could not safely clean up RoboDojo reset candidate{detail}"

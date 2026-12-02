@@ -252,3 +252,50 @@ def test_spawned_worlds_run_concurrently_and_close_cancels(monkeypatch, cancel):
                 worker.process.terminate()
                 worker.process.join(timeout=5)
     assert all(not worker.process.is_alive() for worker in spawned)
+
+@pytest.mark.parametrize('limit', [1, 2, 3])
+def test_reset_concurrency_bound_and_step_unaffected(monkeypatch, limit):
+    import threading
+    import time
+    active = {'reset': 0, 'step': 0}
+    maximum = {'reset': 0, 'step': 0}
+    lock = threading.Lock()
+    class Remote:
+        def __init__(self, config, *, n_envs): self.lanes = n_envs
+        def call(self, method, *args):
+            with lock:
+                active[method] += 1
+                maximum[method] = max(maximum[method], active[method])
+            time.sleep(.08)
+            with lock: active[method] -= 1
+            if method == 'step': return [({}, 0., False, False, {}) for _ in range(self.lanes)]
+        def close(self, clear_cache=True): pass
+    monkeypatch.setattr(bridge, '_RemoteEnv', Remote)
+    env = bridge.VectorEnv({'shared_world': True, 'shared_world_lanes_per_world': 2,
+                            'shared_world_reset_concurrency': limit}, 6, list(range(6)))
+    try:
+        env.reset()
+        env.step(np.zeros((6, 1, 14)))
+        assert maximum == {'reset': limit, 'step': 3}
+    finally: env.close()
+
+
+def test_bounded_reset_failure_does_not_dispatch_next_batch(workers):
+    created, failures = workers
+    env = bridge.VectorEnv({'shared_world': True, 'shared_world_lanes_per_world': 2,
+                            'shared_world_reset_concurrency': 1}, 6, list(range(6)))
+    failures['reset'] = 1
+    with pytest.raises(RuntimeError, match='reset failed'): env.reset()
+    assert [[m for m, _ in w.calls] for w in created] == [['reset'], ['reset'], []]
+    assert all(w.closed == [False] for w in created)
+    assert env.env_seeds == list(range(6))
+    env.close()
+
+
+@pytest.mark.parametrize('limit', [0, -1, True, 1.5, '1'])
+def test_invalid_reset_concurrency_rejected_before_start(workers, limit):
+    created, _ = workers
+    with pytest.raises(ValueError, match='shared_world_reset_concurrency'):
+        bridge.VectorEnv({'shared_world': True, 'shared_world_lanes_per_world': 2,
+                          'shared_world_reset_concurrency': limit}, 6, list(range(6)))
+    assert not created

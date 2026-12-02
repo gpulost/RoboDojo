@@ -778,3 +778,23 @@ def test_catalog_rejects_unselected_model_change_before_live_work(monkeypatch):
 def test_shared_pool_rejects_gui_before_launch():
     with pytest.raises(ValueError, match="requires headless mode.*scene queries"):
         shared_world.SharedWorld({"headless": False}, 4)
+
+
+def test_candidate_eof_logs_reaped_signal_without_replacing_error(monkeypatch, caplog):
+    class FakeProcess:
+        pid = 12345
+        def start(self): pass
+    class FakeContext:
+        def Process(self, **kwargs): return FakeProcess()
+    class FakeFramed:
+        def __init__(self, sock): pass
+        def send(self, value, deadline): pass
+        def recv(self, deadline): raise EOFError()
+    monkeypatch.setattr(shared_world.multiprocessing, 'get_context', lambda _: FakeContext())
+    monkeypatch.setattr(shared_world, 'FramedSocket', FakeFramed)
+    monkeypatch.setattr(shared_world, 'open_pidfd', lambda pid: 999)
+    monkeypatch.setattr(shared_world, 'finish_candidate', lambda *a, **kw: (-9, False))
+    with pytest.raises(RuntimeError, match='exited without a snapshot'):
+        shared_world._prepare_candidate_once({}, [], [], None, float('inf'))
+    assert 'pid=12345' in caplog.text
+    assert 'exitcode=-9 signal=9 forced_cleanup=False' in caplog.text

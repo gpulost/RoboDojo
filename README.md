@@ -120,6 +120,11 @@ RLinf rollout stage, set `rollout.pipeline_stage_num=1` in RLinf and set
 of local slots. For example, 32 local slots with 8 lanes per world create four
 Isaac processes. A step advances the four worlds concurrently and returns their
 results in global slot order. A partial reset contacts only the affected worlds.
+Grouped resets normally dispatch all affected worlds concurrently. Set
+`task_config.shared_world_reset_concurrency` to a positive integer to cap the
+number of reset RPCs in flight within this vector; for example, `1` serializes
+their candidate preparation. It does not limit steps, other vectors or ranks.
+It can increase reset latency and has not been shown to prevent GPU OOM.
 `VectorEnv.world_topology()` queries the simulator PID and actual lane count of
 each running world. If a group step or reset fails, recreate the vector because
 a peer may have already advanced.

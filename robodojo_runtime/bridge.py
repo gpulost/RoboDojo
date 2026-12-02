@@ -653,6 +653,9 @@ class _SharedWorldGroup:
 
     def __init__(self, config, n_envs, lanes_per_world):
         self.lanes_per_world = lanes_per_world
+        self.reset_concurrency = config.get("shared_world_reset_concurrency", n_envs // lanes_per_world)
+        if type(self.reset_concurrency) is not int or self.reset_concurrency < 1:
+            raise ValueError("shared_world_reset_concurrency must be a positive integer")
         self.worlds = []
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
@@ -697,18 +700,20 @@ class _SharedWorldGroup:
             try:
                 # Each socket has one caller. Isaac and all Kit work stay on
                 # the main thread of each world's own process.
-                with ThreadPoolExecutor(max_workers=len(requests)) as pool:
-                    pending = [
-                        pool.submit(worlds[i].call, method, *arguments)
-                        for i, arguments in requests.items()
-                    ]
-                    done, _ = wait(pending, return_when=FIRST_EXCEPTION)
-                    for future in done:
-                        if future.exception() is not None:
-                            # Wake peers still blocked on RPC before exiting the pool.
-                            self._close_after_failure()
-                            future.result()
-                    results = [future.result() for future in pending]
+                items = list(requests.items())
+                width = min(len(items), self.reset_concurrency) if method == "reset" else len(items)
+                results = []
+                for offset in range(0, len(items), width):
+                    with ThreadPoolExecutor(max_workers=width) as pool:
+                        pending = [pool.submit(worlds[i].call, method, *arguments)
+                                   for i, arguments in items[offset:offset + width]]
+                        done, _ = wait(pending, return_when=FIRST_EXCEPTION)
+                        for future in done:
+                            if future.exception() is not None:
+                                # Wake peers still blocked on RPC before exiting the pool.
+                                self._close_after_failure()
+                                future.result()
+                        results.extend(future.result() for future in pending)
                 if method != "reset":
                     return [item for world_result in results for item in world_result]
             except BaseException:
