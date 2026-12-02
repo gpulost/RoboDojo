@@ -179,27 +179,34 @@ def create_collect_env(config, app, **kwargs):
             self.run_reward()
 
         def setup_scene(self, *, retry_candidate_camera=False):
-            self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
-            success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(self)
+            from robodojo_runtime.perf_trace import phase
+            with phase("candidate.apply_saved_poses"):
+                self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
+            with phase("candidate.check_stability"):
+                success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(self)
             unstable_envs = [idx for idx in set(unstable_envs) if idx < self.num_envs]
             for idx in unstable_envs:
                 self.success[idx] = False
                 self.end_flag[idx] = True
             if not success or all(self.end_flag):
                 raise UnStableError("All scene Unstable Error!")
-            for _ in range(10):
-                self.render()
+            with phase("candidate.warm_render"):
+                for _ in range(10):
+                    self.render()
             setup_steps = int(os.environ.get("ROBODOJO_SETUP_STEPS", "200"))
             for idx in range(setup_steps):
-                self.sim_step()
+                with phase("candidate.sim_step"):
+                    self.sim_step()
                 if idx % 5 == 0:
-                    self.render()
-                    if retry_candidate_camera:
-                        from env.camera_manager.capture.camera_view import CameraNotReady
-                        from robodojo_runtime.camera_readiness import retry_candidate_observation
-                        retry_candidate_observation(self.obs_manager.get_obs, self.render, CameraNotReady)
-                    else:
-                        self.obs_manager.get_obs()
+                    with phase("candidate.render"):
+                        self.render()
+                    with phase("candidate.observation"):
+                        if retry_candidate_camera:
+                            from env.camera_manager.capture.camera_view import CameraNotReady
+                            from robodojo_runtime.camera_readiness import retry_candidate_observation
+                            retry_candidate_observation(self.obs_manager.get_obs, self.render, CameraNotReady)
+                        else:
+                            self.obs_manager.get_obs()
 
         def close(self):
             self.obs_manager.reset()
@@ -254,18 +261,22 @@ def create_collect_env(config, app, **kwargs):
             manager = self.robot_manager.control_manager
             if set(manager.get_empty(env_idx_list, clear_unselected=False)) != set(env_idx_list):
                 raise RuntimeError("selected control queues must be empty")
-            sequences = [
-                _expand_control_info(self, control, idx)
-                for control, idx in zip(control_infos, env_idx_list)
-            ]
+            from robodojo_runtime.perf_trace import phase
+            with phase("control.expand"):
+                sequences = [
+                    _expand_control_info(self, control, idx)
+                    for control, idx in zip(control_infos, env_idx_list)
+                ]
             manager.push(env_idx_list, sequences)
             active = list(env_idx_list)
             while active:
-                self.step(active, preserve_unselected=True)
+                with phase("control.sim_step"):
+                    self.step(active, preserve_unselected=True)
                 empty = set(manager.get_empty(active, clear_unselected=False))
                 finished = [idx for idx in active if idx in empty]
                 if finished:
-                    self.reward_manager.step(finished)
+                    with phase("control.reward_step"):
+                        self.reward_manager.step(finished)
                 active = [idx for idx in active if idx not in empty]
 
         # ---------------- collection ----------------

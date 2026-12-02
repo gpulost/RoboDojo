@@ -79,15 +79,18 @@ def _reset_layouts(env, layouts, seeds, *, retry_candidate_camera=False) -> None
         env.scene_manager.layout_manager.set_saved_layout(idx, layout)
     # Bypass CollectEnv.reset (it would overwrite the template via
     # get_seed_scene_info(env_seed)); call the task-class reset directly.
-    for cls in type(env).__mro__[1:]:
-        if "reset" in cls.__dict__:
-            cls.reset(env, seed=seeds)
-            break
+    from robodojo_runtime.perf_trace import phase
+    with phase("candidate.task_reset"):
+        for cls in type(env).__mro__[1:]:
+            if "reset" in cls.__dict__:
+                cls.reset(env, seed=seeds)
+                break
     env.obs_manager.reset()
-    if retry_candidate_camera:
-        env.setup_scene(retry_candidate_camera=True)
-    else:
-        env.setup_scene()
+    with phase("candidate.setup_scene"):
+        if retry_candidate_camera:
+            env.setup_scene(retry_candidate_camera=True)
+        else:
+            env.setup_scene()
     env.robot_manager.set_origin_endpose()
     env.robot_manager.set_robot_init_state()
     env.reward_manager.init_state()
@@ -385,6 +388,8 @@ class NativeEnv:
             args.fast_shutdown = fast_shutdown
         self.app = AppLauncher(args).app
         try:
+            from robodojo_runtime.physx_cache_audit import record_physx_cache_settings
+            record_physx_cache_settings()
             # The source tree imports Isaac modules, so import it only after launch.
             from src.collect_client.collect_env import create_collect_env
 
@@ -576,8 +581,10 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
         if n_envs is None:
             native = NativeEnv(task_config)
         else:
+            from robodojo_runtime.arena_exec_audit import verify_exec_allocator
             from robodojo_runtime.shared_world import SharedWorld
 
+            verify_exec_allocator("world")
             native = SharedWorld(task_config, n_envs, fast_shutdown=True)
         connection.send((True, None))
         while True:
