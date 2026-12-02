@@ -1,9 +1,65 @@
 """CPU contracts for the opt-in single-use standby candidate."""
 import time
 from types import SimpleNamespace
+import os
 import pytest
 from robodojo_runtime import shared_world
 from robodojo_runtime.candidate_prestart import PrestartedCandidate
+from robodojo_runtime.worker_lifecycle import FramedSocket
+
+
+def _fake_child_ok(sock, config, gpu, n_envs, parent_pid):
+    with sock:
+        conn = FramedSocket(sock)
+        conn.send(('ready', None))
+        layouts, seeds = conn.recv()
+        conn.send(('ok', (layouts, seeds)))
+
+
+def _fake_child_failure(sock, config, gpu, n_envs, parent_pid):
+    with sock:
+        FramedSocket(sock).send(('prestart_error', 'intentional'))
+
+
+def _fake_child_wait(sock, config, gpu, n_envs, parent_pid):
+    with sock:
+        time.sleep(30)
+
+
+def _assert_reaped(pid):
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_real_spawn_request_and_reap(monkeypatch):
+    import robodojo_runtime.candidate_prestart as module
+    monkeypatch.setattr(module, '_worker', _fake_child_ok)
+    candidate = PrestartedCandidate({}, None, 1)
+    pid = candidate._process.pid
+    assert candidate.run(['layout'], [13], time.monotonic()+10) == ('ok', (['layout'], [13]))
+    _assert_reaped(pid)
+
+
+def test_real_spawn_failure_falls_back_and_reaps(monkeypatch):
+    import robodojo_runtime.candidate_prestart as module
+    monkeypatch.setattr(module, '_worker', _fake_child_failure)
+    candidate = PrestartedCandidate({}, None, 1)
+    pid = candidate._process.pid
+    assert candidate.run(['layout'], [13], time.monotonic()+10) is None
+    _assert_reaped(pid)
+
+
+def test_real_spawn_timeout_and_unused_cleanup(monkeypatch):
+    import robodojo_runtime.candidate_prestart as module
+    monkeypatch.setattr(module, '_worker', _fake_child_wait)
+    candidate = PrestartedCandidate({}, None, 1)
+    pid = candidate._process.pid
+    assert candidate.run(['layout'], [13], time.monotonic()+0.5) is None
+    _assert_reaped(pid)
+    standby = PrestartedCandidate({}, None, 1)
+    pid = standby._process.pid
+    standby.close()
+    _assert_reaped(pid)
 
 
 class Standby:
