@@ -143,7 +143,7 @@ def _export_state(env, lane):
     return bodies, robots, cameras
 
 
-def _candidate_worker(connection, config, layouts, seeds, gpu):
+def _candidate_worker(connection, config, layouts, seeds, gpu, prestarted_app=None):
     native = None
     try:
         from robodojo_runtime.arena_exec_audit import verify_exec_allocator
@@ -151,7 +151,8 @@ def _candidate_worker(connection, config, layouts, seeds, gpu):
         # This process owns only the candidate and has sent its result before
         # Kit's fast shutdown exits the process.
         with phase("candidate.native_init"):
-            native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu)
+            extra = {"prestarted_app": prestarted_app} if prestarted_app is not None else {}
+            native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu, **extra)
         with phase("candidate.settle"):
             _reset_validated(native.env, layouts, seeds)
         with phase("candidate.export"):
@@ -183,14 +184,21 @@ def _start_candidate(sock, worker, parent_pid):
         worker(connection, *args)
 
 
-def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None):
+def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None, prestarted=None):
     """Settle the requested episodes in a disposable stage before touching peers."""
     if deadline is None:
         deadline = time.monotonic() + shared_timeouts(config)["candidate"]
     for attempt in range(2):
         if time.monotonic() >= deadline:
+            if prestarted is not None:
+                prestarted.close()
             raise TimeoutError("Timed out preparing RoboDojo reset candidate")
-        status, result = _prepare_candidate_once(config, layouts, seeds, gpu, deadline)
+        try:
+            outcome = prestarted.run(layouts, seeds, deadline) if prestarted is not None else None
+        except Exception as error:
+            raise _CandidateCleanupError("Prestarted candidate request or cleanup failed") from error
+        prestarted = None
+        status, result = outcome if outcome is not None else _prepare_candidate_once(config, layouts, seeds, gpu, deadline)
         if status == "ok":
             return result
         if status == "camera_timeout" and attempt == 0:
@@ -529,6 +537,9 @@ class SharedWorld(NativeEnv):
             or config.get("env_cfg_type", "arx_x5") != "arx_x5"
         ):
             raise ValueError("shared_world supports put_bottles_into_dustbin or general_pickup with arx_x5")
+        enabled = config.get("shared_world_prestart_candidate", False)
+        if type(enabled) is not bool:
+            raise ValueError("shared_world_prestart_candidate must be boolean")
         super().__init__(
             config,
             n_envs=n_envs,
@@ -549,6 +560,8 @@ class SharedWorld(NativeEnv):
         if config["task_name"] == "general_pickup":
             self.env.scene_manager._shared_include_clutter = True
         self._fixtures = None
+        self._prestart_enabled = enabled
+        self._prestarted_candidate = None
 
     def world_topology(self):
         """Report the actual Isaac process and scene size to the stage owner."""
@@ -591,10 +604,15 @@ class SharedWorld(NativeEnv):
             if env.sim is None:
                 self._catalog = (_prepare_pickup_catalog if pickup else _prepare_shared_catalog)(env, fixtures)
             try:
+                prestarted, self._prestarted_candidate = getattr(self, "_prestarted_candidate", None), None
                 if self.random:
-                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu, deadline=deadline)
+                    kwargs = {"deadline": deadline}
+                    if prestarted is not None:
+                        kwargs["prestarted"] = prestarted
+                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu, **kwargs)
                 else:
-                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
+                    kwargs = {"prestarted": prestarted} if prestarted is not None else {}
+                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu, **kwargs)
                 break
             except _CandidateCleanupError:
                 self._usable = False
@@ -636,6 +654,20 @@ class SharedWorld(NativeEnv):
             self._episode_metadata = [None] * len(self._initialized)
         for lane, layout_id, seed in zip(lanes, layout_ids, seeds, strict=True):
             self._episode_metadata[lane] = {"layout_id": int(layout_id), "sim_seed": int(seed)}
+        if getattr(self, "_prestart_enabled", False):
+            try:
+                from robodojo_runtime.candidate_prestart import PrestartedCandidate
+                self._prestarted_candidate = PrestartedCandidate(self.task_config, self._gpu, env.num_envs)
+            except Exception:
+                logger.exception("Could not start optional candidate; next reset will use a fresh process")
+
+    def close(self, clear_cache=True):
+        standby, self._prestarted_candidate = getattr(self, "_prestarted_candidate", None), None
+        try:
+            if standby is not None:
+                standby.close()
+        finally:
+            super().close(clear_cache)
 
     @traced("world.apply_reset")
     def _apply_reset(self, lanes, layouts, seeds, states):

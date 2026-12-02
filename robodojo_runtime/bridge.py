@@ -333,6 +333,7 @@ class NativeEnv:
         fast_shutdown: bool = False,
         gpu: GPUIdentity | None = None,
         per_camera_render_products: bool = False,
+        prestarted_app=None,
     ):
         self._closed = False
         self.env = None
@@ -386,7 +387,7 @@ class NativeEnv:
             )
             args.multi_gpu = False
             args.fast_shutdown = fast_shutdown
-        self.app = AppLauncher(args).app
+        self.app = prestarted_app if prestarted_app is not None else AppLauncher(args).app
         try:
             from robodojo_runtime.physx_cache_audit import record_physx_cache_settings
             record_physx_cache_settings()
