@@ -207,10 +207,14 @@ class SceneManager:
         for lane in range(self.num_envs):
             objects = self._rigid_and_dynamic_objects[lane]
             pool = self._shared_rigid_pool[lane]
-            if len(objects) != 10:
-                raise RuntimeError(f"Expected ten preallocated bottles in lane {lane}, got {len(objects)}")
+            expected = getattr(self, "_shared_pool_size", 10)
+            if len(objects) != expected:
+                raise RuntimeError(f"Expected {expected} preallocated objects in lane {lane}, got {len(objects)}")
             for obj in objects.values():
-                pool[(obj.model_name, obj.model_id)] = obj
+                key = self._shared_pool_key(obj.model_name, obj.model_id, getattr(obj, "instance_config", {}))
+                if key in pool:
+                    raise RuntimeError(f"Duplicate preallocated shared object {key}")
+                pool[key] = obj
                 obj.park_for_reset()
             objects.clear()
             # Pool actors are not active layout records.  In particular, lanes
@@ -221,9 +225,9 @@ class SceneManager:
                 manager.instance_type_by_env[lane].pop(record["inst_name"], None)
             records.clear_env(lane)
             idle_layout = deepcopy(manager.saved_layouts[lane])
-            idle_layout["Rigid"] = {"bottle": []}
+            idle_layout["Rigid"] = {} if getattr(self, "_shared_include_clutter", False) else {"bottle": []}
             manager.set_saved_layout(lane, idle_layout)
-            self.config[f"env{lane}"]["Rigid"] = {"bottle": []}
+            self.config[f"env{lane}"]["Rigid"] = deepcopy(idle_layout["Rigid"])
 
     def post_init(self):
         """Post-initialization logic.
@@ -281,9 +285,14 @@ class SceneManager:
             if self._tables[env_idx] is not None:
                 self._tables[env_idx].relocate_offscreen()
 
+    def _shared_pool_key(self, category, model, record):
+        if getattr(self, "_shared_include_clutter", False):
+            return ("Clutter" if record.get("type") == "cluttered" else "Rigid", category, model)
+        return (category, model)
+
     def _active_rigid_models(self, env_id):
         return {
-            (obj.model_name, obj.model_id): obj
+            self._shared_pool_key(obj.model_name, obj.model_id, getattr(obj, "instance_config", {})): obj
             for obj in self._rigid_and_dynamic_objects[env_id].values()
         }
 
@@ -301,7 +310,7 @@ class SceneManager:
                     physics = record.get("physics", {})
                     if (
                         type(model) is not int
-                        or record.get("type") not in (None, "rigid")
+                        or record.get("type") not in ((None, "rigid", "cluttered") if getattr(self, "_shared_include_clutter", False) else (None, "rigid"))
                         or not isinstance(physics, Mapping)
                         or physics.get("type", "rigid") != "rigid"
                         or record.get("category", category) != category
@@ -311,7 +320,8 @@ class SceneManager:
                     reference = record.get("usd_path", usd_path)
                     if not isinstance(reference, str) or resolve_path(reference) != usd_path:
                         raise ValueError(f"Shared reset requires the catalog USD reference for {name}")
-                    obj = pool.get((category, model))
+                    key = self._shared_pool_key(category, model, record)
+                    obj = pool.get(key)
                     if getattr(self, "_shared_preallocate", False) and obj is None:
                         raise RuntimeError(f"Missing preallocated shared rigid {(category, model)} in lane {env_id}")
                     if obj is not None:
@@ -351,7 +361,7 @@ class SceneManager:
                     obj.apply_saved_pose()
 
             requested = {
-                (category, record["category_idx"])
+                self._shared_pool_key(category, record["category_idx"], record)
                 for category, records in config["Rigid"].items()
                 for record in records
             }
@@ -360,7 +370,7 @@ class SceneManager:
             objects.clear()
             for category, records in self.config[config_key]["Rigid"].items():
                 for record in records:
-                    key = (category, record["category_idx"])
+                    key = self._shared_pool_key(category, record["category_idx"], record)
                     name = record["inst_name"]
                     if key not in pool:
                         if getattr(self, "_shared_preallocate", False):

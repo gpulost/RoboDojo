@@ -1,6 +1,7 @@
 """One Isaac scene with independent RoboDojo episode boundaries."""
 
 from copy import deepcopy
+import hashlib
 import logging
 import multiprocessing
 import os
@@ -73,11 +74,29 @@ def _reset_validated(env, layouts, seeds):
 
 
 def _active_rigid_bodies(scene, lane):
-    return {
-        (record["label"], record["category_idx"]):
-            scene._rigid_and_dynamic_objects[lane][record["inst_name"]]
-        for record in scene.layout_manager.get_layout_records(lane, "Rigid")
-    }
+    bodies = {}
+    for record in scene.layout_manager.get_layout_records(lane, "Rigid"):
+        obj = scene._rigid_and_dynamic_objects[lane][record["inst_name"]]
+        label = record.get("label")
+        key = ((label, record["category_idx"]) if label is not None else
+               (None, "Clutter" if record.get("type") == "cluttered" else "Rigid",
+                obj.model_name, record["category_idx"]))
+        if key in bodies:
+            raise ValueError(f"Duplicate active shared body identity {key}")
+        bodies[key] = obj
+    return bodies
+
+
+def _layout_rngs(config, n_envs):
+    seed = config.get("layout_rng_seed")
+    if seed is None:
+        return [random.Random() for _ in range(n_envs)]
+    offset = config.get("layout_rng_lane_offset", 0)
+    if type(seed) is not int or seed < 0 or type(offset) is not int or offset < 0:
+        raise ValueError("layout_rng_seed and layout_rng_lane_offset must be nonnegative integers")
+    return [random.Random(int.from_bytes(hashlib.sha256(
+        f"robodojo-layout-v1:{seed}:{offset + lane}".encode("ascii")).digest(), "big"))
+        for lane in range(n_envs)]
 
 
 def _export_state(env, lane):
@@ -446,6 +465,48 @@ def _prepare_shared_catalog(env, fixtures):
     return representatives
 
 
+def _validate_pickup_layouts(layouts, fixtures):
+    for layout in layouts:
+        if set(layout) != {"Rigid", *_FIXTURE_KEYS} or not layout["Table"].get("static", True):
+            raise ValueError("Shared pickup requires rigid objects and static fixtures")
+        seen = set()
+        targets = 0
+        for category, records in layout["Rigid"].items():
+            for record in records:
+                key = ("Clutter" if record.get("type") == "cluttered" else "Rigid",
+                       category, record["category_idx"])
+                if key in seen:
+                    raise ValueError(f"Duplicate shared pickup object {key}")
+                seen.add(key)
+                targets += record.get("label") == "target"
+        if targets != 1:
+            raise ValueError("Shared pickup requires exactly one target")
+        current = {key: layout[key] for key in _FIXTURE_KEYS}
+        if fixtures is None:
+            fixtures = current
+        if current != fixtures:
+            raise ValueError("Shared reset requires unchanged static fixtures and background")
+    return fixtures
+
+
+def _prepare_pickup_catalog(env, fixtures):
+    inventory = [env.seed_manager.get_seed_scene_info(index) for index in env.seed_manager.seed_info]
+    _validate_pickup_layouts(inventory, fixtures)
+    env.scene_manager.validate_shared_rigid_layouts([0] * len(inventory), inventory)
+    representatives, signatures = {}, {}
+    for layout in inventory:
+        for category, records in layout["Rigid"].items():
+            for record in records:
+                key = ("Clutter" if record.get("type") == "cluttered" else "Rigid",
+                       category, record["category_idx"])
+                signature = tuple(deepcopy(record.get(k)) for k in ("type", "scale", "physics", "visual"))
+                if key in signatures and signatures[key] != signature:
+                    raise ValueError(f"Shared object {key} has inconsistent catalog properties")
+                signatures[key] = signature
+                representatives.setdefault(key, record)
+    return representatives
+
+
 class SharedWorld(NativeEnv):
     """Batch one control frame at a time and latch terminal lane observations."""
 
@@ -455,10 +516,10 @@ class SharedWorld(NativeEnv):
         if not config.get("headless", True):
             raise ValueError("shared_world requires headless mode because idle shapes remain visible to scene queries")
         if (
-            config["task_name"] != "put_bottles_into_dustbin"
+            config["task_name"] not in ("put_bottles_into_dustbin", "general_pickup")
             or config.get("env_cfg_type", "arx_x5") != "arx_x5"
         ):
-            raise ValueError("shared_world supports put_bottles_into_dustbin with arx_x5")
+            raise ValueError("shared_world supports put_bottles_into_dustbin or general_pickup with arx_x5")
         super().__init__(
             config,
             n_envs=n_envs,
@@ -474,12 +535,18 @@ class SharedWorld(NativeEnv):
         self._last_obs = [None] * n_envs
         self._initialized = [False] * n_envs
         self._usable = True
-        self._layout_rngs = [random.Random() for _ in range(n_envs)]
+        self._layout_rngs = _layout_rngs(config, n_envs)
+        self._episode_metadata = [None] * n_envs
+        if config["task_name"] == "general_pickup":
+            self.env.scene_manager._shared_include_clutter = True
         self._fixtures = None
 
     def world_topology(self):
         """Report the actual Isaac process and scene size to the stage owner."""
-        return [{"pid": os.getpid(), "lanes": int(self.env.num_envs)}]
+        info = {"pid": os.getpid(), "lanes": int(self.env.num_envs)}
+        if self.task_config.get("task_name") == "general_pickup":
+            info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
+        return [info]
 
     def _require_usable(self):
         if self._closed or not self._usable:
@@ -508,10 +575,11 @@ class SharedWorld(NativeEnv):
         deadline = time.monotonic() + shared_timeouts(self.task_config)["candidate"] if self.random else None
         for attempt in range(_RANDOM_STABILITY_ATTEMPTS if self.random else 1):
             layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
-            fixtures = _validate_layouts(layouts, self._fixtures)
+            pickup = self.task_config.get("task_name") == "general_pickup"
+            fixtures = (_validate_pickup_layouts if pickup else _validate_layouts)(layouts, self._fixtures)
             env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
             if env.sim is None:
-                self._catalog = _prepare_shared_catalog(env, fixtures)
+                self._catalog = (_prepare_pickup_catalog if pickup else _prepare_shared_catalog)(env, fixtures)
             try:
                 if self.random:
                     states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu, deadline=deadline)
@@ -554,6 +622,10 @@ class SharedWorld(NativeEnv):
             self._terminated[lane] = False
             self._truncated[lane] = False
             self._last_obs[lane] = None
+        if not hasattr(self, "_episode_metadata"):
+            self._episode_metadata = [None] * len(self._initialized)
+        for lane, layout_id, seed in zip(lanes, layout_ids, seeds, strict=True):
+            self._episode_metadata[lane] = {"layout_id": int(layout_id), "sim_seed": int(seed)}
 
     def _apply_reset(self, lanes, layouts, seeds, states):
         env = self.env
@@ -568,8 +640,18 @@ class SharedWorld(NativeEnv):
         if env.sim is None:
             # Every lane and model must exist before the first physics play.
             representatives = self._catalog
+            pickup = self.task_config.get("task_name") == "general_pickup"
             for lane in range(env.num_envs):
                 pooled = deepcopy(layouts[0])
+                if pickup:
+                    pooled["Rigid"] = {}
+                    for index, ((kind, category, model), record) in enumerate(sorted(representatives.items())):
+                        record = deepcopy(record)
+                        record["label"] = f"pool{index}"
+                        record["default_pos"] = [0., 0., 1000. + index * 10.]
+                        pooled["Rigid"].setdefault(category, []).append(record)
+                    scene.layout_manager.set_saved_layout(lane, pooled)
+                    continue
                 rows = []
                 for model, record in sorted(representatives.items()):
                     record = deepcopy(record)
@@ -579,6 +661,7 @@ class SharedWorld(NativeEnv):
                 pooled["Rigid"]["bottle"] = rows
                 scene.layout_manager.set_saved_layout(lane, pooled)
             scene._shared_preallocate = True
+            scene._shared_pool_size = len(representatives)
             env.launch_sim(env.config)
             if env.sim.sim.cfg.enable_scene_query_support:
                 raise RuntimeError("shared_world requires scene query support to be disabled")
@@ -698,6 +781,7 @@ class SharedWorld(NativeEnv):
         obs = self.get_obs()
         return [
             (obs[i], rewards[i], self._terminated[i], self._truncated[i],
-             {"success": self._terminated[i], "executed_steps": executed[i]})
+             {"success": self._terminated[i], "executed_steps": executed[i],
+              **(getattr(self, "_episode_metadata", [None] * env.num_envs)[i] or {})})
             for i in range(env.num_envs)
         ]

@@ -176,7 +176,9 @@ class LayoutManager:
                 for cat, inst_list in value.items():
                     for inst in inst_list:
                         cat_idx = inst.get("category_idx", None)
-                        paths = rigid_paths.get((cat, cat_idx)) if key == "Rigid" and rigid_paths else None
+                        identity = ("Clutter" if inst.get("type") == "cluttered" else "Rigid", cat, cat_idx)
+                        paths = (rigid_paths.get(identity, rigid_paths.get((cat, cat_idx)))
+                                 if key == "Rigid" and rigid_paths else None)
                         if paths is None:
                             paths = self._generate_object_paths(env_idx, cat, cat_idx, type=key.lower())
                         prim_path, inst_name = paths

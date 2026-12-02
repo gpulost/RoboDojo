@@ -150,6 +150,33 @@ def spawn_cold_bottles(scene, lane, layout):
     scene.pending_initialization.clear()
 
 
+def test_pickup_pool_separates_rigid_and_clutter_with_same_model(scene, tmp_path):
+    for kind in ("Rigid", "Clutter"):
+        path = tmp_path / kind / "toy" / "00002" / "object.usdz"
+        path.parent.mkdir(parents=True)
+        path.touch()
+    record = {"category_idx": 2, "default_pos": [0., 0., 1.],
+              "default_ori": [1., 0., 0., 0.], "scale": [1, 1, 1],
+              "physics": {"type": "rigid", "mass": 0.15}}
+    pooled = {"Rigid": {"toy": [{**record, "label": "pool0"},
+                                {**record, "type": "cluttered", "label": "pool1"}]}}
+    scene._shared_include_clutter = True
+    scene._shared_pool_size = 2
+    scene.num_envs = 1
+    spawn_cold_bottles(scene, 0, pooled)
+    scene.initialize_shared_pool()
+    scene._shared_preallocate = True
+    assert set(scene._shared_rigid_pool[0]) == {("Rigid", "toy", 2), ("Clutter", "toy", 2)}
+    for kind in ("Rigid", "Clutter", "Rigid"):
+        item = {**record, "label": "target"}
+        if kind == "Clutter":
+            item["type"] = "cluttered"
+        scene.reload_selected_rigid([0], [{"Rigid": {"toy": [item]}}])
+        obj = next(iter(scene._rigid_and_dynamic_objects[0].values()))
+        assert obj is scene._shared_rigid_pool[0][kind, "toy", 2]
+        assert f"/{kind}/toy/00002/" in obj.usd_path
+
+
 def test_pool_reuses_actual_paths_and_refreshes_saved_defaults(scene):
     layout0 = bottle_layout([41, 60, 25, 22], 0)
     layout3 = bottle_layout([5, 22, 50, 25], 1)

@@ -113,7 +113,10 @@ one spawned Isaac application per slot. Partial resets take a full, globally
 indexed seed list.
 
 Set `task_config.shared_world = True` for the ARX-X5
-`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. By default one
+`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. The
+`general_pickup` task is additionally implemented as an experimental candidate;
+its shared-world GPU physics, cameras and scaling have not yet been validated.
+By default one
 live application advances all the lanes. To schedule several worlds behind one
 RLinf rollout stage, set `rollout.pipeline_stage_num=1` in RLinf and set
 `task_config.shared_world_lanes_per_world` to a positive divisor of the number
@@ -144,7 +147,23 @@ ordinal or full GPU UUID on a multi-GPU host. Inside the spawned workers the CUD
 and Kit device indices are both 0. The reset process inherits the live worker's
 device-node restrictions and verifies that it resolved the same PCI device.
 Fixed layouts replay saved poses and random mode samples saved templates
-with fresh simulation seeds. Other tasks and robot configurations should
+with fresh simulation seeds. For `general_pickup`, the full available layout
+inventory determines the pool; the official 55-layout inventory contains 181
+distinct Rigid/Clutter variants per lane, so memory and startup costs can be high.
+No assets are included. The native 200-step limit and target-lift success check
+remain in the task; `world_topology()` additionally reports `task_name` and
+`native_step_limit` for this task.
+
+For repeatable random workloads, optionally set nonnegative integer
+`layout_rng_seed` and `layout_rng_lane_offset`; the latter is the globally
+unique index of this vector's first lane. Each lane receives a SHA-256-derived
+random stream, independent of how lanes are divided into worlds. With no seed,
+each stream uses system entropy as before. Random reset retries an unstable
+candidate by advancing only the affected lane's stream. Every step's info
+includes that episode's actual `layout_id` and `sim_seed`, including after a
+retry; these are committed only after a successful reset. Identical streams do
+not by themselves guarantee identical physical outcomes or matching episodes
+after policies cause different reset schedules. Other tasks and robot configurations should
 use isolated slots.
 
 The public VectorEnv currently rejects `shared_world_camera_mode="per_camera"`:

@@ -664,6 +664,8 @@ class _SharedWorldGroup:
             for index in range(n_envs // lanes_per_world):
                 world_config = dict(config)
                 world_config["save_dir"] = str(output_root / f"world_{index}")
+                if world_config.get("layout_rng_seed") is not None:
+                    world_config["layout_rng_lane_offset"] = config.get("layout_rng_lane_offset", 0) + index * lanes_per_world
                 self.worlds.append(_RemoteEnv(world_config, n_envs=lanes_per_world))
         except BaseException:
             self._close_after_failure()

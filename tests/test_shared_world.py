@@ -47,6 +47,43 @@ def test_random_unstable_resamples_only_failed_lane_and_commits(monkeypatch):
     assert (calls[0][0][1], calls[0][1][1]) == (calls[1][0][1], calls[1][1][1])
     for lane in (0, 2): assert world._layout_rngs[lane].getstate() == before[lane]
     assert all(world._layout_rngs[lane].getstate() != before[lane] for lane in (1, 3))
+    for lane, layout, seed in zip((3, 1), calls[1][0], calls[1][1]):
+        assert world._episode_metadata[lane] == {"layout_id": layout, "sim_seed": seed}
+    assert world._episode_metadata[0] is None
+
+
+def test_seeded_rng_matches_global_lanes_across_world_partitions():
+    config = {"layout_rng_seed": 1234, "layout_rng_lane_offset": 32}
+    large = shared_world._layout_rngs(config, 16)
+    small = (shared_world._layout_rngs(config, 8) +
+             shared_world._layout_rngs({**config, "layout_rng_lane_offset": 40}, 8))
+    assert [[r.randrange(1_000_000_000) for _ in range(4)] for r in large] == [
+        [r.randrange(1_000_000_000) for _ in range(4)] for r in small]
+    assert shared_world._layout_rngs(config, 1)[0].getstate() != shared_world._layout_rngs(
+        {**config, "layout_rng_lane_offset": 33}, 1)[0].getstate()
+    with pytest.raises(ValueError):
+        shared_world._layout_rngs({"layout_rng_seed": -1}, 1)
+
+
+def test_pickup_reports_native_step_limit():
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = {"task_name": "general_pickup"}
+    world.env = SimpleNamespace(num_envs=4, step_lim=200)
+    info, = world.world_topology()
+    assert info["task_name"] == "general_pickup"
+    assert info["native_step_limit"] == 200
+    assert info["lanes"] == 4
+
+
+def test_unlabelled_pickup_bodies_have_stable_noncolliding_keys():
+    rigid = SimpleNamespace(model_name="toy")
+    clutter = SimpleNamespace(model_name="toy")
+    records = [{"category_idx": 2, "inst_name": "a", "label": "target"},
+               {"category_idx": 2, "inst_name": "b", "type": "cluttered"}]
+    scene = SimpleNamespace(layout_manager=SimpleNamespace(get_layout_records=lambda *_: records),
+                            _rigid_and_dynamic_objects=[{"a": rigid, "b": clutter}])
+    assert shared_world._active_rigid_bodies(scene, 0) == {
+        ("target", 2): rigid, (None, "Clutter", "toy", 2): clutter}
 
 
 def test_random_unstable_exhaustion_is_bounded_and_rolls_back(monkeypatch):
