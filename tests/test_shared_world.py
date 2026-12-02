@@ -73,6 +73,14 @@ def test_pickup_reports_native_step_limit():
     assert info["task_name"] == "general_pickup"
     assert info["native_step_limit"] == 200
     assert info["lanes"] == 4
+    assert info["capture_extra_reads"] == 0
+    assert info["prestart_candidate"] is False
+    assert info["candidate_state_only"] is False
+    world.task_config["shared_world_candidate_state_only"] = True
+    world.task_config["shared_world_capture_extra_reads"] = 7
+    info, = world.world_topology()
+    assert info["capture_extra_reads"] == 7
+    assert info["candidate_state_only"] is True
 
 
 def test_unlabelled_pickup_bodies_have_stable_noncolliding_keys():

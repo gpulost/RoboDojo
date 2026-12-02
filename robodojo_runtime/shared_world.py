@@ -588,7 +588,11 @@ class SharedWorld(NativeEnv):
 
     def world_topology(self):
         """Report the actual Isaac process and scene size to the stage owner."""
-        info = {"pid": os.getpid(), "lanes": int(self.env.num_envs)}
+        info = {"pid": os.getpid(), "lanes": int(self.env.num_envs),
+                "capture_extra_reads": _step_extra_captures(self.task_config),
+                "prestart_candidate": self.task_config.get("shared_world_prestart_candidate", False),
+                "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
+                "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if self.task_config.get("task_name") == "general_pickup":
             info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
         return [info]
