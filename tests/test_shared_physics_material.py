@@ -5,10 +5,15 @@ from robodojo_runtime.shared_physics_material import shared_material
 class SharedPhysicsMaterialTest(unittest.TestCase):
     def test_parameters_and_stage_boundaries(self):
         created=[]
+        existing=set()
         def factory(**kw):
-            value=SimpleNamespace(**kw);created.append(value);return value
+            value=SimpleNamespace(**kw);created.append(value);existing.add(value.prim_path);return value
         stage=lambda key: SimpleNamespace(GetRootLayer=lambda:SimpleNamespace(identifier=key))
-        make=lambda st,a,b,c:shared_material(st,a,b,c,factory=factory,path_exists=lambda p:False)
+        def make(st,a,b,c):
+            if st.GetRootLayer().identifier != getattr(make, 'stage', None):
+                existing.clear()
+                make.stage = st.GetRootLayer().identifier
+            return shared_material(st,a,b,c,factory=factory,path_exists=lambda p:p in existing)
         a=make(stage('stage-a'),.6,1.5,0)
         self.assertIs(a,make(stage('stage-a'),.6,1.5,0))
         self.assertIsNot(a,make(stage('stage-a'),.6,1.6,0))
