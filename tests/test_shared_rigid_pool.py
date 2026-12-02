@@ -368,6 +368,8 @@ def test_jit_collision_collection_add_remove_on_real_usd(real_usd_modules, scene
     pxr = sys.modules['pxr']
     monkeypatch.setattr(pxr, 'Usd', Usd, raising=False)
     monkeypatch.setattr(pxr, 'UsdPhysics', UsdPhysics, raising=False)
+    from pxr.Sdf import Path as SdfPath
+    monkeypatch.setattr(pxr, 'Sdf', SimpleNamespace(Path=SdfPath), raising=False)
     obj = SimpleNamespace(prim_path=str(actor.GetPath()), park_for_reset=lambda: None)
     scene._jit_add_actor(0, obj)
     a = groups[0].GetCollidersCollectionAPI()
@@ -375,7 +377,7 @@ def test_jit_collision_collection_add_remove_on_real_usd(real_usd_modules, scene
     assert {str(p) for p in a.GetIncludesRel().GetTargets()} == {'/World/envs/env_0/fixture', str(shape.GetPath())}
     assert {str(p) for p in b.GetIncludesRel().GetTargets()} == {'/World/envs/env_1/fixture'}
     pairs = UsdPhysics.FilteredPairsAPI(actor.GetPrim()).GetFilteredPairsRel()
-    assert {str(p) for p in pairs.GetTargets()} == {'/World/envs/env_1/fixture'}
+    assert {str(p) for p in pairs.GetTargets()} == {'/World/envs/env_1'}
     scene._shared_rigid_pool[0]['actor'] = obj
     peer = UsdGeom.Xform.Define(stage, '/World/envs/env_1/rigid/new')
     peer_shape = UsdGeom.Cube.Define(stage, '/World/envs/env_1/rigid/new/collision')
@@ -384,9 +386,7 @@ def test_jit_collision_collection_add_remove_on_real_usd(real_usd_modules, scene
     scene._jit_add_actor(1, peer_obj)
     scene._shared_rigid_pool[1]['peer'] = peer_obj
     peer_pairs = UsdPhysics.FilteredPairsAPI(peer.GetPrim()).GetFilteredPairsRel()
-    assert {str(p) for p in peer_pairs.GetTargets()} == {'/World/envs/env_0/fixture', str(shape.GetPath())}
-    scene._jit_prune_inbound_filtered_pairs(0, obj)
-    assert {str(p) for p in peer_pairs.GetTargets()} == {'/World/envs/env_0/fixture'}
+    assert {str(p) for p in peer_pairs.GetTargets()} == {'/World/envs/env_0'}
     table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
     assert not table.IsCollisionEnabled(groups[0].GetPath(), groups[1].GetPath())
     scene._jit_change_collision_group(0, obj, add=False)

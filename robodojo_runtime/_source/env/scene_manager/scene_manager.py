@@ -450,8 +450,8 @@ class SceneManager:
         self._jit_add_filtered_pairs(lane, obj)
 
     def _jit_add_filtered_pairs(self, lane, obj):
-        """Experimental direct PhysX pairs; group edits alone do not filter new bodies."""
-        from pxr import UsdPhysics
+        """Research-only direct pairs against stable peer-lane root prims."""
+        from pxr import Sdf, UsdPhysics
         targets = set()
         for peer in range(self.num_envs):
             if peer == lane:
@@ -459,7 +459,10 @@ class SceneManager:
             group = UsdPhysics.CollisionGroup.Get(self.stage, f"/World/collisions/group{peer}")
             if not group or not group.GetPrim().IsValid():
                 raise RuntimeError(f"Missing peer collision group {peer}")
-            targets.update(group.GetCollidersCollectionAPI().GetIncludesRel().GetTargets())
+            peer_root = self.env_roots[peer]
+            if not self.stage.GetPrimAtPath(peer_root).IsValid():
+                raise RuntimeError(f"Missing peer lane root {peer_root}")
+            targets.add(Sdf.Path(peer_root))
         root = self.stage.GetPrimAtPath(obj.prim_path)
         if not root.IsValid():
             raise RuntimeError(f"Missing JIT actor {obj.prim_path}")
@@ -469,27 +472,11 @@ class SceneManager:
         logger.warning("Experimental JIT direct pairs lane=%d actor=%s targets=%d",
                        lane, obj.prim_path, len(targets))
 
-    def _jit_prune_inbound_filtered_pairs(self, lane, obj):
-        from pxr import UsdPhysics
-        removed = self._jit_actor_colliders(obj)
-        for peer, pool in enumerate(self._shared_rigid_pool):
-            if peer == lane:
-                continue
-            for other in pool.values():
-                prim = self.stage.GetPrimAtPath(other.prim_path)
-                if not prim.IsValid() or not prim.HasAPI(UsdPhysics.FilteredPairsAPI):
-                    continue
-                rel = UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel()
-                targets = set(rel.GetTargets())
-                if targets & removed:
-                    rel.SetTargets(sorted(targets - removed, key=str))
-
     def _jit_remove_actor(self, lane, obj):
         obj.park_for_reset()
         self._jit_remove_parked_actor(lane, obj)
 
     def _jit_remove_parked_actor(self, lane, obj):
-        self._jit_prune_inbound_filtered_pairs(lane, obj)
         self._jit_change_collision_group(lane, obj, add=False)
         delete_prim(obj.prim_path)
 

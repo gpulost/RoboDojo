@@ -172,11 +172,12 @@ peer state and two following steps for one deletion; this implementation,
 multi-actor replacement, contact continuity, sensors and repeated eviction have
 not been established as safe. It remains opt-in and must not be used for training.
 
-This branch additionally authors direct filtered pairs from each newly added
-actor to all current peer-lane colliders. In a separate minimal PhysX test, a
-single direct pair filtered a new actor from one foreign table; this branch's
-full target sets, robot collision filtering, changing actors, memory and timing
-are not validated. Pair counts can scale quadratically with lane count.
+This research branch authors direct filtered pairs from each newly added actor
+to each stable peer-lane root. A separate minimal PhysX test found that one
+lane-root target filtered a new actor from one foreign table, but not that it
+filters all robot links or later-added actors. This branch has not been run on
+GPU; collision parity, changing actors, memory and timing are not validated.
+Pair counts scale with the number of actors times the number of peer lanes.
 
 For repeatable random workloads, optionally set nonnegative integer
 `layout_rng_seed` and `layout_rng_lane_offset`; the latter is the globally
