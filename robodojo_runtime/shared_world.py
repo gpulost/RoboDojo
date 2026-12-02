@@ -146,6 +146,8 @@ def _export_state(env, lane):
 def _candidate_worker(connection, config, layouts, seeds, gpu):
     native = None
     try:
+        from robodojo_runtime.arena_exec_audit import verify_exec_allocator
+        verify_exec_allocator("candidate")
         # This process owns only the candidate and has sent its result before
         # Kit's fast shutdown exits the process.
         with phase("candidate.native_init"):
