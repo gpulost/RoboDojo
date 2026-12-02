@@ -23,7 +23,7 @@ from src.eval_client.traj_recorder import TrajRecorder
 from utils.cluttered_generator import UnStableError
 
 
-def _expand_control_info(env, control_info: dict, env_idx: int):
+def _expand_control_info(env, control_info: dict, env_idx: int, *, snapshot=None):
     """Expand one 25Hz control target into per-substep control dicts using the
     same 8:2 interpolation convention as the eval client."""
     interpolation_nums = int(env.obs_manager.collect_interval)
@@ -36,7 +36,8 @@ def _expand_control_info(env, control_info: dict, env_idx: int):
         key_name = env.robot_manager.process_name(robot.arm_name)
         if key_name in control_info.keys():
             position = control_info[key_name]["position"]
-            current_position = env.robot_manager.get_joint(robot, env_idx_list=[env_idx])[env_idx]
+            current_position = (env.robot_manager.get_joint(robot, env_idx_list=[env_idx])[env_idx]
+                                if snapshot is None else snapshot[(id(robot), "arm")])
             if current_position is not None:
                 interp_count = int(np.floor(interpolation_nums * 0.8))
                 current_arr = np.array(current_position)
@@ -50,9 +51,10 @@ def _expand_control_info(env, control_info: dict, env_idx: int):
         key_name = env.robot_manager.process_name(robot.gripper_name)
         if key_name in control_info.keys() and robot.ee_type == "gripper":
             position = control_info[key_name]["position"][0]
-            current_position = env.robot_manager.get_end_effector_real_val(
-                robot, env_idx_list=[env_idx]
-            )[env_idx][0]
+            current_position = (
+                env.robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx]
+                if snapshot is None else snapshot[(id(robot), "gripper")]
+            )[0]
             if current_position is not None:
                 interp_count = int(np.floor(interpolation_nums * 0.8))
                 scale = robot.gripper_scale
@@ -248,8 +250,17 @@ def create_collect_env(config, app, **kwargs):
                 raise RuntimeError("selected control queues must be empty")
             from robodojo_runtime.perf_trace import phase
             with phase("control.expand"):
+                snapshots = None
+                if (os.environ.get("ROBODOJO_BATCH_CONTROL_READ") == "1"
+                        and int(self.obs_manager.collect_interval) > 0):
+                    from env.robot_manager.robot_manager import RobotManager
+                    from robodojo_runtime.control_state_snapshot import snapshot_control_positions
+                    if type(self.robot_manager) is not RobotManager:
+                        raise TypeError("batched state reads require the vendored RobotManager")
+                    snapshots = snapshot_control_positions(self.robot_manager, env_idx_list, control_infos)
                 sequences = [
-                    _expand_control_info(self, control, idx)
+                    _expand_control_info(self, control, idx,
+                                         snapshot=None if snapshots is None else snapshots[idx])
                     for control, idx in zip(control_infos, env_idx_list)
                 ]
             manager.push(env_idx_list, sequences)
