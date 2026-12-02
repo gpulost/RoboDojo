@@ -949,3 +949,27 @@ def test_extra_capture_marks_only_successful_warm_reset_lanes(cold_world, monkey
     world.reset([1], [3])
     assert world._warm_reset_pending == {1}
     assert world._initialized == [True, True]
+
+
+def test_prestart_and_warm_camera_pending_coexist(cold_world, monkeypatch):
+    from robodojo_runtime import candidate_prestart
+    world = cold_world
+    world.task_config = {'shared_world_warm_reset_extra_captures': 1}
+    world._prestart_enabled = True
+    created, requests = [], []
+    class FakeStandby:
+        def __init__(self, config, gpu, n_envs):
+            assert n_envs == 2
+            created.append(self)
+    monkeypatch.setattr(candidate_prestart, 'PrestartedCandidate', FakeStandby)
+    monkeypatch.setattr(shared_world, '_prepare_candidate',
+                        lambda *args, **kwargs: requests.append(kwargs.get('prestarted')) or [])
+    monkeypatch.setattr(world, '_apply_reset', lambda *args: None)
+    world.reset([0, 1], [0, 3])
+    assert requests == [None] and len(created) == 1
+    assert world._warm_reset_pending == set()
+    world.env.sim = object()
+    world.reset([1], [3])
+    assert requests == [None, created[0]] and len(created) == 2
+    assert world._warm_reset_pending == {1}
+    assert world._prestarted_candidate is created[1]
