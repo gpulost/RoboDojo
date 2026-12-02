@@ -40,6 +40,13 @@ _FRAME_SIZE = struct.Struct("!Q")
 logger = logging.getLogger(__name__)
 
 
+def camera_timeout(config):
+    value = config.get("shared_world_camera_timeout_s", 30)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError("shared_world_camera_timeout_s must be positive finite seconds")
+    return float(value)
+
+
 def shared_timeouts(config):
     overrides = config.get("shared_world_timeouts", {})
     if not isinstance(overrides, Mapping) or set(overrides) - _DEFAULT_TIMEOUTS.keys():
@@ -54,6 +61,12 @@ def shared_timeouts(config):
         ):
             raise ValueError(f"shared_world_timeouts.{name} must be positive finite seconds")
         timeouts[name] = value
+    if "shared_world_camera_timeout_s" in config:
+        camera = camera_timeout(config)
+        if "call" not in overrides:
+            timeouts["call"] = max(timeouts["call"], camera + 30)
+        elif timeouts["call"] <= camera:
+            raise ValueError("shared_world_timeouts.call must exceed shared_world_camera_timeout_s")
     return timeouts
 
 
@@ -340,6 +353,8 @@ class SharedWorker:
 
     def __init__(self, worker, config, n_envs):
         self._timeouts = shared_timeouts(config)
+        self._pass_deadline = "shared_world_camera_timeout_s" in config
+        self._camera_timeout = camera_timeout(config) if self._pass_deadline else None
         self._state = threading.Lock()
         self._done = threading.Event()
         self._busy = self._closed = False
@@ -376,7 +391,8 @@ class SharedWorker:
         return time.monotonic() + self._timeouts[name]
 
     def _request(self, method, args, deadline):
-        self._rpc.send((method, args), deadline)
+        request = (method, args, deadline) if self._pass_deadline else (method, args)
+        self._rpc.send(request, deadline)
         return self._rpc.recv(deadline)
 
     def call(self, method, *args):
@@ -398,7 +414,9 @@ class SharedWorker:
             if closing:
                 raise RuntimeError("RoboDojo shared world was closed during the call") from error
             if isinstance(error, TimeoutError):
-                raise TimeoutError(f"Timed out in RoboDojo shared world {method}") from error
+                detail = (f" (RPC budget {self._timeouts['reset' if method == 'reset' else 'call']}s; "
+                          f"per-frame camera budget {self._camera_timeout}s)") if self._pass_deadline else ""
+                raise TimeoutError(f"Timed out in RoboDojo shared world {method}{detail}") from error
             if isinstance(error, (EOFError, OSError)):
                 raise RuntimeError(f"RoboDojo shared worker exited during {method}") from error
             raise

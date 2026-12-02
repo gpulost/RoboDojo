@@ -58,6 +58,43 @@ def test_candidate_close_timeout_override():
     assert shared_timeouts({'shared_world_timeouts': {'candidate_close': 1.25}})['candidate_close'] == 1.25
 
 
+@pytest.mark.parametrize('value', [0, -1, float('inf'), float('nan'), True, '180'])
+def test_camera_timeout_validation(value):
+    with pytest.raises(ValueError, match='shared_world_camera_timeout_s'):
+        shared_timeouts({'shared_world_camera_timeout_s': value})
+
+
+def test_camera_budget_expands_default_rpc_or_rejects_conflict():
+    assert shared_timeouts({})['call'] == 120
+    assert shared_timeouts({'shared_world_camera_timeout_s': 180})['call'] == 210
+    with pytest.raises(ValueError, match='call must exceed'):
+        shared_timeouts({'shared_world_camera_timeout_s': 180, 'shared_world_timeouts': {'call': 180}})
+    assert shared_timeouts({'shared_world_camera_timeout_s': 180,
+                            'shared_world_timeouts': {'call': 300}})['call'] == 300
+
+
+def _deadline_probe_worker(channel, config, n_envs):
+    channel.send((True, None))
+    method, args, deadline = channel.recv()
+    channel.send((True, (method, args, deadline, time.monotonic())))
+    method, args, deadline = channel.recv()
+    assert method == 'close'
+    channel.send((True, None))
+
+
+def test_shared_worker_transmits_real_monotonic_rpc_deadline():
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+    worker = SharedWorker(_deadline_probe_worker, {'shared_world_camera_timeout_s': 180}, 1)
+    try:
+        before = time.monotonic()
+        method, args, deadline, child_now = worker.call('probe', 42)
+        assert (method, args) == ('probe', (42,))
+        assert before <= child_now < deadline <= before + 211
+        assert deadline - child_now > 200
+    finally:
+        worker.close(False)
+
+
 def _death_test_candidate(channel):
     # A native-library descendant that does not register a guard models the
     # boundary of PR_SET_PDEATHSIG; it must not be mistaken for a protected tree.

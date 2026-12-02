@@ -660,7 +660,7 @@ def test_camera_retry_stops_at_deadline(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
                         SimpleNamespace(CameraNotReady=CameraNotReady))
-    clock = iter([0.0, 31.0])
+    clock = iter([0.0, 0.0, 31.0, 31.0])
     monkeypatch.setattr(shared_world.time, "monotonic", lambda: next(clock))
     def not_ready(**kwargs):
         raise CameraNotReady("camera A rgb empty")
@@ -668,6 +668,90 @@ def test_camera_retry_stops_at_deadline(monkeypatch):
     world.env = SimpleNamespace(render=lambda: None, obs_manager=SimpleNamespace(get_obs=not_ready))
     with pytest.raises(RuntimeError, match="not ready after 1 renders.*camera A rgb empty"):
         world._capture([0])
+
+
+def test_configured_camera_retries_after_slow_first_render(monkeypatch, caplog):
+    import sys
+    class NotReady(RuntimeError): pass
+    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
+                        SimpleNamespace(CameraNotReady=NotReady))
+    monkeypatch.setattr(shared_world, "_training_observation", lambda raw, instruction: raw)
+    clock = SimpleNamespace(now=0.0, renders=0)
+    monkeypatch.setattr(shared_world.time, "monotonic", lambda: clock.now)
+    def render():
+        clock.renders += 1
+        clock.now += 40 if clock.renders == 1 else 1
+    def read(**kwargs):
+        if clock.renders == 1: raise NotReady("empty")
+        return [{"instruction": "task"}]
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = {"shared_world_camera_timeout_s": 180}
+    world.env = SimpleNamespace(render=render, obs_manager=SimpleNamespace(get_obs=read))
+    world._last_obs = [None]
+    world._capture([0])
+    assert clock.renders == 2 and clock.now == 41
+    assert "attempt=1 elapsed_s=40.000 budget_s=180.000" in caplog.text
+    assert "camera ready" in caplog.text
+
+
+def test_camera_retry_stops_at_rpc_deadline_even_with_large_frame_budget(monkeypatch, caplog):
+    import sys
+    class NotReady(RuntimeError): pass
+    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
+                        SimpleNamespace(CameraNotReady=NotReady))
+    clock = SimpleNamespace(now=0.0, renders=0)
+    monkeypatch.setattr(shared_world.time, "monotonic", lambda: clock.now)
+    def render():
+        clock.renders += 1
+        clock.now += 10
+    def read(**kwargs): raise NotReady("empty")
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = {"shared_world_camera_timeout_s": 180}
+    world._rpc_deadline = 31.0
+    world.env = SimpleNamespace(render=render, obs_manager=SimpleNamespace(get_obs=read))
+    world._last_obs = [None]
+    with pytest.raises(RuntimeError, match="not ready after 3 renders"):
+        world._capture([0])
+    assert clock.renders == 3 and clock.now == 30
+    assert "budget_s=30.000 rpc_limited=True" in caplog.text
+
+
+def test_camera_retry_has_finite_attempt_limit(monkeypatch):
+    import sys
+    class NotReady(RuntimeError): pass
+    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
+                        SimpleNamespace(CameraNotReady=NotReady))
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = {"shared_world_camera_timeout_s": 180}
+    calls = []
+    def read(**kwargs):
+        calls.append(1)
+        raise NotReady("empty")
+    world.env = SimpleNamespace(render=lambda: None, obs_manager=SimpleNamespace(get_obs=read))
+    world._last_obs = [None]
+    with pytest.raises(RuntimeError, match="not ready after 20 renders"):
+        world._capture([0])
+    assert len(calls) == 20
+
+
+def test_worker_applies_rpc_deadline_only_during_request(monkeypatch):
+    events = []
+    class FakeWorld:
+        def __init__(self, config, n_envs, fast_shutdown):
+            self._rpc_deadline = None
+        def probe(self):
+            events.append(self._rpc_deadline)
+            return 'done'
+        def close(self, clear_cache):
+            events.append(self._rpc_deadline)
+    monkeypatch.setattr(shared_world, 'SharedWorld', FakeWorld)
+    class Channel:
+        def __init__(self): self.messages = iter([('probe', (), 1234.0), ('close', (False,), 1300.0)])
+        def send(self, value): events.append(value)
+        def recv(self): return next(self.messages)
+        def close(self): pass
+    bridge._worker(Channel(), {}, n_envs=1)
+    assert events == [(True, None), 1234.0, (True, 'done'), (True, None), None]
 
 
 
