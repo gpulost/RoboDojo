@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from copy import deepcopy
 import queue
 
@@ -20,8 +21,11 @@ class MetaControl:  # Single control signal for one env step
             return {"position": position, "velocity": velocity}
 
         def process_gripper_val(robot_manager, robot, position, gripper_eps=0.2, env_idx=None):
-            real_gripper_val = robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx]
-            real_gripper_val = real_gripper_val[0]
+            snapshot = getattr(robot_manager, "_substep_gripper_positions", None)
+            if snapshot is None:
+                real_gripper_val = robot_manager.get_end_effector_real_val(robot, env_idx_list=[env_idx])[env_idx][0]
+            else:
+                real_gripper_val = snapshot[id(robot)][env_idx]
             scale = robot.gripper_scale
             percentage = np.abs(position - real_gripper_val) / (scale[1] - scale[0])
             if percentage < gripper_eps:
@@ -77,6 +81,21 @@ class ControlManager:  # Control sequences for all environments
         self.robot_manager = robot_manager
         self.control_queue = [ControlSeq() for _ in range(self.num_envs)]  # create queue
         self.prev_control = [dict() for _ in range(self.num_envs)]
+
+    @contextmanager
+    def gripper_snapshot(self):
+        robot_manager = self.robot_manager
+        positions = {}
+        for robot, arm in zip(robot_manager.robot_list, robot_manager.robot_key, strict=True):
+            if robot.ee_type == "gripper" and robot_manager.process_name(robot.gripper_name).endswith("ee_joint_state"):
+                # The controller only uses the first measured gripper joint.
+                values = arm.data.joint_pos[:, robot.gripper_joint_indices[0]]
+                positions[id(robot)] = values.detach().cpu().numpy().copy()
+        robot_manager._substep_gripper_positions = positions
+        try:
+            yield
+        finally:
+            del robot_manager._substep_gripper_positions
 
     def update_prev_control(self, env_idx, new_meta_ctrl: MetaControl):
         meta_ctrl_dict = new_meta_ctrl.get_action(self.robot_manager, env_idx)
