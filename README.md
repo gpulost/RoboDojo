@@ -249,6 +249,17 @@ contact-rich trajectory parity requires independent verification.
 `assets_root()` defaults to the code root, or `ROBODOJO_ASSETS_ROOT` when
 set, and always names the directory **containing** `Assets/`.
 
+### Disposable reset candidate render products
+
+`task_config.shared_world_candidate_state_only=true` skips image capture
+in the disposable reset candidate. It still constructs and randomizes its
+camera prims, runs the standard settling, simulation, rendering and state
+observation calls, and exports body state, robot state, camera transforms and
+the instruction. With this option the candidate does not check RGB/depth
+readiness. Live World cameras, their readiness checks, and the observations
+returned to the policy use the configured capture mode. The option defaults
+to false.
+
 ### Opt-in warm-reset camera reads
 
 For shared-world warm resets, `task_config.shared_world_warm_reset_extra_captures`

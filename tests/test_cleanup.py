@@ -106,6 +106,10 @@ def test_task_close_releases_other_owners_after_capture_error(monkeypatch):
         env.close()
     assert str(error.value.exceptions[0]) == "invalid graph"
     assert events == ["capture", "camera", "robot", "scene", "base"]
+    events.clear()
+    env.capture_manager = None
+    env.close()
+    assert events == ["camera", "robot", "scene", "base"]
 
 
 def test_shutdown_clears_stale_syntheticdata_handles_before_replicator_ticks(

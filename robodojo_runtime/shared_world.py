@@ -168,6 +168,8 @@ def _candidate_worker(connection, config, layouts, seeds, gpu, prestarted_app=No
         # Kit's fast shutdown exits the process.
         with phase("candidate.native_init"):
             extra = {"prestarted_app": prestarted_app} if prestarted_app is not None else {}
+            if config.get("shared_world_candidate_state_only", False):
+                extra["state_only_candidate"] = True
             native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu, **extra)
         with phase("candidate.settle"):
             _reset_validated(native.env, layouts, seeds)
@@ -556,6 +558,8 @@ class SharedWorld(NativeEnv):
         enabled = config.get("shared_world_prestart_candidate", False)
         if type(enabled) is not bool:
             raise ValueError("shared_world_prestart_candidate must be boolean")
+        if type(config.get("shared_world_candidate_state_only", False)) is not bool:
+            raise ValueError("shared_world_candidate_state_only must be boolean")
         _warm_reset_extra_captures(config)
         _step_extra_captures(config)
         super().__init__(

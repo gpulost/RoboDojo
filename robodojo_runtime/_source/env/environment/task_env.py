@@ -8,7 +8,7 @@ from env.scene_manager.scene_manager import SceneManager
 
 
 class TaskEnv(BaseEnv):
-    def __init__(self, config, app, *, per_camera_render_products=False, **kwargs):
+    def __init__(self, config, app, *, per_camera_render_products=False, capture_images=True, **kwargs):
         self.sim_config = config.sim
         self.scene_config = config.scene
         self.num_envs = self.sim_config.scene.num_envs
@@ -51,16 +51,17 @@ class TaskEnv(BaseEnv):
             self.device,
             seeds_per_env=self.env_seed_list,
         )
-        from env.camera_manager.capture.tiled_capture_manager import TiledCaptureManager
+        self.capture_manager = None
+        if capture_images:
+            from env.camera_manager.capture.tiled_capture_manager import TiledCaptureManager
 
-        capture_options = {"per_camera_render_products": True} if per_camera_render_products else {}
-        self.capture_manager = TiledCaptureManager(
-            self.num_envs,
-            self.capture_config,
-            self.camera_manager,
-            self.device,
-            **capture_options,
-        )
+            self.capture_manager = TiledCaptureManager(
+                self.num_envs,
+                self.capture_config,
+                self.camera_manager,
+                self.device,
+                per_camera_render_products=per_camera_render_products,
+            )
 
     def _setup_scene(self, sim):
         self.robot_manager.initialize(sim)
@@ -72,7 +73,8 @@ class TaskEnv(BaseEnv):
             self.scene_manager.preallocate_before_play()
         super()._post_setup_scene(sim)
         self.camera_manager.initialize(sim)
-        self.capture_manager.initialize(sim)
+        if self.capture_manager is not None:
+            self.capture_manager.initialize(sim)
         self.camera_manager.post_init()
 
     def update_seed(self, seed: Any | None = None):
@@ -91,20 +93,23 @@ class TaskEnv(BaseEnv):
         for _ in range(300):
             self.sim_step(render=False)
         self.camera_manager.reset()
-        self.capture_manager.reset()
+        if self.capture_manager is not None:
+            self.capture_manager.reset()
 
     def step(self, meta_control_list: List[ControlSeq]):
         self.robot_manager.control_robot(meta_control_list=meta_control_list)
 
     def close(self):
         errors = []
-        for release in (
-            self.capture_manager.destroy,
+        releases = [
             self.camera_manager.destroy,
             self.robot_manager.close,
             self.scene_manager.close,
             super().close,
-        ):
+        ]
+        if self.capture_manager is not None:
+            releases.insert(0, self.capture_manager.destroy)
+        for release in releases:
             try:
                 release()
             except Exception as error:

@@ -224,16 +224,20 @@ def test_vector_rejects_per_camera_until_warm_reset_is_validated():
         bridge.VectorEnv({"shared_world": True, "shared_world_camera_mode": "per_camera"}, 1, [0])
 
 
-def test_per_camera_products_belong_to_the_live_world_only(monkeypatch):
+@pytest.mark.parametrize("state_only", [False, True])
+def test_per_camera_products_belong_to_the_live_world_only(monkeypatch, state_only):
     config = {
         "task_name": "put_bottles_into_dustbin",
         "shared_world": True,
         "shared_world_camera_mode": "per_camera",
     }
+    if state_only:
+        config["shared_world_candidate_state_only"] = True
     calls = []
 
-    def native_init(self, config, *, n_envs, fast_shutdown, per_camera_render_products=False, gpu=None):
-        calls.append((n_envs, fast_shutdown, per_camera_render_products))
+    def native_init(self, config, *, n_envs, fast_shutdown, per_camera_render_products=False,
+                    gpu=None, state_only_candidate=False):
+        calls.append((n_envs, fast_shutdown, per_camera_render_products, state_only_candidate))
         self.env = SimpleNamespace(obs_manager=SimpleNamespace(instruction=["reset"] * n_envs))
 
     monkeypatch.setattr(bridge.NativeEnv, "__init__", native_init)
@@ -244,8 +248,8 @@ def test_per_camera_products_belong_to_the_live_world_only(monkeypatch):
     shared_world.SharedWorld(config, 4, fast_shutdown=True)
     shared_world._candidate_worker(connection, config, ["layout3", "layout1"], [18, 10], None)
     assert calls == [
-        (4, True, True),
-        (2, True, False),
+        (4, True, True, False),
+        (2, True, False, state_only),
         ("ok", [(0, "reset"), (1, "reset")]),
         "disconnect",
         "close",

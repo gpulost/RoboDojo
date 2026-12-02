@@ -334,6 +334,7 @@ class NativeEnv:
         gpu: GPUIdentity | None = None,
         per_camera_render_products: bool = False,
         prestarted_app=None,
+        state_only_candidate: bool = False,
     ):
         self._closed = False
         self.env = None
@@ -398,9 +399,13 @@ class NativeEnv:
             if shared and config.sim.get("device", "cpu") != "cpu":
                 raise ValueError("shared_world requires RoboDojo CPU PhysX")
             kwargs = {"shared_world": True} if shared else {}
+            if state_only_candidate:
+                kwargs["capture_images"] = False
             if per_camera_render_products:
                 kwargs["per_camera_render_products"] = True
             self.env = create_collect_env(config, self.app, **kwargs)
+            if state_only_candidate and self.env.capture_manager is not None:
+                raise ValueError("RoboDojo source created render products for a state-only candidate")
             if per_camera_render_products and not getattr(
                 getattr(self.env, "capture_manager", None), "per_camera_render_products", False
             ):
