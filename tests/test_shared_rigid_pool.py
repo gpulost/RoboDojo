@@ -350,6 +350,7 @@ def test_jit_collision_collection_add_remove_on_real_usd(real_usd_modules, scene
     Usd, UsdGeom, UsdPhysics = real_usd_modules
     stage = Usd.Stage.CreateInMemory()
     scene.stage = stage
+    scene.num_envs = 2
     groups = []
     for lane in range(2):
         group = UsdPhysics.CollisionGroup.Define(stage, f'/World/collisions/group{lane}')
@@ -373,11 +374,24 @@ def test_jit_collision_collection_add_remove_on_real_usd(real_usd_modules, scene
     b = groups[1].GetCollidersCollectionAPI()
     assert {str(p) for p in a.GetIncludesRel().GetTargets()} == {'/World/envs/env_0/fixture', str(shape.GetPath())}
     assert {str(p) for p in b.GetIncludesRel().GetTargets()} == {'/World/envs/env_1/fixture'}
+    pairs = UsdPhysics.FilteredPairsAPI(actor.GetPrim()).GetFilteredPairsRel()
+    assert {str(p) for p in pairs.GetTargets()} == {'/World/envs/env_1/fixture'}
+    scene._shared_rigid_pool[0]['actor'] = obj
+    peer = UsdGeom.Xform.Define(stage, '/World/envs/env_1/rigid/new')
+    peer_shape = UsdGeom.Cube.Define(stage, '/World/envs/env_1/rigid/new/collision')
+    UsdPhysics.CollisionAPI.Apply(peer_shape.GetPrim())
+    peer_obj = SimpleNamespace(prim_path=str(peer.GetPath()), park_for_reset=lambda: None)
+    scene._jit_add_actor(1, peer_obj)
+    scene._shared_rigid_pool[1]['peer'] = peer_obj
+    peer_pairs = UsdPhysics.FilteredPairsAPI(peer.GetPrim()).GetFilteredPairsRel()
+    assert {str(p) for p in peer_pairs.GetTargets()} == {'/World/envs/env_0/fixture', str(shape.GetPath())}
+    scene._jit_prune_inbound_filtered_pairs(0, obj)
+    assert {str(p) for p in peer_pairs.GetTargets()} == {'/World/envs/env_0/fixture'}
     table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
     assert not table.IsCollisionEnabled(groups[0].GetPath(), groups[1].GetPath())
     scene._jit_change_collision_group(0, obj, add=False)
     assert {str(p) for p in a.GetIncludesRel().GetTargets()} == {'/World/envs/env_0/fixture'}
-    assert {str(p) for p in b.GetIncludesRel().GetTargets()} == {'/World/envs/env_1/fixture'}
+    assert {str(p) for p in b.GetIncludesRel().GetTargets()} == {'/World/envs/env_1/fixture', str(peer_shape.GetPath())}
 
 
 @pytest.mark.parametrize("global_shape", [False, True])
