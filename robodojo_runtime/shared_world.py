@@ -295,7 +295,7 @@ def _verify_state(env, lane, expected):
                 )
 
 
-def _publish_reset_transforms(env):
+def _publish_reset_transforms(env, lanes):
     """Make restored body poses visible to mounted cameras without a physics tick."""
     sim = env.sim.sim
     if env.use_fabric:
@@ -305,20 +305,36 @@ def _publish_reset_transforms(env):
         # the renderer read the articulated poses from USD.
         sim.physics_sim_view.update_articulations_kinematic()
         env.physics_interface.update_transformations(False, True)
+        # The articulation update leaves a restored bottle's USD xform at
+        # the parking location. Publish the active rigid bodies for this reset.
+        _publish_selected_rigid_to_usd(env, lanes)
 
 
 def _publish_selected_rigid_to_usd(env, lanes):
     """Publish selected PhysX poses without changing their velocities or ticking physics."""
     from isaacsim.core.prims import XFormPrim
+    from omni.physx import get_physx_simulation_interface
 
+    restored = []
     for lane in lanes:
         for body in _active_rigid_bodies(env.scene_manager, lane).values():
             view = body._rigid_prim_view
             position, orientation = view.get_world_poses()
+            position, orientation = position.clone(), orientation.clone()
             linear = body.get_linear_velocity().clone()
             angular = body.get_angular_velocity().clone()
             XFormPrim.set_world_poses(view, positions=position, orientations=orientation, usd=True)
             # USD pose authoring can clear PhysX velocities, even with no tick.
+            body.set_linear_velocity(linear)
+            body.set_angular_velocity(angular)
+            restored.append((body, position, orientation, linear, angular))
+
+    if restored:
+        # Drain USD edits now. Otherwise a later PhysX update can overwrite
+        # a pose or velocity written after reset returned.
+        get_physx_simulation_interface().flush_changes()
+        for body, position, orientation, linear, angular in restored:
+            body.set_world_pose(position=position[0], orientation=orientation[0])
             body.set_linear_velocity(linear)
             body.set_angular_velocity(angular)
 
@@ -578,9 +594,7 @@ class SharedWorld(NativeEnv):
             env.success[lane] = True
             env.end_flag[lane] = False
             env.take_action_cnt[lane] = 0
-        _publish_reset_transforms(env)
-        if self._per_camera and not env.use_fabric:
-            _publish_selected_rigid_to_usd(env, lanes)
+        _publish_reset_transforms(env, lanes)
         for lane, (state, _) in zip(lanes, states, strict=True):
             _verify_state(env, lane, state)
         env.robot_manager.control_manager.reset_selected(lanes)

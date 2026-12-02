@@ -247,7 +247,7 @@ def test_worker_replies_before_kit_shutdown(monkeypatch, n_envs):
 
 
 @pytest.mark.parametrize("use_fabric", [False, True])
-def test_reset_publishes_current_articulation_transforms_without_stepping(use_fabric):
+def test_reset_publishes_current_transforms_without_stepping(use_fabric, monkeypatch):
     events = []
     sim = SimpleNamespace(
         forward=lambda: events.append("fabric"),
@@ -258,8 +258,10 @@ def test_reset_publishes_current_articulation_transforms_without_stepping(use_fa
         sim=SimpleNamespace(sim=sim),
         physics_interface=SimpleNamespace(update_transformations=lambda *args: events.append(("usd", args))),
     )
-    shared_world._publish_reset_transforms(env)
-    assert events == (["fabric"] if use_fabric else ["kinematics", ("usd", (False, True))])
+    monkeypatch.setattr(shared_world, "_publish_selected_rigid_to_usd",
+                        lambda env, lanes: events.append(("rigid", lanes)))
+    shared_world._publish_reset_transforms(env, [3, 1])
+    assert events == (["fabric"] if use_fabric else ["kinematics", ("usd", (False, True)), ("rigid", [3, 1])])
 
 
 def test_shared_frames_latch_independent_rewards_done_and_terminal_observation(monkeypatch):
@@ -708,6 +710,10 @@ def test_publish_selected_rigid_preserves_velocity_and_does_not_touch_peers(monk
         def clone(self):
             return Value(self.value)
 
+        def __getitem__(self, index):
+            assert index == 0
+            return self.value
+
     class Body:
         def __init__(self, name):
             self.name = name
@@ -715,7 +721,10 @@ def test_publish_selected_rigid_preserves_velocity_and_does_not_touch_peers(monk
             self._rigid_prim_view = self
 
         def get_world_poses(self):
-            return "position", "orientation"
+            return Value("position"), Value("orientation")
+
+        def set_world_pose(self, *, position, orientation):
+            calls.append(("restore", self.name, position, orientation))
 
         def get_linear_velocity(self):
             return self.linear
@@ -735,7 +744,7 @@ def test_publish_selected_rigid_preserves_velocity_and_does_not_touch_peers(monk
     class XFormPrim:
         @staticmethod
         def set_world_poses(view, *, positions, orientations, usd):
-            calls.append((view.name, positions, orientations, usd))
+            calls.append((view.name, positions[0], orientations[0], usd))
             view.linear.value = view.angular.value = 0
 
     isaacsim = ModuleType("isaacsim")
@@ -745,9 +754,17 @@ def test_publish_selected_rigid_preserves_velocity_and_does_not_touch_peers(monk
     for name, module in (("isaacsim", isaacsim), ("isaacsim.core", isaacsim.core),
                          ("isaacsim.core.prims", isaacsim.core.prims)):
         monkeypatch.setitem(sys.modules, name, module)
+    def flush():
+        calls.append("flush")
+        selected.linear, selected.angular = Value(-1), Value(-1)
+
+    physx = ModuleType("omni.physx")
+    physx.get_physx_simulation_interface = lambda: SimpleNamespace(flush_changes=flush)
+    monkeypatch.setitem(sys.modules, "omni.physx", physx)
     monkeypatch.setattr(shared_world, "_active_rigid_bodies", lambda scene, lane: {"body": [peer, selected][lane]})
     shared_world._publish_selected_rigid_to_usd(SimpleNamespace(scene_manager=None), [1])
-    assert calls == [("selected", "position", "orientation", True)]
+    assert calls == [("selected", "position", "orientation", True), "flush",
+                     ("restore", "selected", "position", "orientation")]
     assert (selected.linear.value, selected.angular.value) == (3, 4)
     assert (peer.linear.value, peer.angular.value) == (3, 4)
 
