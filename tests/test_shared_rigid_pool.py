@@ -185,7 +185,10 @@ def test_jit_rebind_respects_capacity_and_keeps_peer(scene, monkeypatch):
     peer_objects = dict(scene._rigid_and_dynamic_objects[1])
     peer_records = deepcopy(scene.layout_manager.get_layout_records(1, 'Rigid'))
     events = []
-    monkeypatch.setattr(scene, '_jit_remove_actor', lambda lane, obj: events.append(('remove',lane,obj.model_id)))
+    for obj in scene._rigid_and_dynamic_objects[0].values():
+        monkeypatch.setattr(obj, 'park_for_reset', lambda obj=obj: events.append(('park',0,obj.model_id)))
+    monkeypatch.setattr(scene, '_jit_remove_parked_actor', lambda lane, obj: events.append(('remove',lane,obj.model_id)))
+    monkeypatch.setattr(scene, '_jit_rebind_views', lambda: events.append(('rebind',)), raising=False)
     monkeypatch.setattr(scene, '_jit_add_actor', lambda lane, obj: events.append(('add',lane,obj.model_id)))
     scene._shared_jit_capacity = 4
     scene._shared_preallocate = True
@@ -193,6 +196,7 @@ def test_jit_rebind_respects_capacity_and_keeps_peer(scene, monkeypatch):
     assert set(scene._shared_rigid_pool[0]) == {('bottle', 4), ('bottle', 5), ('bottle', 6), ('bottle', 7)}
     assert sorted(x[2] for x in events if x[0] == 'remove') == [1, 2, 3]
     assert sorted(x[2] for x in events if x[0] == 'add') == [5, 6, 7]
+    assert [x[0] for x in events[:7]] == ['park'] * 3 + ['remove'] * 3 + ['rebind']
     assert scene._rigid_and_dynamic_objects[1] == peer_objects
     assert scene.layout_manager.get_layout_records(1, 'Rigid') == peer_records
 

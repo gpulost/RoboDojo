@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 import traceback
+import weakref
 
 import numpy as np
 
@@ -37,6 +38,44 @@ _CAMERA_READY_ATTEMPTS = 20
 _BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
 _RANDOM_STABILITY_ATTEMPTS = 8
 logger = logging.getLogger(__name__)
+
+
+class _ExperimentalViewRebinder:
+    """Research-only view replacement; does not prove contact or sensor parity."""
+
+    def __init__(self, env):
+        self.env = env
+        self.actors = list(env.robot_manager.robot_key)
+        self.paths = [list(actor.root_physx_view.prim_paths) for actor in self.actors]
+
+    def rebind(self):
+        import omni.physics.tensors
+        from omni.physx import get_physx_simulation_interface
+        from isaacsim.core.simulation_manager import SimulationManager
+        from isaacsim.core.utils.stage import get_current_stage_id
+
+        get_physx_simulation_interface().flush_changes()
+        view = omni.physics.tensors.create_simulation_view(
+            SimulationManager.get_backend(), stage_id=get_current_stage_id())
+        view.set_subspace_roots("/")
+        warp_view = omni.physics.tensors.create_simulation_view("warp", stage_id=get_current_stage_id())
+        warp_view.set_subspace_roots("/")
+        SimulationManager._physics_sim_view = view
+        SimulationManager._physics_sim_view__warp = warp_view
+        for actor, paths in zip(self.actors, self.paths, strict=True):
+            root = view.create_articulation_view(paths)
+            if list(root.prim_paths) != paths:
+                raise RuntimeError("Experimental view rebind changed articulation path order")
+            actor._physics_sim_view = view
+            actor._root_physx_view = root
+            actor._data._root_physx_view = weakref.proxy(root)
+            actor._data._physics_sim_view = view
+        for pool in self.env.scene_manager._shared_rigid_pool:
+            for obj in pool.values():
+                obj.physics_sim_view = view
+                obj._rigid_prim_view._physics_view = view.create_rigid_body_view([obj.prim_path])
+        self.env.camera_manager.physics_sim_view = view
+        logger.warning("Experimental JIT rebuilt PhysX tensor views without a simulation step")
 
 
 class _CandidateCleanupError(RuntimeError):
@@ -687,7 +726,13 @@ class SharedWorld(NativeEnv):
             env.capture_manager.reset()
             scene.setup_scene = False
 
-        scene.reload_selected_rigid(lanes, layouts)
+        if getattr(scene, "_shared_jit_capacity", None) is not None:
+            scene._jit_rebind_views = _ExperimentalViewRebinder(env).rebind
+        try:
+            scene.reload_selected_rigid(lanes, layouts)
+        finally:
+            if hasattr(scene, "_jit_rebind_views"):
+                del scene._jit_rebind_views
         for lane, (state, instruction), seed in zip(lanes, states, seeds, strict=True):
             _restore_state(env, lane, state)
             env.obs_manager.instruction[lane] = instruction

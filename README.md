@@ -164,6 +164,14 @@ only, not PhysX collision filtering, camera correctness, contact caches,
 memory reclamation or complete episodes. Do not use it for production rollout
 until those properties pass the corresponding GPU tests.
 
+This research branch additionally experiments with parking every evicted actor
+before deletion, creating new tensor simulation views without a physics tick,
+and rebinding robot articulation and pooled rigid-body views. It uses private
+Isaac/IsaacLab attributes. A separate two-lane probe established only immediate
+peer state and two following steps for one deletion; this implementation,
+multi-actor replacement, contact continuity, sensors and repeated eviction have
+not been established as safe. It remains opt-in and must not be used for training.
+
 For repeatable random workloads, optionally set nonnegative integer
 `layout_rng_seed` and `layout_rng_lane_offset`; the latter is the globally
 unique index of this vector's first lane. Each lane receives a SHA-256-derived

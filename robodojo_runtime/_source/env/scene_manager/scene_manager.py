@@ -349,11 +349,17 @@ class SceneManager:
                 evictions, _ = plan_pool(pool, desired, self._shared_jit_capacity)
                 logger.warning("Experimental JIT pool lane=%d active=%d pool=%d desired=%d evictions=%d capacity=%d",
                                env_id, len(active), len(pool), len(desired), len(evictions), self._shared_jit_capacity)
+                # The first deletion invalidates all PhysX tensor views, so
+                # park all evictees while the current view is still valid.
+                for key in evictions:
+                    pool[key].park_for_reset()
                 for key in evictions:
                     obj = pool.pop(key)
                     active.pop(key, None)
                     objects.pop(obj.instance_name, None)
-                    self._jit_remove_actor(env_id, obj)
+                    self._jit_remove_parked_actor(env_id, obj)
+                if evictions:
+                    self._jit_rebind_views()
             rigid_paths = {key: (obj.prim_path, obj.instance_name) for key, obj in pool.items()}
             self.layout_manager.set_saved_layout(env_id, layout)
             config_key = f"env{env_id}"
@@ -444,6 +450,9 @@ class SceneManager:
 
     def _jit_remove_actor(self, lane, obj):
         obj.park_for_reset()
+        self._jit_remove_parked_actor(lane, obj)
+
+    def _jit_remove_parked_actor(self, lane, obj):
         self._jit_change_collision_group(lane, obj, add=False)
         delete_prim(obj.prim_path)
 

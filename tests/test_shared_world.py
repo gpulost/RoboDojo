@@ -754,6 +754,46 @@ def test_worker_applies_rpc_deadline_only_during_request(monkeypatch):
     assert events == [(True, None), 1234.0, (True, 'done'), (True, None), None]
 
 
+def test_experimental_rebind_replaces_all_views_without_physics_step(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+    import sys
+    events = []
+    class Root:
+        def __init__(self, paths): self.prim_paths = paths
+    class SimView:
+        def __init__(self, backend): self.backend = backend
+        def set_subspace_roots(self, root): events.append(('roots', self.backend, root))
+        def create_articulation_view(self, paths):
+            events.append(('articulation', paths))
+            return Root(paths)
+        def create_rigid_body_view(self, paths):
+            events.append(('rigid', paths))
+            return Root(paths)
+    tensors = ModuleType('omni.physics.tensors')
+    tensors.create_simulation_view = lambda backend, stage_id: SimView(backend)
+    omni = ModuleType('omni'); omni.physics = ModuleType('omni.physics'); omni.physics.tensors = tensors
+    physx = ModuleType('omni.physx')
+    physx.get_physx_simulation_interface = lambda: SimpleNamespace(flush_changes=lambda: events.append(('flush',)))
+    manager = SimpleNamespace(get_backend=lambda: 'torch')
+    simmanager = ModuleType('isaacsim.core.simulation_manager'); simmanager.SimulationManager = manager
+    stage = ModuleType('isaacsim.core.utils.stage'); stage.get_current_stage_id = lambda: 42
+    for name,module in [('omni',omni),('omni.physics',omni.physics),('omni.physics.tensors',tensors),
+                        ('omni.physx',physx),('isaacsim.core.simulation_manager',simmanager),
+                        ('isaacsim.core.utils.stage',stage)]:
+        monkeypatch.setitem(sys.modules,name,module)
+    actor=SimpleNamespace(root_physx_view=Root(['/World/env0/robot']), _data=SimpleNamespace())
+    item=SimpleNamespace(prim_path='/World/env0/object', _rigid_prim_view=SimpleNamespace())
+    env=SimpleNamespace(robot_manager=SimpleNamespace(robot_key=[actor]),
+                        scene_manager=SimpleNamespace(_shared_rigid_pool=[{'item':item}]),
+                        camera_manager=SimpleNamespace())
+    shared_world._ExperimentalViewRebinder(env).rebind()
+    assert actor.root_physx_view.prim_paths == ['/World/env0/robot']
+    assert actor._data._root_physx_view.prim_paths == ['/World/env0/robot']
+    assert item._rigid_prim_view._physics_view.prim_paths == ['/World/env0/object']
+    assert env.camera_manager.physics_sim_view is manager._physics_sim_view
+    assert [e[0] for e in events] == ['flush','roots','roots','articulation','rigid']
+
+
 
 def test_swh_barrier_requires_each_selected_product_from_post_change_update():
     barrier = shared_world._CameraFrameBarrier(["left", "right"])
