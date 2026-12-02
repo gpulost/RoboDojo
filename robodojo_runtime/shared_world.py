@@ -27,6 +27,7 @@ from robodojo_runtime.worker_lifecycle import (
     finish_candidate,
     open_pidfd,
     shared_timeouts,
+    camera_timeout,
 )
 from robodojo_runtime.camera_readiness import CandidateCameraTimeout
 
@@ -704,19 +705,41 @@ class SharedWorld(NativeEnv):
         # converged. 64 successful reads are a bounded warmup measured on the
         # supported scene, not a generic material-readiness guarantee.
         reads = 64 if getattr(self, "_cold_tiled_capture_pending", False) else 1
-        for _ in range(reads):
-            deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
+        timeout = camera_timeout(getattr(self, "task_config", {}))
+        rpc_deadline = getattr(self, "_rpc_deadline", None)
+        for read_index in range(reads):
+            started = time.monotonic()
+            deadline = started + timeout
+            if rpc_deadline is not None:
+                # Both processes use the same host's monotonic clock. Reserve
+                # time to return a structured failure before the RPC expires.
+                deadline = min(deadline, rpc_deadline - 1.0)
+            if read_index == 0 and reads > 1:
+                logger.info("RoboDojo camera warmup lanes=%s frames=%d per_frame_budget_s=%.3f rpc_limited=%s",
+                            lanes, reads, max(0.0, deadline - started),
+                            rpc_deadline is not None and deadline < started + timeout)
             for attempt in range(_CAMERA_READY_ATTEMPTS):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Camera was not ready after {attempt} renders: readiness or RPC deadline exceeded")
                 if getattr(self, "_per_camera", False):
                     _render_camera_products(env, lanes)
                 else:
                     env.render()
                 try:
                     raw = env.obs_manager.get_obs(env_idx_list=lanes)
-                    break
                 except CameraNotReady as error:
+                    logger.warning("RoboDojo camera not ready lanes=%s frame=%d/%d attempt=%d elapsed_s=%.3f budget_s=%.3f rpc_limited=%s: %s",
+                                   lanes, read_index + 1, reads, attempt + 1, time.monotonic() - started,
+                                   max(0.0, deadline - started), rpc_deadline is not None and deadline < started + timeout, error)
                     if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
                         raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: {error}") from error
+                else:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: readiness or RPC deadline exceeded")
+                    if attempt:
+                        logger.warning("RoboDojo camera ready lanes=%s frame=%d/%d attempts=%d elapsed_s=%.3f",
+                                       lanes, read_index + 1, reads, attempt + 1, time.monotonic() - started)
+                    break
         self._cold_tiled_capture_pending = False
         for lane in lanes:
             self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])

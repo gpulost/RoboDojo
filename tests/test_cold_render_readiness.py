@@ -40,3 +40,17 @@ def test_cold_capture_failure_does_not_publish_or_clear_pending(monkeypatch):
         world._capture([0])
     assert len(calls) == shared_world._CAMERA_READY_ATTEMPTS
     assert world._last_obs == [None, None] and world._cold_tiled_capture_pending
+
+
+def test_cold_warmup_all_64_frames_share_parent_rpc_deadline(monkeypatch):
+    world, calls = world_with_frames(monkeypatch)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(shared_world.time, 'monotonic', lambda: clock.now)
+    world.task_config = {'shared_world_camera_timeout_s': 180}
+    world._rpc_deadline = 10.0
+    def render(): clock.now += 2.0
+    world.env.render = render
+    with pytest.raises(RuntimeError, match='RPC deadline exceeded'):
+        world._capture([0])
+    assert len(calls) == 5 and clock.now == 10.0
+    assert world._last_obs == [None, None] and world._cold_tiled_capture_pending
