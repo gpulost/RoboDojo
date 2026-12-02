@@ -387,6 +387,8 @@ class NativeEnv:
             args.multi_gpu = False
             args.fast_shutdown = fast_shutdown
         self.app = AppLauncher(args).app
+        from robodojo_runtime.physx_cache_audit import record_physx_cache_settings
+        record_physx_cache_settings()
         try:
             # The source tree imports Isaac modules, so import it only after launch.
             from src.collect_client.collect_env import create_collect_env

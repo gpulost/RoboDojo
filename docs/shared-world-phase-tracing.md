@@ -44,3 +44,10 @@ all methods are restored even when startup fails. Nested wall durations and
 optional process memory points help distinguish core reset from render and
 scene update, but `core_reset` may itself include multiple native operations.
 It does not edit installed Isaac code or identify a specific native allocator.
+
+`ROBODOJO_PHYSX_CACHE_AUDIT_DIR` writes each NativeEnv process's effective
+local mesh cache, UJITSO path, enable flags and cooking process-count settings
+once after Kit starts. It does not change those settings and missing records
+must be treated as missing evidence. Cache directories are external runtime
+data, not repository assets; audit version, persistence, hit/miss and physical
+parity before sharing cache content between workers.
