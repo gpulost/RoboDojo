@@ -263,6 +263,16 @@ def create_collect_env(config, app, **kwargs):
                                          snapshot=None if snapshots is None else snapshots[idx])
                     for control, idx in zip(control_infos, env_idx_list)
                 ]
+                if snapshots is not None and os.environ.get("ROBODOJO_BATCH_CONTROL_AUDIT") == "1":
+                    # Compare every per-substep arm and gripper command at the
+                    # same physics boundary, before any control is applied.
+                    reference = [
+                        _expand_control_info(self, control, idx)
+                        for control, idx in zip(control_infos, env_idx_list)
+                    ]
+                    from robodojo_runtime.control_state_snapshot import controls_equal
+                    if not controls_equal(reference, sequences):
+                        raise RuntimeError("batched state read changed a substep control")
             manager.push(env_idx_list, sequences)
             active = list(env_idx_list)
             while active:

@@ -31,3 +31,12 @@ def snapshot_control_positions(manager, env_indices, controls):
                     positions[index][robot.gripper_joint_indices]
                 )
     return result
+
+
+def controls_equal(left, right):
+    """Compare nested controls exactly, including numpy scalar/array values."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(controls_equal(left[k], right[k]) for k in left)
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(controls_equal(a, b) for a, b in zip(left, right))
+    return bool(np.array_equal(left, right))

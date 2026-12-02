@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 import torch
 
-from robodojo_runtime.control_state_snapshot import snapshot_control_positions
+from robodojo_runtime.control_state_snapshot import controls_equal, snapshot_control_positions
 
 
 def load_actual_expand():
@@ -71,6 +71,10 @@ class SnapshotControlTest(unittest.TestCase):
         # Nested Python floats/lists must match exactly at every interpolation step,
         # including gripper clamp and mimic, rather than just within a tolerance.
         self.assertEqual(reference,actual)
+        self.assertTrue(controls_equal(reference,actual))
+        altered = deepcopy(actual)
+        altered[0][0]['arm0']['position'][0] += 1e-9
+        self.assertFalse(controls_equal(reference,altered))
         for before,after in zip(originals,tensors):
             self.assertTrue(torch.equal(before,after))
         # Sparse controls must not require joints for an absent arm or gripper.

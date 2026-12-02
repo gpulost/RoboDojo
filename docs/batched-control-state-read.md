@@ -19,3 +19,10 @@ terminated/truncated/success flags, observations, simulator state and timing
 on each supported task and hardware before production use. In particular,
 concurrent GPU work, cameras, contact behavior and renderer nondeterminism
 require measurement. If parity or speed does not pass, leave the switch disabled.
+
+For an expensive diagnostic, set both `ROBODOJO_BATCH_CONTROL_READ=1` and
+`ROBODOJO_BATCH_CONTROL_AUDIT=1`: before each simulator action, the runtime
+constructs both versions against the same physics boundary and requires exact
+nested equality for every per-substep control, raising before applying the
+control if they differ. This doubles control preparation and is unsuitable for
+performance measurement; run a separate audit-free timing comparison.
