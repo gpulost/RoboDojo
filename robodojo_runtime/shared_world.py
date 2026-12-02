@@ -53,6 +53,14 @@ class RandomSceneUnstableExhausted(RuntimeError):
     """Random scene selection exhausted its stability budget."""
 
 
+def _warm_reset_extra_captures(config):
+    """Opt-in bounded extra read/render cycles after an already initialized lane resets."""
+    value = config.get("shared_world_warm_reset_extra_captures", 0)
+    if type(value) is not int or not 0 <= value <= 8:
+        raise ValueError("shared_world_warm_reset_extra_captures must be an integer from 0 through 8")
+    return value
+
+
 def _as_numpy(value):
     if hasattr(value, "detach"):
         value = value.detach().cpu().numpy()
@@ -521,6 +529,7 @@ class SharedWorld(NativeEnv):
             or config.get("env_cfg_type", "arx_x5") != "arx_x5"
         ):
             raise ValueError("shared_world supports put_bottles_into_dustbin or general_pickup with arx_x5")
+        _warm_reset_extra_captures(config)
         super().__init__(
             config,
             n_envs=n_envs,
@@ -531,6 +540,7 @@ class SharedWorld(NativeEnv):
         # RTX may report a ready image before cold-start materials finish rendering.
         # Warm only the first tiled capture; never advance the physics clock.
         self._cold_tiled_capture_pending = not self._per_camera
+        self._warm_reset_pending = set()
         self._terminated = [False] * n_envs
         self._truncated = [False] * n_envs
         self._last_obs = [None] * n_envs
@@ -563,6 +573,7 @@ class SharedWorld(NativeEnv):
         if not lanes:
             return
         env = self.env
+        warm_lanes = {lane for lane in lanes if self._initialized[lane]}
         pending_rngs = {}
         if self.random:
             inventory_size = len(env.seed_manager.seed_info)
@@ -627,6 +638,10 @@ class SharedWorld(NativeEnv):
             self._episode_metadata = [None] * len(self._initialized)
         for lane, layout_id, seed in zip(lanes, layout_ids, seeds, strict=True):
             self._episode_metadata[lane] = {"layout_id": int(layout_id), "sim_seed": int(seed)}
+        if _warm_reset_extra_captures(self.task_config):
+            if not hasattr(self, "_warm_reset_pending"):
+                self._warm_reset_pending = set()
+            self._warm_reset_pending.update(warm_lanes)
 
     def _apply_reset(self, lanes, layouts, seeds, states):
         env = self.env
@@ -704,8 +719,12 @@ class SharedWorld(NativeEnv):
         # A nonempty buffer does not guarantee that cold RTX materials have
         # converged. 64 successful reads are a bounded warmup measured on the
         # supported scene, not a generic material-readiness guarantee.
-        reads = 64 if getattr(self, "_cold_tiled_capture_pending", False) else 1
-        timeout = camera_timeout(getattr(self, "task_config", {}))
+        config = getattr(self, "task_config", {})
+        pending = getattr(self, "_warm_reset_pending", set())
+        warm = bool(pending.intersection(lanes))
+        extra = _warm_reset_extra_captures(config) if warm else 0
+        reads = 64 if getattr(self, "_cold_tiled_capture_pending", False) else 1 + extra
+        timeout = camera_timeout(config)
         rpc_deadline = getattr(self, "_rpc_deadline", None)
         for read_index in range(reads):
             started = time.monotonic()
@@ -743,6 +762,7 @@ class SharedWorld(NativeEnv):
         self._cold_tiled_capture_pending = False
         for lane in lanes:
             self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])
+        pending.difference_update(lanes)
 
     def get_obs(self):
         self._require_initialized()

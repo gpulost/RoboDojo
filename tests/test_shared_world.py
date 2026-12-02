@@ -936,3 +936,16 @@ def test_candidate_eof_logs_reaped_signal_without_replacing_error(monkeypatch, c
         shared_world._prepare_candidate_once({}, [], [], None, float('inf'))
     assert 'pid=12345' in caplog.text
     assert 'exitcode=-9 signal=9 forced_cleanup=False' in caplog.text
+
+
+def test_extra_capture_marks_only_successful_warm_reset_lanes(cold_world, monkeypatch):
+    world = cold_world
+    world.task_config = {'shared_world_warm_reset_extra_captures': 1}
+    monkeypatch.setattr(shared_world, '_prepare_candidate', lambda *args: [])
+    monkeypatch.setattr(world, '_apply_reset', lambda *args: None)
+    world.reset([0, 1], [0, 3])
+    assert world._warm_reset_pending == set()
+    world.env.sim = object()
+    world.reset([1], [3])
+    assert world._warm_reset_pending == {1}
+    assert world._initialized == [True, True]

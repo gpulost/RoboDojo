@@ -248,3 +248,14 @@ contact-rich trajectory parity requires independent verification.
 
 `assets_root()` defaults to the code root, or `ROBODOJO_ASSETS_ROOT` when
 set, and always names the directory **containing** `Assets/`.
+
+### Opt-in warm-reset camera reads
+
+For shared-world warm resets, `task_config.shared_world_warm_reset_extra_captures`
+may be set to an integer from 0 to 8 (default `0`). With `1`, the first
+capture covering a previously initialized reset lane performs two complete
+render/read cycles and returns the second. Pending markers are cleared only
+after a successful capture and do not affect an unrelated lane's capture.
+Cold-start camera warmup is unchanged. These reads do not explicitly step
+physics; nonempty data alone does not prove renderer freshness for every
+hardware and workload. This option needs real-scene validation before use.
