@@ -1,3 +1,4 @@
+import os
 import random
 
 from isaacsim.core.api.materials.physics_material import PhysicsMaterial
@@ -65,16 +66,27 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         self.mass = min(self.physics_config.get("mass", 0.5), 0.5)
         self.visible = self.visual_config.get("visible", True)
 
-        self.physics_material_path = find_unique_string_name(
-            prim_path + "/physics_material",
-            lambda x: not is_prim_path_valid(x),
-        )
-        self.physics_material = PhysicsMaterial(
-            prim_path=self.physics_material_path,
-            static_friction=self.physics_config.get("static_friction", 0.6),
-            dynamic_friction=self.physics_config.get("dynamic_friction", 1.5),
-            restitution=self.physics_config.get("restitution", 0.0),
-        )
+        if os.environ.get("ROBODOJO_SHARE_PHYSICS_MATERIAL") == "1":
+            from robodojo_runtime.shared_physics_material import shared_material
+            self.physics_material = shared_material(
+                self.stage,
+                self.physics_config.get("static_friction", 0.6),
+                self.physics_config.get("dynamic_friction", 1.5),
+                self.physics_config.get("restitution", 0.0),
+                factory=PhysicsMaterial, path_exists=is_prim_path_valid,
+            )
+            self.physics_material_path = self.physics_material.prim_path
+        else:
+            self.physics_material_path = find_unique_string_name(
+                prim_path + "/physics_material",
+                lambda x: not is_prim_path_valid(x),
+            )
+            self.physics_material = PhysicsMaterial(
+                prim_path=self.physics_material_path,
+                static_friction=self.physics_config.get("static_friction", 0.6),
+                dynamic_friction=self.physics_config.get("dynamic_friction", 1.5),
+                restitution=self.physics_config.get("restitution", 0.0),
+            )
 
         SingleGeometryPrim.__init__(
             self,
