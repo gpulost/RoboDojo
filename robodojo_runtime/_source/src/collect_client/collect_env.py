@@ -188,19 +188,25 @@ def create_collect_env(config, app, **kwargs):
                 for _ in range(10):
                     self.render()
             setup_steps = int(os.environ.get("ROBODOJO_SETUP_STEPS", "200"))
+            # Research option only: do not change rendering or physics cadence.
+            from robodojo_runtime.candidate_observation import candidate_observation_due
+            stride = int(os.environ.get("ROBODOJO_CANDIDATE_OBS_STRIDE", "1")) if retry_candidate_camera else 1
+            if stride < 1:
+                raise ValueError("ROBODOJO_CANDIDATE_OBS_STRIDE must be positive")
             for idx in range(setup_steps):
                 with phase("candidate.sim_step"):
                     self.sim_step()
                 if idx % 5 == 0:
                     with phase("candidate.render"):
                         self.render()
-                    with phase("candidate.observation"):
-                        if retry_candidate_camera:
-                            from env.camera_manager.capture.camera_view import CameraNotReady
-                            from robodojo_runtime.camera_readiness import retry_candidate_observation
-                            retry_candidate_observation(self.obs_manager.get_obs, self.render, CameraNotReady)
-                        else:
-                            self.obs_manager.get_obs()
+                    if candidate_observation_due(idx, setup_steps, stride):
+                        with phase("candidate.observation"):
+                            if retry_candidate_camera:
+                                from env.camera_manager.capture.camera_view import CameraNotReady
+                                from robodojo_runtime.camera_readiness import retry_candidate_observation
+                                retry_candidate_observation(self.obs_manager.get_obs, self.render, CameraNotReady)
+                            else:
+                                self.obs_manager.get_obs()
 
         def close(self):
             self.obs_manager.reset()
