@@ -576,8 +576,10 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
         if n_envs is None:
             native = NativeEnv(task_config)
         else:
+            from robodojo_runtime.arena_exec_audit import verify_exec_allocator
             from robodojo_runtime.shared_world import SharedWorld
 
+            verify_exec_allocator("world")
             native = SharedWorld(task_config, n_envs, fast_shutdown=True)
         connection.send((True, None))
         while True:
