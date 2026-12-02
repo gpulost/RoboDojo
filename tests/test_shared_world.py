@@ -68,19 +68,24 @@ def test_seeded_rng_matches_global_lanes_across_world_partitions():
 def test_pickup_reports_native_step_limit():
     world = object.__new__(shared_world.SharedWorld)
     world.task_config = {"task_name": "general_pickup"}
-    world.env = SimpleNamespace(num_envs=4, step_lim=200)
+    world.env = SimpleNamespace(num_envs=4, step_lim=200, _snapshot_gripper=False)
     info, = world.world_topology()
     assert info["task_name"] == "general_pickup"
     assert info["native_step_limit"] == 200
     assert info["lanes"] == 4
     assert info["capture_extra_reads"] == 0
     assert info["prestart_candidate"] is False
+    assert info["gripper_snapshot"] is False
     assert info["candidate_state_only"] is False
+    world.task_config["shared_world_prestart_candidate"] = True
+    world.env._snapshot_gripper = True
     world.task_config["shared_world_candidate_state_only"] = True
     world.task_config["shared_world_capture_extra_reads"] = 7
     info, = world.world_topology()
     assert info["capture_extra_reads"] == 7
     assert info["candidate_state_only"] is True
+    assert info["prestart_candidate"] is True
+    assert info["gripper_snapshot"] is True
 
 
 def test_unlabelled_pickup_bodies_have_stable_noncolliding_keys():

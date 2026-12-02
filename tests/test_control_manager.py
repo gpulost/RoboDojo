@@ -119,3 +119,60 @@ def test_substep_snapshot_matches_live_gripper_controls_and_expires():
     assert not hasattr(robots, "_substep_gripper_positions")
     assert resolve() != expected
     assert robots.reads == 12
+
+
+def test_collect_step_snapshots_before_physics_with_trace_enabled(monkeypatch, tmp_path):
+    import json
+    import sys
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from robodojo_runtime import source_root
+
+    calls = []
+
+    class Task:
+        def __init__(self, config, app):
+            self.num_envs = 2
+            self.dt = 0.004
+            self.env_seed_list = [0, 1]
+            self.scene_manager = SimpleNamespace(layout_manager=SimpleNamespace())
+
+        def step(self, *, meta_control_list):
+            calls.append(('targets', meta_control_list))
+
+        def sim_step(self, *, render):
+            calls.append(('physics', render))
+
+    @contextmanager
+    def snapshot():
+        calls.append('open')
+        yield
+        calls.append('close')
+
+    def pop(lanes, *, clear_unselected):
+        calls.append(('pop', lanes, clear_unselected))
+        return ['control']
+
+    modules = {
+        'env.global_configs': dict(BENCHMARK='test', ROOT_DIR=str(tmp_path)),
+        'env.observation_manager.obs_manager': dict(ObsManager=lambda **kwargs: None),
+        'env.seed_manager.seed_manager': dict(SeedManager=lambda cfg: SimpleNamespace(init_eval=lambda: None)),
+        'src.eval_client.traj_recorder': dict(TrajRecorder=lambda **kwargs: None),
+        'utils.cluttered_generator': dict(UnStableError=RuntimeError),
+        'task.test.task_registry': dict(load_task_class=lambda task_name: (task_name, Task)),
+    }
+    for name, attributes in modules.items():
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**attributes))
+    monkeypatch.setenv('ROBODOJO_SUBSTEP_GRIPPER_SNAPSHOT', '1')
+    monkeypatch.setenv('ROBODOJO_PERF_TRACE_DIR', str(tmp_path))
+    path = source_root() / 'src/collect_client/collect_env.py'
+    spec = importlib.util.spec_from_file_location('collect_gripper_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    world = module.create_collect_env(SimpleNamespace(collect_cfg={'task_name': 'pickup'}), None, shared_world=True)
+    world.robot_manager = SimpleNamespace(control_manager=SimpleNamespace(gripper_snapshot=snapshot, pop=pop))
+    world.step([0], preserve_unselected=True)
+    assert calls == ['open', ('pop', [0], False), ('targets', ['control']), 'close', ('physics', False)]
+    trace = json.loads(next(tmp_path.glob('phase-*.jsonl')).read_text())
+    assert trace['phases']['control.gripper_snapshot']['count'] == 1

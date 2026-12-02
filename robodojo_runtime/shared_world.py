@@ -592,6 +592,7 @@ class SharedWorld(NativeEnv):
                 "capture_extra_reads": _step_extra_captures(self.task_config),
                 "prestart_candidate": self.task_config.get("shared_world_prestart_candidate", False),
                 "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
+                "gripper_snapshot": self.env._snapshot_gripper,
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if self.task_config.get("task_name") == "general_pickup":
             info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
