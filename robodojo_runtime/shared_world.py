@@ -560,6 +560,11 @@ class SharedWorld(NativeEnv):
             raise ValueError("shared_world_prestart_candidate must be boolean")
         if type(config.get("shared_world_candidate_state_only", False)) is not bool:
             raise ValueError("shared_world_candidate_state_only must be boolean")
+        geometry = config.get("shared_world_pooled_geometry", "reference")
+        if geometry not in ("reference", "native_instance", "inactive_visual"):
+            raise ValueError("unsupported shared_world_pooled_geometry")
+        if geometry != "reference" and config.get("task_name") != "general_pickup":
+            raise ValueError("pooled geometry experiments require general_pickup")
         _warm_reset_extra_captures(config)
         _step_extra_captures(config)
         super().__init__(
@@ -592,6 +597,7 @@ class SharedWorld(NativeEnv):
                 "capture_extra_reads": _step_extra_captures(self.task_config),
                 "prestart_candidate": self.task_config.get("shared_world_prestart_candidate", False),
                 "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
+                "pooled_geometry": self.task_config.get("shared_world_pooled_geometry", "reference"),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if self.task_config.get("task_name") == "general_pickup":
             info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
@@ -736,6 +742,7 @@ class SharedWorld(NativeEnv):
                 pooled["Rigid"]["bottle"] = rows
                 scene.layout_manager.set_saved_layout(lane, pooled)
             scene._shared_preallocate = True
+            scene._shared_pooled_geometry = self.task_config.get("shared_world_pooled_geometry", "reference")
             scene._shared_pool_size = len(representatives)
             record_process_memory("startup.before_launch_sim")
             with phase("startup.launch_sim"):

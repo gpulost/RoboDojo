@@ -29,6 +29,7 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         default_pos: tuple,
         default_ori: tuple,
         scale: tuple,
+        pooled_geometry: str = "reference",
     ):
         if usd_path:
             prim = add_reference_to_stage(usd_path=usd_path, prim_path=prim_path)
@@ -65,8 +66,30 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         self.mass = min(self.physics_config.get("mass", 0.5), 0.5)
         self.visible = self.visual_config.get("visible", True)
 
+        self._pooled_geometry = pooled_geometry
+        material_path = prim_path + "/physics_material"
+        if pooled_geometry == "native_instance":
+            if not usd_path or not prim.SetInstanceable(True) or not prim.IsInstance():
+                raise RuntimeError(f"Failed to instance pooled rigid asset at {prim_path}")
+            # Instance descendants are shared. Keep this body's individually
+            # authored material outside the instance and bind it at the body root.
+            material_path = "/World/SharedPoolMaterials" + material_path
+        elif pooled_geometry == "inactive_visual":
+            self._pooled_visual = prim.GetChild("visual")
+            collision = prim.GetChild("collision")
+            if not self._pooled_visual.IsValid() or not collision.IsValid():
+                raise ValueError(f"Missing independent visual and collision branches on {prim_path}")
+            for child in Usd.PrimRange(self._pooled_visual, Usd.TraverseInstanceProxies()):
+                schemas = child.GetAppliedSchemas()
+                attributes = (attr.GetName() for attr in child.GetAuthoredAttributes())
+                if any("phys" in schema.lower() for schema in schemas) or any(
+                    name.lower().startswith(("physics:", "physx")) for name in attributes
+                ):
+                    raise ValueError(f"Visual branch contains physics on {child.GetPath()}")
+            self._set_pooled_visual_active(False)
+
         self.physics_material_path = find_unique_string_name(
-            prim_path + "/physics_material",
+            material_path,
             lambda x: not is_prim_path_valid(x),
         )
         self.physics_material = PhysicsMaterial(
@@ -132,7 +155,9 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         start_prim = get_prim_at_path(prim_path)
         if not start_prim:
             return None
-        for prim in Usd.PrimRange(start_prim):
+        iterator = (Usd.PrimRange(start_prim, Usd.TraverseInstanceProxies())
+                    if start_prim.IsInstance() else Usd.PrimRange(start_prim))
+        for prim in iterator:
             if prim.IsA(UsdGeom.Mesh):
                 return prim.GetPath().pathString
         return None
@@ -270,6 +295,11 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
             orientation=np.asarray(self.default_ori, dtype=np.float32),
         )
 
+    def _set_pooled_visual_active(self, active):
+        if self._pooled_geometry == "inactive_visual" and self._pooled_visual.IsActive() != active:
+            if not self._pooled_visual.SetActive(active):
+                raise RuntimeError(f"Failed to set visual activity at {self._pooled_visual.GetPath()}")
+
     def park_for_reset(self):
         """Keep a pooled bottle away from active collision and camera space."""
         position = np.array(self.env_origin, dtype=np.float32)
@@ -279,9 +309,11 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         self._rigid_prim_view.disable_gravities()
         self._rigid_prim_view.disable_rigid_body_physics()
         UsdGeom.Imageable(self.stage.GetPrimAtPath(self.prim_path)).MakeInvisible()
+        self._set_pooled_visual_active(False)
 
     def activate_for_reset(self):
         """Restore pooled bottle visibility and gravity before state restore."""
+        self._set_pooled_visual_active(True)
         self._rigid_prim_view.enable_rigid_body_physics()
         self._rigid_prim_view.enable_gravities()
         if self.visible:

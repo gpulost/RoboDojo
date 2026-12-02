@@ -76,6 +76,7 @@ def test_pickup_reports_native_step_limit():
     assert info["capture_extra_reads"] == 0
     assert info["prestart_candidate"] is False
     assert info["candidate_state_only"] is False
+    assert info["pooled_geometry"] == "reference"
     world.task_config["shared_world_candidate_state_only"] = True
     world.task_config["shared_world_capture_extra_reads"] = 7
     info, = world.world_topology()
@@ -985,3 +986,12 @@ def test_prestart_and_warm_camera_pending_coexist(cold_world, monkeypatch):
     assert requests == [None, created[0]] and len(created) == 2
     assert world._warm_reset_pending == {1}
     assert world._prestarted_candidate is created[1]
+
+@pytest.mark.parametrize("task,mode", [
+    ("general_pickup", "unknown"),
+    ("put_bottles_into_dustbin", "inactive_visual"),
+])
+def test_pooled_geometry_rejects_unsupported_contract_before_sim(task, mode):
+    with pytest.raises(ValueError, match="geometry"):
+        shared_world.SharedWorld({"task_name": task, "headless": True,
+                                  "shared_world_pooled_geometry": mode}, 2)
