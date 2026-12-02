@@ -131,6 +131,23 @@ def test_extra_capture_applies_at_nonterminal_and_terminal_boundaries(monkeypatc
     assert calls == [(0,), (0,), (0,), (0,)]
 
 
+def test_eight_reads_with_prestart_flag_preserve_peer_and_warm_boundary(monkeypatch):
+    world, calls = world_with_frames(monkeypatch)
+    world._cold_tiled_capture_pending = False
+    world.task_config = {'shared_world_capture_extra_reads': 7,
+                         'shared_world_warm_reset_extra_captures': 1,
+                         'shared_world_prestart_candidate': True}
+    world._warm_reset_pending = {0}
+    world._last_obs = ['old', 'peer-latched']
+    world._capture([0])
+    assert calls == [(0,)] * 8
+    assert world._last_obs == [8, 'peer-latched']
+    assert world._warm_reset_pending == set()
+    world._capture([0])
+    assert calls == [(0,)] * 16
+    assert world._last_obs == [16, 'peer-latched']
+
+
 @pytest.mark.parametrize('value', [-1, 9, True, 1.0, '1'])
 def test_global_extra_capture_rejects_invalid_config(value):
     with pytest.raises(ValueError, match='must be an integer'):
