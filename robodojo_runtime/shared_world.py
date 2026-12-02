@@ -549,6 +549,16 @@ class SharedWorld(NativeEnv):
             info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
         return [info]
 
+    def audit_pose_snapshot(self, lanes):
+        """Opt-in diagnostic: capture live poses without stepping physics."""
+        self._require_initialized()
+        if self.task_config.get("reset_audit_debug") is not True:
+            raise RuntimeError("reset pose audit is disabled")
+        if not lanes or len(set(lanes)) != len(lanes) or any(type(i) is not int or i < 0 or i >= self.env.num_envs for i in lanes):
+            raise ValueError("invalid audit lane indices")
+        from robodojo_runtime.reset_pose_audit import snapshot
+        return snapshot(self.env, lanes)
+
     def _require_usable(self):
         if self._closed or not self._usable:
             raise RuntimeError("RoboDojo shared world is closed or needs to be recreated after a failed reset or step")
