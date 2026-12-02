@@ -1,0 +1,26 @@
+# Shared-world phase tracing
+
+Set `ROBODOJO_PERF_TRACE_DIR` to an existing writable private directory to
+record optional wall-clock phase timings. The default is disabled. Each
+process writes `phase-<pid>.jsonl`, one record per outer call, aggregating
+nested calls in memory. Trace contains process ID, monotonic timestamps, phase
+names, call counts and inclusive durations. It does not contain actions,
+observations, seeds or task configuration. Missing/unwritable trace directories
+do not affect execution; ensure trace records exist before using results.
+
+`world.reset` includes `candidate.lifecycle`, which includes process startup,
+the child candidate's work, response transfer and reaping. The candidate
+process independently records `candidate.native_init`, `candidate.settle`, and
+`candidate.export`. Its parent is responsible for measuring process teardown.
+`world.apply_reset` applies the exported state to the live World. `world.step`
+includes `control.sim_step`, the combined control update, physics simulation and
+render work in the native `step` call; it is not a standalone PhysX timer.
+`world.capture` includes `camera.render` and `camera.get_obs`.
+
+Durations of nested phases overlap; do not add them to the parent, and do not
+sum timings from concurrent World processes as if they were end-to-end wall
+time. Monotonic timestamps align processes on the same host only. Tracing adds
+clock-reading and output overhead; establish A/A baseline and observer-on/off
+parity, and report measurement sample counts and boundaries. Use fixed actions,
+seeds and termination rules to validate environment parity before making
+closed-loop claims.
