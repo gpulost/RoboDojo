@@ -1,5 +1,7 @@
 """One Isaac scene with independent RoboDojo episode boundaries."""
 
+from .perf_trace import phase, traced
+
 from copy import deepcopy
 import hashlib
 import logging
@@ -145,12 +147,15 @@ def _candidate_worker(connection, config, layouts, seeds, gpu):
     try:
         # This process owns only the candidate and has sent its result before
         # Kit's fast shutdown exits the process.
-        native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu)
-        _reset_validated(native.env, layouts, seeds)
-        states = [
-            (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
-            for lane in range(len(seeds))
-        ]
+        with phase("candidate.native_init"):
+            native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu)
+        with phase("candidate.settle"):
+            _reset_validated(native.env, layouts, seeds)
+        with phase("candidate.export"):
+            states = [
+                (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
+                for lane in range(len(seeds))
+            ]
         connection.send(("ok", states))
     except _CandidateUnstable as error:
         connection.send(("unstable", {"lanes": error.lanes, "detail": str(error)}))
@@ -196,6 +201,7 @@ def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None):
         raise RuntimeError(f"Unknown reset candidate status: {status!r}")
 
 
+@traced("candidate.lifecycle")
 def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
     """Run and reap one candidate before returning any status to the caller."""
     context = multiprocessing.get_context("spawn")
@@ -557,6 +563,7 @@ class SharedWorld(NativeEnv):
         if not all(self._initialized):
             raise RuntimeError("Reset every RoboDojo lane before requesting vector observations or stepping")
 
+    @traced("world.reset")
     def reset(self, lanes, seeds):
         self._require_usable()
         if not lanes:
@@ -627,6 +634,7 @@ class SharedWorld(NativeEnv):
         for lane, layout_id, seed in zip(lanes, layout_ids, seeds, strict=True):
             self._episode_metadata[lane] = {"layout_id": int(layout_id), "sim_seed": int(seed)}
 
+    @traced("world.apply_reset")
     def _apply_reset(self, lanes, layouts, seeds, states):
         env = self.env
         scene = env.scene_manager
@@ -694,6 +702,7 @@ class SharedWorld(NativeEnv):
             if hasattr(env, "get_score"):
                 env.get_score()
 
+    @traced("world.capture")
     def _capture(self, lanes):
         if not lanes:
             return
@@ -707,12 +716,14 @@ class SharedWorld(NativeEnv):
         for _ in range(reads):
             deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
             for attempt in range(_CAMERA_READY_ATTEMPTS):
-                if getattr(self, "_per_camera", False):
-                    _render_camera_products(env, lanes)
-                else:
-                    env.render()
+                with phase("camera.render"):
+                    if getattr(self, "_per_camera", False):
+                        _render_camera_products(env, lanes)
+                    else:
+                        env.render()
                 try:
-                    raw = env.obs_manager.get_obs(env_idx_list=lanes)
+                    with phase("camera.get_obs"):
+                        raw = env.obs_manager.get_obs(env_idx_list=lanes)
                     break
                 except CameraNotReady as error:
                     if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
@@ -739,6 +750,7 @@ class SharedWorld(NativeEnv):
             self._usable = False
             raise
 
+    @traced("world.step")
     def _step(self, actions):
         env = self.env
         rewards = [0.0] * env.num_envs
@@ -759,16 +771,19 @@ class SharedWorld(NativeEnv):
             self._capture(exhausted)
             if not active:
                 break
-            controls = [
-                _control_info_from_action(env, dict(zip(JOINT_KEYS, np.split(frame[lane], split_points))), "joint")
-                for lane in active
-            ]
+            with phase("world.build_controls"):
+                controls = [
+                    _control_info_from_action(env, dict(zip(JOINT_KEYS, np.split(frame[lane], split_points))), "joint")
+                    for lane in active
+                ]
             for lane in active:
                 env.take_action_cnt[lane] += 1
-            env.apply_targets(controls, active)
-            frame_rewards = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
-            # NativeEnv's success query also evaluates final checks.
-            successes = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
+            with phase("world.apply_targets"):
+                env.apply_targets(controls, active)
+            with phase("world.reward_queries"):
+                frame_rewards = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
+                # NativeEnv's success query also evaluates final checks.
+                successes = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
             terminal = []
             for lane in active:
                 executed[lane] += 1

@@ -239,18 +239,22 @@ def create_collect_env(config, app, **kwargs):
             manager = self.robot_manager.control_manager
             if set(manager.get_empty(env_idx_list, clear_unselected=False)) != set(env_idx_list):
                 raise RuntimeError("selected control queues must be empty")
-            sequences = [
-                _expand_control_info(self, control, idx)
-                for control, idx in zip(control_infos, env_idx_list)
-            ]
+            from robodojo_runtime.perf_trace import phase
+            with phase("control.expand"):
+                sequences = [
+                    _expand_control_info(self, control, idx)
+                    for control, idx in zip(control_infos, env_idx_list)
+                ]
             manager.push(env_idx_list, sequences)
             active = list(env_idx_list)
             while active:
-                self.step(active, preserve_unselected=True)
+                with phase("control.sim_step"):
+                    self.step(active, preserve_unselected=True)
                 empty = set(manager.get_empty(active, clear_unselected=False))
                 finished = [idx for idx in active if idx in empty]
                 if finished:
-                    self.reward_manager.step(finished)
+                    with phase("control.reward_step"):
+                        self.reward_manager.step(finished)
                 active = [idx for idx in active if idx not in empty]
 
         # ---------------- collection ----------------
