@@ -156,6 +156,22 @@ def _candidate_worker(connection, config, layouts, seeds, gpu):
                 (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
                 for lane in range(len(seeds))
             ]
+        audit_dir = os.environ.get("ROBODOJO_CANDIDATE_AUDIT_DIR")
+        if audit_dir:
+            # Private experimental evidence. Do not enable in production.
+            import hashlib
+            import pickle
+            import torch
+            audit = {
+                "states": states,
+                "python_rng_sha256": hashlib.sha256(pickle.dumps(random.getstate())).hexdigest(),
+                "numpy_rng_sha256": hashlib.sha256(pickle.dumps(np.random.get_state())).hexdigest(),
+                "torch_cpu_rng_sha256": hashlib.sha256(torch.get_rng_state().numpy().tobytes()).hexdigest(),
+                "torch_cuda_rng_sha256": (hashlib.sha256(torch.cuda.get_rng_state().cpu().numpy().tobytes()).hexdigest()
+                                          if torch.cuda.is_initialized() else None),
+            }
+            with open(os.path.join(audit_dir, f"candidate-{os.getpid()}.pickle"), "xb") as stream:
+                pickle.dump(audit, stream, protocol=pickle.HIGHEST_PROTOCOL)
         connection.send(("ok", states))
     except _CandidateUnstable as error:
         connection.send(("unstable", {"lanes": error.lanes, "detail": str(error)}))

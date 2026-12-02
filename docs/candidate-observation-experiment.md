@@ -14,3 +14,9 @@ without a fixed-seed GPU comparison of raw state, object/robot poses and
 velocities, camera transforms, instructions, observations, RNG, reward,
 termination and peer-lane behavior; also separately test camera error/retry
 and nondeterminism. A matching terminal image or a speedup alone is not proof.
+
+`ROBODOJO_CANDIDATE_AUDIT_DIR` optionally writes private Python pickle
+artifacts containing exported body/robot/camera states, instruction and RNG
+state hashes. Never consume pickle from an untrusted source. This diagnostic
+adds I/O and is not suitable for timing; use it consistently in parity runs
+and perform a separate audit-free timing run.
