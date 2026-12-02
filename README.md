@@ -222,6 +222,21 @@ reset commits the selected RNG states; exhaustion reports an unstable scene and
 leaves the live scene and its lane RNGs unchanged. Fixed-layout resets do not
 resample layouts inside the runtime.
 
+Live-world image readiness defaults to 30 seconds **per frame**, with at most
+20 attempts. For complex scenes set, for example,
+`task_config.shared_world_camera_timeout_s = 180`. When this option is supplied,
+the default `shared_world_timeouts.call` increases to at least the camera
+timeout plus 30 seconds. An explicitly configured call timeout must exceed the
+camera timeout, or construction fails. The absolute RPC deadline is transmitted
+to the spawned world on the same host using its monotonic clock; each frame's
+remaining budget is capped by that deadline, reserving one second for an error
+response. Cold tiled capture can warm up 64 successful frames: the camera limit
+applies to each frame, while the RPC deadline covers the entire operation and
+may end warmup earlier. A single blocking render cannot be interrupted in Python;
+the parent RPC timeout remains the final bound and aborts the worker. Retry and
+recovery logs include the lane, frame, attempt and effective budget. This option
+does not change the candidate scene's separate camera-readiness budget.
+
 `VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
 Close during an active call cancels the call and reaps the worker tree.
 Close can be called again after cleanup. The isolated-slot path uses its

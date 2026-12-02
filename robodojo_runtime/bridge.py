@@ -584,7 +584,9 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             native = SharedWorld(task_config, n_envs, fast_shutdown=True)
         connection.send((True, None))
         while True:
-            method, args = connection.recv()
+            request = connection.recv()
+            method, args = request[:2]
+            rpc_deadline = request[2] if len(request) == 3 else None
             if method == "close" and n_envs is not None:
                 # Kit exits the owned process during fast shutdown. Let the
                 # caller receive the acknowledgement and reap the worker.
@@ -592,10 +594,15 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
                 clear_cache = args[0]
                 break
             try:
+                if n_envs is not None:
+                    native._rpc_deadline = rpc_deadline
                 result = getattr(native, method)(*args)
                 connection.send((True, result))
             except Exception:  # noqa: BLE001 - preserve native errors across the process boundary
                 connection.send((False, traceback.format_exc()))
+            finally:
+                if n_envs is not None:
+                    native._rpc_deadline = None
             if method == "close":
                 break
     except EOFError:
