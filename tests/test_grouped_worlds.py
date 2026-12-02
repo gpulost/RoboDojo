@@ -1,0 +1,254 @@
+"""CPU-only contracts for grouping several shared Worlds behind one VectorEnv."""
+
+import numpy as np
+import pytest
+
+from robodojo_runtime import bridge
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    created = []
+    failures = {}
+
+    class FakeRemote:
+        def __init__(self, config, *, n_envs=None):
+            self.index = len(created)
+            self.lanes = n_envs
+            self.pid = 7000 + self.index
+            self.closed = []
+            self.calls = []
+            if failures.get('construct') == self.index:
+                raise RuntimeError('startup failed')
+            created.append(self)
+
+        def call(self, method, *args):
+            self.calls.append((method, args))
+            if failures.get(method) == self.index:
+                raise RuntimeError(f'{method} failed')
+            if method == 'world_topology':
+                return [{'pid': self.pid, 'lanes': self.lanes}]
+            if method == 'get_obs':
+                return [{'world': self.index, 'lane': lane} for lane in range(self.lanes)]
+            if method == 'reset':
+                return None
+            if method == 'step':
+                actions = args[0]
+                assert actions.shape[0] == self.lanes
+                return [({'world': self.index, 'lane': lane,
+                           'action': actions[lane].copy()},
+                          self.index * 10 + lane, lane == 1, lane == 2,
+                          {'world': self.index, 'lane': lane})
+                        for lane in range(self.lanes)]
+            if method == 'check_seeds':
+                return [True] * len(args[0])
+            raise AssertionError(f'unexpected RPC {method}')
+
+        def close(self, clear_cache=True):
+            self.closed.append(clear_cache)
+
+    monkeypatch.setattr(bridge, '_RemoteEnv', FakeRemote)
+    return created, failures
+
+
+def grouped(lanes=2, count=6):
+    return bridge.VectorEnv({'shared_world': True,
+                             'shared_world_lanes_per_world': lanes},
+                            n_envs=count, env_seeds=list(range(count)))
+
+
+def test_grouped_actions_observations_and_topology(workers):
+    created, _ = workers
+    env = grouped()
+    assert len(created) == 3
+    assert env.world_topology() == [
+        {'pid': 7000, 'lanes': 2}, {'pid': 7001, 'lanes': 2},
+        {'pid': 7002, 'lanes': 2},
+    ]
+    assert [[c[0] for c in w.calls].count('world_topology') for w in created] == [1, 1, 1]
+    created[1].pid = 7999
+    assert env.world_topology()[1] == {'pid': 7999, 'lanes': 2}
+    assert [[c[0] for c in w.calls].count('world_topology') for w in created] == [2, 2, 2]
+    assert env.get_obs() == [{'world': i // 2, 'lane': i % 2} for i in range(6)]
+    actions = np.arange(6 * 3 * 14, dtype=np.float32).reshape(6, 3, 14)
+    obs, rewards, terminated, truncated, info = env.step(actions)
+    for lane in range(6):
+        assert obs[lane]['world'] == lane // 2
+        np.testing.assert_array_equal(obs[lane]['action'], actions[lane])
+        assert info[lane] == {'world': lane // 2, 'lane': lane % 2}
+    np.testing.assert_array_equal(rewards, [0, 1, 10, 11, 20, 21])
+    np.testing.assert_array_equal(terminated, [False, True] * 3)
+    assert not truncated.any()
+    env.close()
+    env.close()
+    assert [w.closed for w in created] == [[True], [True], [True]]
+
+
+def test_dictionary_actions_preserve_global_order(workers):
+    env = grouped()
+    widths = (6, 6, 1, 1)
+    parts = {key: np.full((6, 2, width), i + 1, dtype=np.float32)
+             for i, (key, width) in enumerate(zip(bridge.JOINT_KEYS, widths))}
+    obs, *_ = env.step(parts)
+    expected = np.concatenate([parts[key] for key in bridge.JOINT_KEYS], axis=-1)
+    for lane in range(6):
+        np.testing.assert_array_equal(obs[lane]['action'], expected[lane])
+    env.close()
+
+
+def test_partial_reset_maps_global_indices_and_updates_only_selected_seeds(workers):
+    created, _ = workers
+    env = grouped()
+    env.reset(env_idx=[5, 0, 3], env_seeds=[100, 101, 102, 103, 104, 105])
+    calls = [[args for method, args in worker.calls if method == 'reset'] for worker in created]
+    assert calls == [[([0], [100])], [([1], [103])], [([1], [105])]]
+    assert env.env_seeds == [100, 1, 2, 103, 4, 105]
+    env.close()
+
+
+@pytest.mark.parametrize('method', ['step', 'reset'])
+def test_failed_world_invalidates_and_closes_all_workers(workers, method):
+    created, failures = workers
+    env = grouped()
+    failures[method] = 1
+    with pytest.raises(RuntimeError, match=f'{method} failed'):
+        if method == 'step':
+            env.step(np.zeros((6, 1, 14)))
+        else:
+            env.reset()
+    assert all(len(worker.closed) == 1 for worker in created)
+    with pytest.raises(RuntimeError):
+        env.get_obs()
+    env.close()
+    assert all(len(worker.closed) == 1 for worker in created)
+
+
+def test_partial_startup_failure_closes_already_started_worlds(workers):
+    created, failures = workers
+    failures['construct'] = 2
+    with pytest.raises(RuntimeError, match='startup failed'):
+        grouped()
+    assert len(created) == 2
+    assert all(len(worker.closed) == 1 for worker in created)
+
+
+def test_single_world_backwards_compatible(workers):
+    created, _ = workers
+    env = bridge.VectorEnv({'shared_world': True}, n_envs=4, env_seeds=list(range(4)))
+    assert len(created) == 1
+    assert env.world_topology() == [{'pid': 7000, 'lanes': 4}]
+    assert len(env.get_obs()) == 4
+    env.close()
+    env.close()
+    assert len(created[0].closed) == 1
+
+
+@pytest.mark.parametrize('lanes,count', [(0, 4), (-1, 4), (3, 4), (5, 4), (1.5, 4), (True, 4)])
+def test_invalid_group_size_rejected_before_starting_worker(workers, lanes, count):
+    created, _ = workers
+    with pytest.raises((ValueError, TypeError)):
+        grouped(lanes=lanes, count=count)
+    assert created == []
+
+
+def _cpu_world_process(connection, entered, release, cancelled, lanes):
+    """A real spawned process with a controllable blocking step RPC."""
+    try:
+        while True:
+            if not connection.poll(0.1):
+                if cancelled.is_set():
+                    break
+                continue
+            command, args = connection.recv()
+            if command == 'step':
+                entered.set()
+                release.wait(10)
+                if cancelled.is_set():
+                    connection.send((False, 'cancelled'))
+                else:
+                    actions = args[0]
+                    connection.send((True, [({}, float(i), False, False, {})
+                                            for i in range(len(actions))]))
+            elif command == 'world_topology':
+                import os
+                connection.send((True, [{'pid': os.getpid(), 'lanes': lanes}]))
+            else:
+                connection.send((True, None))
+    except (EOFError, BrokenPipeError):
+        pass
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_spawned_worlds_run_concurrently_and_close_cancels(monkeypatch, cancel):
+    import multiprocessing as mp
+    import threading
+
+    ctx = mp.get_context('spawn')
+    release = ctx.Event()
+    spawned = []
+
+    class SpawnRemote:
+        def __init__(self, config, *, n_envs):
+            self.entered = ctx.Event()
+            self.cancelled = ctx.Event()
+            self.parent, child = ctx.Pipe()
+            self.process = ctx.Process(target=_cpu_world_process,
+                                       args=(child, self.entered, release,
+                                             self.cancelled, n_envs))
+            self.process.start()
+            child.close()
+            spawned.append(self)
+
+        def call(self, method, *args):
+            self.parent.send((method, args))
+            ok, result = self.parent.recv()
+            if not ok:
+                raise RuntimeError(result)
+            return result
+
+        def close(self, clear_cache=True):
+            self.cancelled.set()
+            release.set()
+            self.process.join(timeout=5)
+            if self.process.is_alive():
+                self.process.terminate()
+                self.process.join(timeout=5)
+                raise AssertionError('CPU test process failed to exit')
+            self.parent.close()
+
+    monkeypatch.setattr(bridge, '_RemoteEnv', SpawnRemote)
+    env = grouped(lanes=2, count=6)
+    outcomes = []
+
+    def step():
+        try:
+            outcomes.append(env.step(np.zeros((6, 1, 14))))
+        except Exception as exc:
+            outcomes.append(exc)
+
+    thread = threading.Thread(target=step, daemon=True)
+    thread.start()
+    try:
+        assert all(worker.entered.wait(8) for worker in spawned), 'world RPCs were not concurrent'
+        if cancel:
+            env.close()
+        else:
+            release.set()
+        thread.join(timeout=8)
+        assert not thread.is_alive(), 'group dispatch did not finish'
+        assert len(outcomes) == 1
+        if cancel:
+            assert isinstance(outcomes[0], Exception)
+        else:
+            assert not isinstance(outcomes[0], Exception)
+    finally:
+        release.set()
+        env.close()
+        thread.join(timeout=8)
+        for worker in spawned:
+            if worker.process.is_alive():
+                worker.process.terminate()
+                worker.process.join(timeout=5)
+    assert all(not worker.process.is_alive() for worker in spawned)

@@ -113,8 +113,18 @@ one spawned Isaac application per slot. Partial resets take a full, globally
 indexed seed list.
 
 Set `task_config.shared_world = True` for the ARX-X5
-`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. One live application
-advances the vector together, and each lane keeps its own episode counters,
+`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. By default one
+live application advances all the lanes. To schedule several worlds behind one
+RLinf rollout stage, set `rollout.pipeline_stage_num=1` in RLinf and set
+`task_config.shared_world_lanes_per_world` to a positive divisor of the number
+of local slots. For example, 32 local slots with 8 lanes per world create four
+Isaac processes. A step advances the four worlds concurrently and returns their
+results in global slot order. A partial reset contacts only the affected worlds.
+`VectorEnv.world_topology()` queries the simulator PID and actual lane count of
+each running world. If a group step or reset fails, recreate the vector because
+a peer may have already advanced.
+
+Each lane keeps its own episode counters,
 reward state and terminal observation while shared physics continues. Once the world is running, reset
 settles the requested layouts in a temporary Isaac process on the same GPU
 then installs the selected lane states without advancing shared physics.

@@ -15,8 +15,8 @@
 """Lazy simulator bridge for RLinf and RPent.
 
 Each native scene is owned by one process. Isolated slots use spawned workers
-when there is more than one slot. The opt-in shared world has one worker for
-the vector. No simulator modules are imported at module load.
+when there is more than one slot. In shared mode each world hosts one or more
+lanes in its own worker. No simulator modules are imported at module load.
 """
 
 from __future__ import annotations
@@ -29,8 +29,10 @@ import random
 import sys
 import threading
 import traceback
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -646,6 +648,99 @@ class _RemoteEnv:
             self.process.join()
 
 
+class _SharedWorldGroup:
+    """Dispatch a stage batch to its independent simulator processes in slot order."""
+
+    def __init__(self, config, n_envs, lanes_per_world):
+        self.lanes_per_world = lanes_per_world
+        self.worlds = []
+        self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        output_root = Path(config.get("save_dir", os.getcwd())) / f"world_group_{uuid4().hex}"
+        try:
+            for index in range(n_envs // lanes_per_world):
+                world_config = dict(config)
+                world_config["save_dir"] = str(output_root / f"world_{index}")
+                self.worlds.append(_RemoteEnv(world_config, n_envs=lanes_per_world))
+        except BaseException:
+            self._close_after_failure()
+            raise
+
+    def call(self, method, *args):
+        with self._lock:
+            worlds = self.worlds
+            if not worlds:
+                raise RuntimeError("RoboDojo shared world group is closed")
+            if method == "check_seeds":
+                # All worlds use the same layout inventory and seed validation.
+                return worlds[0].call(method, *args)
+            if method == "reset":
+                indices, seeds = args
+                requests = {}
+                for index, seed in zip(indices, seeds):
+                    world, lane = divmod(index, self.lanes_per_world)
+                    lanes, local_seeds = requests.setdefault(world, ([], []))
+                    lanes.append(lane)
+                    local_seeds.append(seed)
+            elif method == "step":
+                (actions,) = args
+                requests = {
+                    i: (actions[i * self.lanes_per_world:(i + 1) * self.lanes_per_world],)
+                    for i in range(len(worlds))
+                }
+            elif method in ("world_topology", "get_obs"):
+                requests = {i: () for i in range(len(worlds))}
+            else:
+                raise ValueError(f"Unknown shared world group method {method!r}")
+            if not requests:
+                return None
+            try:
+                # Each socket has one caller. Isaac and all Kit work stay on
+                # the main thread of each world's own process.
+                with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+                    pending = [
+                        pool.submit(worlds[i].call, method, *arguments)
+                        for i, arguments in requests.items()
+                    ]
+                    done, _ = wait(pending, return_when=FIRST_EXCEPTION)
+                    for future in done:
+                        if future.exception() is not None:
+                            # Wake peers still blocked on RPC before exiting the pool.
+                            self._close_after_failure()
+                            future.result()
+                    results = [future.result() for future in pending]
+                if method != "reset":
+                    return [item for world_result in results for item in world_result]
+            except BaseException:
+                # A peer may have committed its step/reset before a world failed.
+                # Discard the whole vector to prevent a retry from double-stepping.
+                self._close_after_failure()
+                raise
+
+    def _close_worlds(self, clear_cache):
+        worlds, self.worlds = self.worlds, []
+        errors = []
+        for world in worlds:
+            try:
+                world.close(clear_cache)
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise errors[0]
+
+    def _close_after_failure(self):
+        try:
+            self.close(False)
+        except Exception:
+            logger.exception("Failed to clean up a partial RoboDojo world group")
+
+    def close(self, clear_cache):
+        # SharedWorker.close can interrupt an outstanding RPC; allow a caller
+        # to cancel even while the dispatch thread is waiting for a world.
+        with self._close_lock:
+            self._close_worlds(clear_cache)
+
+
 class VectorEnv:
     """RLinf bridge with globally indexed reset seeds.
 
@@ -659,6 +754,7 @@ class VectorEnv:
     """
 
     supports_shared_world = True
+    supports_shared_world_groups = True
 
     def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
         if n_envs <= 0 or len(env_seeds) != n_envs:
@@ -672,11 +768,23 @@ class VectorEnv:
         shared_world = task_config.get("shared_world", False)
         if not isinstance(shared_world, bool):
             raise ValueError("shared_world must be a boolean")
+        lanes_per_world = task_config.get("shared_world_lanes_per_world", n_envs)
+        if "shared_world_lanes_per_world" in task_config and (
+            not shared_world or type(lanes_per_world) is not int
+            or lanes_per_world <= 0 or n_envs % lanes_per_world
+        ):
+            raise ValueError(
+                "shared_world_lanes_per_world requires shared_world=True "
+                "and a positive integer divisor of n_envs"
+            )
         camera_mode = _shared_world_camera_mode(task_config)
         if camera_mode == "per_camera":
             raise RuntimeError("per_camera is disabled pending warm-reset physics validation")
         if shared_world:
-            self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
+            if lanes_per_world == n_envs:
+                self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
+            else:
+                self._shared = _SharedWorldGroup(task_config, n_envs, lanes_per_world)
             return
         try:
             for index in range(n_envs):
@@ -755,6 +863,12 @@ class VectorEnv:
             list(infos),
         )
 
+    def world_topology(self) -> list[dict]:
+        """Return the live process ID and lane count per shared world in slot order."""
+        if self._shared is None:
+            raise RuntimeError("world_topology requires shared_world=True")
+        return self._shared.call("world_topology")
+
     def check_seeds(self, seeds: list[int]) -> list[bool]:
         """Validate seeds against the native layout inventory."""
         if self._shared is not None:
@@ -763,10 +877,11 @@ class VectorEnv:
 
     def close(self, clear_cache: bool = True) -> None:
         """Close every owned slot even if one slot reports a cleanup error."""
+        if self._closed:
+            return
         if self._shared is not None:
             self._shared.close(clear_cache)
-            return
-        if self._closed:
+            self._closed = True
             return
         if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac teardown must run on the main thread")

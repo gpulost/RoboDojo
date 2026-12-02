@@ -449,6 +449,10 @@ class SharedWorld(NativeEnv):
         self._layout_rngs = [random.Random() for _ in range(n_envs)]
         self._fixtures = None
 
+    def world_topology(self):
+        """Report the actual Isaac process and scene size to the stage owner."""
+        return [{"pid": os.getpid(), "lanes": int(self.env.num_envs)}]
+
     def _require_usable(self):
         if self._closed or not self._usable:
             raise RuntimeError("RoboDojo shared world is closed or needs to be recreated after a failed reset or step")
