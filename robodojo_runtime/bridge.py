@@ -684,6 +684,7 @@ class _SharedWorldGroup:
         self.reset_concurrency = config.get("shared_world_reset_concurrency", n_envs // lanes_per_world)
         if type(self.reset_concurrency) is not int or self.reset_concurrency < 1:
             raise ValueError("shared_world_reset_concurrency must be a positive integer")
+        self._zero_delay_cold_capture_pending = config.get("shared_world_capture_mode") == "zero_delay"
         self.worlds = []
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
@@ -731,7 +732,10 @@ class _SharedWorldGroup:
                 # Each socket has one caller. Isaac and all Kit work stay on
                 # the main thread of each world's own process.
                 items = list(requests.items())
-                width = min(len(items), self.reset_concurrency) if method == "reset" else len(items)
+                # The first observation also uploads RTX resources. Use the card's reset
+                # limit once, including callers that request a step immediately after reset.
+                cold_capture = self._zero_delay_cold_capture_pending and method in ("get_obs", "step")
+                width = min(len(items), self.reset_concurrency) if method == "reset" or cold_capture else len(items)
                 results = []
                 for offset in range(0, len(items), width):
                     with ThreadPoolExecutor(max_workers=width) as pool:
@@ -744,6 +748,8 @@ class _SharedWorldGroup:
                                 self._close_after_failure()
                                 future.result()
                         results.extend(future.result() for future in pending)
+                if cold_capture:
+                    self._zero_delay_cold_capture_pending = False
                 if method != "reset":
                     return [item for world_result in results for item in world_result]
             except BaseException:

@@ -292,6 +292,53 @@ def test_bounded_reset_failure_does_not_dispatch_next_batch(workers):
     env.close()
 
 
+@pytest.mark.parametrize("first", ["get_obs", "step"])
+def test_zero_delay_limits_only_cold_render_dispatch(monkeypatch, workers, first):
+    import time
+    from threading import Barrier, Lock
+
+    created, _ = workers
+    env = bridge.VectorEnv({"shared_world": True, "shared_world_lanes_per_world": 2,
+                            "shared_world_capture_mode": "zero_delay", "shared_world_reset_concurrency": 1},
+                           6, list(range(6)))
+    original = type(created[0]).call
+    active = peak = 0
+    lock = Lock()
+    warm_barrier = None
+
+    def track(remote, method, *args):
+        nonlocal active, peak
+        if method not in {"step", "get_obs"}:
+            return original(remote, method, *args)
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            if warm_barrier is None:
+                time.sleep(0.04)
+            else:
+                warm_barrier.wait(timeout=3)
+            return original(remote, method, *args)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(type(created[0]), "call", track)
+    try:
+        env.reset()
+        env.world_topology()
+        actions = np.zeros((6, 1, 14))
+        env.get_obs() if first == "get_obs" else env.step(actions)
+        assert peak == 1
+        warm_barrier = Barrier(3)
+        env.get_obs()
+        env.reset(env_idx=[0, 3])
+        env.step(actions)
+        assert peak == 3
+    finally:
+        env.close()
+
+
 @pytest.mark.parametrize('limit', [0, -1, True, 1.5, '1'])
 def test_invalid_reset_concurrency_rejected_before_start(workers, limit):
     created, _ = workers
