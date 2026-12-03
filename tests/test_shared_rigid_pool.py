@@ -37,6 +37,14 @@ def scene(monkeypatch, tmp_path):
         def __init__(self, reference):
             self.reference = reference
             self.visible = True
+            self.instanceable = False
+
+        def SetInstanceable(self, value):
+            self.instanceable = value
+            return True
+
+        def IsInstance(self):
+            return self.instanceable
 
         def IsValid(self):
             return True
@@ -110,6 +118,9 @@ def scene(monkeypatch, tmp_path):
     mock_module("omni")
     mock_module("omni.usd")
     mock_module("pxr", Gf=None, Sdf=None, Usd=None, UsdGeom=SimpleNamespace(Imageable=lambda prim: prim))
+    mock_module("env.seeding", seed_everywhere=lambda *args, **kwargs: None)
+    mock_module("utils.cluttered_generator", ClutteredGenerator=type(
+        "ClutteredGenerator", (), {"reset": lambda self, *args, **kwargs: None}))
     mock_module("env.environment.isaac.isaac_rl_env", IsaacRLEnv=object)
     for name, cls in {
         "articulation": "ArticulationObject", "background": "Background", "dynamic": "DynamicObject",
@@ -148,6 +159,20 @@ def spawn_cold_bottles(scene, lane, layout):
     for obj in scene.pending_initialization:
         obj.initialize()
     scene.pending_initialization.clear()
+
+
+def test_native_instance_preserves_per_lane_body_and_material(scene, tmp_path):
+    path = tmp_path / "Rigid" / "bottle" / "00002" / "object.usdz"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    scene._shared_pooled_geometry = "native_instance"
+    layout = bottle_layout([2], 0)
+    spawn_cold_bottles(scene, 0, layout)
+    obj, = scene._rigid_and_dynamic_objects[0].values()
+    prim = obj.stage.GetPrimAtPath(obj.prim_path)
+    assert prim.IsInstance()
+    assert obj.physics_material_path == "/World/SharedPoolMaterials" + obj.prim_path + "/physics_material"
+    assert obj.usd_path == str(path)
 
 
 def test_pickup_pool_separates_rigid_and_clutter_with_same_model(scene, tmp_path):

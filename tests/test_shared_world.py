@@ -76,11 +76,67 @@ def test_pickup_reports_native_step_limit():
     assert info["capture_extra_reads"] == 0
     assert info["prestart_candidate"] is False
     assert info["candidate_state_only"] is False
+    assert info["pooled_geometry"] == "reference"
     world.task_config["shared_world_candidate_state_only"] = True
     world.task_config["shared_world_capture_extra_reads"] = 7
     info, = world.world_topology()
     assert info["capture_extra_reads"] == 7
     assert info["candidate_state_only"] is True
+
+
+def test_native_instance_is_explicit_and_pickup_only():
+    pickup = {"task_name": "general_pickup"}
+    assert shared_world._pooled_geometry(pickup) == "reference"
+    native = {**pickup, "shared_world_pooled_geometry": "native_instance"}
+    assert shared_world._pooled_geometry(native) == "native_instance"
+    with pytest.raises(ValueError):
+        shared_world._pooled_geometry({**pickup, "shared_world_pooled_geometry": "inactive_visual"})
+    with pytest.raises(ValueError):
+        shared_world._pooled_geometry({"task_name": "put_bottles_into_dustbin",
+                                       "shared_world_pooled_geometry": "native_instance"})
+    with pytest.raises(ValueError):
+        shared_world._pooled_geometry({**pickup, "shared_world_pool_audit": True})
+    with pytest.raises(ValueError):
+        shared_world._pooled_geometry({**native, "shared_world_pool_audit": "true"})
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = native
+    world.env = SimpleNamespace(num_envs=16, step_lim=200)
+    info, = world.world_topology()
+    assert info["lanes"] == 16 and info["pooled_geometry"] == "native_instance"
+
+
+def test_opt_in_pool_audit_only_after_initial_reset_and_cached(monkeypatch):
+    from robodojo_runtime import pool_audit
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = {"task_name": "general_pickup", "shared_world_pooled_geometry": "native_instance",
+                         "shared_world_pool_audit": True}
+    world.env = SimpleNamespace(num_envs=2, step_lim=200)
+    world._initialized = [False, False]
+    world._cold_pool_audit = None
+    calls = []
+    monkeypatch.setattr(pool_audit, "read_native_pool", lambda w: calls.append(w) or {"per_lane": [0, 1]})
+    assert "pool_audit" not in world.world_topology()[0]
+    world._initialized[:] = [True, True]
+    assert world.world_topology()[0]["pool_audit"] == {"per_lane": [0, 1]}
+    assert world.world_topology()[0]["pool_audit"] == {"per_lane": [0, 1]}
+    assert calls == [world]
+
+
+@pytest.mark.parametrize("attached", [0, 9223001])
+def test_pool_audit_timeline_can_have_no_explicit_attachment(attached):
+    from robodojo_runtime.pool_audit import _validate_stage_ids
+    _validate_stage_ids(9223001, 9223001, attached, True, True)
+
+
+@pytest.mark.parametrize("args", [
+    (0, 0, 0, True, True), (9223001, 9223002, 0, True, True),
+    (9223001, 9223001, 9223002, True, True), (9223001, 9223001, 0, False, True),
+    (9223001, 9223001, 0, True, False),
+])
+def test_pool_audit_rejects_foreign_stage(args):
+    from robodojo_runtime.pool_audit import _validate_stage_ids
+    with pytest.raises(RuntimeError, match="stage mismatch"):
+        _validate_stage_ids(*args)
 
 
 def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):

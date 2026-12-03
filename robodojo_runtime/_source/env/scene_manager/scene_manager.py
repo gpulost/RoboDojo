@@ -759,6 +759,7 @@ class SceneManager:
         }
         if obj_type == "rigid":
             return RigidObject(
+                pooled_geometry=getattr(self, "_shared_pooled_geometry", "reference"),
                 env_origin=self.sim.scene.env_origins[env_id],
                 **{k: v for k, v in base_args.items() if k != "primitive_type"},  # RigidObject does not use inst_config
             )

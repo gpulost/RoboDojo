@@ -59,6 +59,19 @@ class RandomSceneUnstableExhausted(RuntimeError):
     """Random scene selection exhausted its stability budget."""
 
 
+def _pooled_geometry(config):
+    """Opt in to shared USD prototypes for the general pickup fixed pool."""
+    mode = config.get("shared_world_pooled_geometry", "reference")
+    if mode not in ("reference", "native_instance"):
+        raise ValueError(f"Unsupported pooled geometry: {mode!r}")
+    if mode == "native_instance" and config.get("task_name") != "general_pickup":
+        raise ValueError("Native instance pools require general_pickup")
+    audit = config.get("shared_world_pool_audit", False)
+    if type(audit) is not bool or (audit and mode != "native_instance"):
+        raise ValueError("Pool audit requires native_instance and a boolean flag")
+    return mode
+
+
 def _step_extra_captures(config):
     """Opt-in bounded extra read/render cycles for every observation boundary."""
     value = config.get("shared_world_capture_extra_reads", 0)
@@ -616,6 +629,7 @@ class SharedWorld(NativeEnv):
             raise ValueError("shared_world_prestart_candidate must be boolean")
         if type(config.get("shared_world_candidate_state_only", False)) is not bool:
             raise ValueError("shared_world_candidate_state_only must be boolean")
+        _pooled_geometry(config)
         _warm_reset_extra_captures(config)
         _step_extra_captures(config)
         super().__init__(
@@ -641,6 +655,7 @@ class SharedWorld(NativeEnv):
         self._fixtures = None
         self._prestart_enabled = enabled
         self._prestarted_candidate = None
+        self._cold_pool_audit = None
 
     def world_topology(self):
         """Report the actual Isaac process and scene size to the stage owner."""
@@ -648,11 +663,17 @@ class SharedWorld(NativeEnv):
                 "capture_extra_reads": _step_extra_captures(self.task_config),
                 "prestart_candidate": self.task_config.get("shared_world_prestart_candidate", False),
                 "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
+                "pooled_geometry": _pooled_geometry(self.task_config),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if getattr(self, "_zero_delay_settings", None):
             info.update(capture_mode="zero_delay", **self._zero_delay_settings)
         if self.task_config.get("task_name") == "general_pickup":
             info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
+            if self.task_config.get("shared_world_pool_audit", False) and all(self._initialized):
+                if self._cold_pool_audit is None:
+                    from .pool_audit import read_native_pool
+                    self._cold_pool_audit = read_native_pool(self)
+                info["pool_audit"] = self._cold_pool_audit
         if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
             info.update(reset_mode="reset_dr_fast", candidate_processes=_candidate_processes_started)
         return [info]
@@ -808,6 +829,7 @@ class SharedWorld(NativeEnv):
                 pooled["Rigid"]["bottle"] = rows
                 scene.layout_manager.set_saved_layout(lane, pooled)
             scene._shared_preallocate = True
+            scene._shared_pooled_geometry = _pooled_geometry(self.task_config)
             scene._shared_pool_size = len(representatives)
             record_process_memory("startup.before_launch_sim")
             with phase("startup.launch_sim"):

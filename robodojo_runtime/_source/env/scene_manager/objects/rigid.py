@@ -29,7 +29,10 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         default_pos: tuple,
         default_ori: tuple,
         scale: tuple,
+        pooled_geometry: str = "reference",
     ):
+        if pooled_geometry not in ("reference", "native_instance"):
+            raise ValueError(f"Unsupported pooled geometry: {pooled_geometry}")
         if usd_path:
             prim = add_reference_to_stage(usd_path=usd_path, prim_path=prim_path)
         else:
@@ -65,8 +68,14 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         self.mass = min(self.physics_config.get("mass", 0.5), 0.5)
         self.visible = self.visual_config.get("visible", True)
 
+        material_path = prim_path + "/physics_material"
+        if pooled_geometry == "native_instance":
+            if not usd_path or not prim.SetInstanceable(True) or not prim.IsInstance():
+                raise RuntimeError(f"Failed to instance pooled rigid asset at {prim_path}")
+            # Each body retains its own material outside the shared prototype.
+            material_path = "/World/SharedPoolMaterials" + material_path
         self.physics_material_path = find_unique_string_name(
-            prim_path + "/physics_material",
+            material_path,
             lambda x: not is_prim_path_valid(x),
         )
         self.physics_material = PhysicsMaterial(
@@ -132,7 +141,9 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
         start_prim = get_prim_at_path(prim_path)
         if not start_prim:
             return None
-        for prim in Usd.PrimRange(start_prim):
+        iterator = (Usd.PrimRange(start_prim, Usd.TraverseInstanceProxies())
+                    if start_prim.IsInstance() else Usd.PrimRange(start_prim))
+        for prim in iterator:
             if prim.IsA(UsdGeom.Mesh):
                 return prim.GetPath().pathString
         return None
