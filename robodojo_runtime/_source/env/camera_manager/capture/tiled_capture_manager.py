@@ -114,6 +114,8 @@ class TiledCaptureManager:
         out, info = view.get_data(
             annotator_name, out=self._output_buffers[view._render_product_path][annotator_name]
         )
+        if annotator_name == "rgb" and hasattr(self, "rgb_read_counts"):
+            self.rgb_read_counts[str(view._render_product_path)] += 1
         if isinstance(out, wp.array) and out.device.is_cuda:
             # Warp makes a host copy for CUDA arrays.
             return out.numpy(), deepcopy(info)

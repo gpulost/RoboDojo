@@ -38,6 +38,7 @@ import numpy as np
 
 from robodojo_runtime import assets_root, source_root
 from robodojo_runtime.gpu_binding import GPUIdentity, bind_shared_gpu
+from robodojo_runtime import zero_delay
 
 logger = logging.getLogger(__name__)
 JOINT_KEYS = (
@@ -388,8 +389,15 @@ class NativeEnv:
             )
             args.multi_gpu = False
             args.fast_shutdown = fast_shutdown
+        sync_capture = zero_delay.enabled(task_config)
+        if sync_capture:
+            args.kit_args += zero_delay.KIT_ARGS
         self.app = prestarted_app if prestarted_app is not None else AppLauncher(args).app
         try:
+            if sync_capture:
+                import omni.replicator.core as rep
+                self._zero_delay_settings = zero_delay.verify_kit_settings()
+                rep.orchestrator.set_capture_on_play(False)
             from robodojo_runtime.physx_cache_audit import record_physx_cache_settings
             record_physx_cache_settings()
             # The source tree imports Isaac modules, so import it only after launch.

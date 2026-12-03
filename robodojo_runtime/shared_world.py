@@ -1,6 +1,8 @@
 """One Isaac scene with independent RoboDojo episode boundaries."""
 
 from .perf_trace import phase, traced, record_process_memory
+from . import zero_delay
+from contextlib import contextmanager
 
 from copy import deepcopy
 import hashlib
@@ -38,6 +40,8 @@ _CAMERA_READY_TIMEOUT = 30
 _CAMERA_READY_ATTEMPTS = 20
 _BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
 _RANDOM_STABILITY_ATTEMPTS = 8
+# Each resident World has its own process. Count actual spawns at their source.
+_candidate_processes_started = 0
 logger = logging.getLogger(__name__)
 
 
@@ -233,6 +237,7 @@ def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None, prestarted
 @traced("candidate.lifecycle")
 def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
     """Run and reap one candidate before returning any status to the caller."""
+    global _candidate_processes_started
     context = multiprocessing.get_context("spawn")
     parent, child = socket.socketpair()
     with parent, child:
@@ -240,6 +245,7 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
             target=_start_candidate, args=(child, _candidate_worker, os.getpid())
         )
         process.start()
+        _candidate_processes_started += 1
         child.close()
         received = False
         pidfd = None
@@ -280,6 +286,39 @@ def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
                 raise _CandidateCleanupError(
                     f"Could not safely clean up RoboDojo reset candidate{detail}"
                 ) from error
+
+
+def _direct_lane_state(env, lane, seed):
+    """Build the initial state from the active layout and X5 articulation defaults."""
+    bodies = {}
+    for key, obj in _active_rigid_bodies(env.scene_manager, lane).items():
+        rotation = np.asarray(obj.default_ori, dtype=np.float32)
+        bodies[key] = (
+            np.asarray(obj.default_pos, dtype=np.float32), rotation / np.linalg.norm(rotation),
+            np.asarray(obj._default_linear_velocity, dtype=np.float32),
+            np.asarray(obj._default_angular_velocity, dtype=np.float32),
+        )
+    robots = []
+    for actor in env.robot_manager.robot_key:
+        data = actor.data
+        root = _as_numpy(data.default_root_state[lane])
+        root[3:7] /= np.linalg.norm(root[3:7])
+        positions = _as_numpy(data.default_joint_pos[lane])
+        velocities = _as_numpy(data.default_joint_vel[lane])
+        robots.append((root, positions, velocities, positions, velocities, np.zeros_like(velocities)))
+
+    # Use the native camera randomization and instruction sampler with isolated
+    # generators. Re-seeding Kit/Torch in this process would also affect peers.
+    env.camera_manager.init_camera_pose(env_ids=[lane], local_rng=np.random.RandomState(seed))
+    cameras = [
+        tuple(_as_numpy(value) for value in xform.get_local_pose())
+        for xform in env.camera_manager.cameras_xform[lane]
+    ]
+    descriptions = env.obs_manager.desc_manager
+    descriptions.instruction[lane] = []
+    descriptions.get_random_description(lane, local_rng=np.random.RandomState(seed))
+    instruction = descriptions.get_one_description_for(lane, local_rng=np.random.RandomState(seed))
+    return (bodies, robots, cameras), instruction
 
 
 def _restore_state(env, lane, state):
@@ -415,17 +454,14 @@ class _CameraFrameBarrier:
         )
 
 
-def _render_camera_products(env, lanes):
-    """Wait until each selected product renders the first scene update after this call."""
-    import time
+@contextmanager
+def _observe_product_frames(paths):
+    """Observe the renderer's frame numbers for the requested render products."""
     import carb.eventdispatcher
     import omni.kit.app
     import omni.usd
     from omni.syntheticdata import _syntheticdata
 
-    manager = env.capture_manager
-    paths = {manager._camera_views[cam][lane]._render_product_path
-             for cam in range(manager.num_cams) for lane in lanes}
     barrier = _CameraFrameBarrier(paths)
 
     def pre_update(event):
@@ -448,6 +484,18 @@ def _render_camera_products(env, lanes):
         int(omni.usd.StageRenderingEventType.NEW_FRAME), rendered, name="robodojo-camera-swh-barrier",
     )
     try:
+        yield barrier
+    finally:
+        pre_subscription = None
+        render_subscription = None
+
+
+def _render_camera_products(env, lanes):
+    """Wait until each selected product renders the first scene update after this call."""
+    manager = env.capture_manager
+    paths = {manager._camera_views[cam][lane]._render_product_path
+             for cam in range(manager.num_cams) for lane in lanes}
+    with _observe_product_frames(paths) as barrier:
         started = time.monotonic()
         for _ in range(30):
             env.render()
@@ -456,9 +504,6 @@ def _render_camera_products(env, lanes):
             if time.monotonic() - started > 30:
                 break
         raise TimeoutError("Timed out waiting for selected RoboDojo camera products")
-    finally:
-        pre_subscription = None
-        render_subscription = None
 
 
 def _validate_layouts(layouts, existing_fixtures):
@@ -556,6 +601,11 @@ class SharedWorld(NativeEnv):
         ):
             raise ValueError("shared_world supports put_bottles_into_dustbin or general_pickup with arx_x5")
         enabled = config.get("shared_world_prestart_candidate", False)
+        reset_mode = config.get("shared_world_reset_mode", "candidate")
+        if reset_mode not in ("candidate", "reset_dr_fast"):
+            raise ValueError(f"Unknown shared_world_reset_mode {reset_mode!r}")
+        if reset_mode == "reset_dr_fast" and (config["task_name"] != "general_pickup" or enabled):
+            raise ValueError("reset_dr_fast requires general_pickup with candidate prestart disabled")
         if type(enabled) is not bool:
             raise ValueError("shared_world_prestart_candidate must be boolean")
         if type(config.get("shared_world_candidate_state_only", False)) is not bool:
@@ -593,8 +643,12 @@ class SharedWorld(NativeEnv):
                 "prestart_candidate": self.task_config.get("shared_world_prestart_candidate", False),
                 "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
+        if getattr(self, "_zero_delay_settings", None):
+            info.update(capture_mode="zero_delay", **self._zero_delay_settings)
         if self.task_config.get("task_name") == "general_pickup":
             info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
+        if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
+            info.update(reset_mode="reset_dr_fast", candidate_processes=_candidate_processes_started)
         return [info]
 
     def _require_usable(self):
@@ -631,6 +685,11 @@ class SharedWorld(NativeEnv):
             env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
             if env.sim is None:
                 self._catalog = (_prepare_pickup_catalog if pickup else _prepare_shared_catalog)(env, fixtures)
+            if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
+                # The objects must be rebound to their selected layouts before
+                # constructing the reset state in the resident World.
+                states = None
+                break
             try:
                 prestarted, self._prestarted_candidate = getattr(self, "_prestarted_candidate", None), None
                 if self.random:
@@ -705,6 +764,13 @@ class SharedWorld(NativeEnv):
     def _apply_reset(self, lanes, layouts, seeds, states):
         env = self.env
         scene = env.scene_manager
+        direct = states is None
+        check_tick = direct and env.sim is not None
+        if check_tick:
+            start_tick = int(env.sim.sim.current_time_step_index)
+        peer_states = {}
+        if check_tick and not getattr(self, "_direct_peers_checked", False):
+            peer_states = {lane: _export_state(env, lane) for lane in range(env.num_envs) if lane not in lanes}
         all_seeds = list(env.env_seeds)
         for lane, seed in zip(lanes, seeds):
             all_seeds[lane] = seed
@@ -750,6 +816,10 @@ class SharedWorld(NativeEnv):
             scene.setup_scene = False
 
         scene.reload_selected_rigid(lanes, layouts)
+        if direct:
+            with phase("world.direct_state_build"):
+                states = [_direct_lane_state(env, lane, seed)
+                          for lane, seed in zip(lanes, seeds, strict=True)]
         for lane, (state, instruction), seed in zip(lanes, states, seeds, strict=True):
             _restore_state(env, lane, state)
             env.obs_manager.instruction[lane] = instruction
@@ -772,6 +842,13 @@ class SharedWorld(NativeEnv):
             env.run_reward()
             if hasattr(env, "get_score"):
                 env.get_score()
+        if check_tick and int(env.sim.sim.current_time_step_index) != start_tick:
+            raise RuntimeError("Direct reset advanced the resident World's physics clock")
+        if peer_states:
+            for peer, expected in peer_states.items():
+                _verify_state(env, peer, expected)
+            self._direct_peers_checked = True
+            logger.info("Direct reset verified %d untouched peer lanes at physics tick %d", len(peer_states), start_tick)
 
     @traced("world.capture")
     def _capture(self, lanes):
@@ -787,6 +864,16 @@ class SharedWorld(NativeEnv):
         pending = getattr(self, "_warm_reset_pending", set())
         # Rendering is world-wide. Until the reset lanes have been returned,
         # a peer-only capture must also skip the potentially stale first read.
+        if config.get("shared_world_capture_mode") == "zero_delay":
+            deadline = time.monotonic() + camera_timeout(config)
+            if getattr(self, "_rpc_deadline", None) is not None:
+                deadline = min(deadline, self._rpc_deadline - 1.0)
+            raw = zero_delay.capture_once(
+                env, lanes, cold=self._cold_tiled_capture_pending, deadline=deadline,
+                directory=config.get("save_dir", "."), observe_products=_observe_product_frames,
+            )
+            self._store_capture(lanes, raw, pending)
+            return
         warm = bool(pending)
         warm_extra = _warm_reset_extra_captures(config) if warm else 0
         extra = max(_step_extra_captures(config), warm_extra)
@@ -828,6 +915,9 @@ class SharedWorld(NativeEnv):
                         logger.warning("RoboDojo camera ready lanes=%s frame=%d/%d attempts=%d elapsed_s=%.3f",
                                        lanes, read_index + 1, reads, attempt + 1, time.monotonic() - started)
                     break
+        self._store_capture(lanes, raw, pending)
+
+    def _store_capture(self, lanes, raw, pending):
         self._cold_tiled_capture_pending = False
         for lane in lanes:
             self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])

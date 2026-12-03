@@ -60,29 +60,33 @@ class DescManager:
             self.instruction[env_idx] = []
             self.get_random_description(env_idx=env_idx)
 
-    def get_one_description_for(self, env_idx):
+    def get_one_description_for(self, env_idx, *, local_rng=None):
         if not 0 <= env_idx < self.num_envs:
             raise IndexError("invalid lane index")
         if not self.instruction[env_idx]:
             return ""
-        self._set_env_seed(env_idx)
-        return np.random.choice(self.instruction[env_idx])
+        if local_rng is None:
+            self._set_env_seed(env_idx)
+            local_rng = np.random
+        return local_rng.choice(self.instruction[env_idx])
 
-    def get_random_description(self, env_idx):
+    def get_random_description(self, env_idx, *, local_rng=None):
         if self.templates[env_idx] is None:
             return
-        self._set_env_seed(env_idx)
+        if local_rng is None:
+            self._set_env_seed(env_idx)
+            local_rng = np.random
         target_num = self.description_cfg.get(self.desc_type, 1)
         try_num = 0
         templates = deepcopy(self.templates[env_idx])
         while len(self.instruction[env_idx]) < target_num:
-            selected_template = np.random.choice(templates)
+            selected_template = local_rng.choice(templates)
             to_replace_key_list = re.findall(r"<([^<>]+)>", selected_template)
             to_replace_template = selected_template.copy()
             for label in to_replace_key_list:
                 description = self.layout_manager.get_label_descriptions(label=label, env_idx=env_idx)
                 if len(description) > 0:
-                    selected_replace_description = np.random.choice(description)
+                    selected_replace_description = local_rng.choice(description)
                     to_replace_template = to_replace_template.replace(f"<{label}>", str(selected_replace_description))
 
             if to_replace_template not in self.instruction[env_idx]:

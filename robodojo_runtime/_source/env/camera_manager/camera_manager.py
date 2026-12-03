@@ -367,7 +367,7 @@ class CameraManager:
         except Exception:
             pass
 
-    def init_camera_pose(self, env_ids: Sequence[int] = None, use_randomization: bool = True):
+    def init_camera_pose(self, env_ids: Sequence[int] = None, use_randomization: bool = True, *, local_rng=None):
         """
         Initialize camera poses based on the configuration.
         We do camera pose domain randomization here (if use_randomization=True).
@@ -388,7 +388,9 @@ class CameraManager:
             self.camera_poses = [[] for _ in range(self.num_envs)]
 
         for env_id in env_id_iter:
-            self._set_env_seed(env_id)
+            if local_rng is None:
+                self._set_env_seed(env_id)
+            rng = np.random if local_rng is None else local_rng
             self.camera_poses[env_id] = []
             cam_id = 0
             for camera_name, camera_config in self.camera_config.items():
@@ -406,11 +408,11 @@ class CameraManager:
                     if hasattr(random_cfg, "pos") and random_cfg.pos is not None:
                         random_pos_min = torch.tensor(random_cfg.pos.min)
                         random_pos_max = torch.tensor(random_cfg.pos.max)
-                        random_pos = torch.from_numpy(np.random.uniform(random_pos_min, random_pos_max))
+                        random_pos = torch.from_numpy(rng.uniform(random_pos_min, random_pos_max))
                     if hasattr(random_cfg, "ori") and random_cfg.ori is not None:
                         random_ori_min = torch.tensor(random_cfg.ori.min)
                         random_ori_max = torch.tensor(random_cfg.ori.max)
-                        random_ori = torch.from_numpy(np.random.uniform(random_ori_min, random_ori_max))
+                        random_ori = torch.from_numpy(rng.uniform(random_ori_min, random_ori_max))
 
                 if hasattr(camera_config.camera, "ori") and camera_config.camera.ori is not None:
                     if torch.tensor(camera_config.camera.ori).shape[0] == 3:

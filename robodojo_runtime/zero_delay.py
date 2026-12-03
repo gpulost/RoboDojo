@@ -1,0 +1,103 @@
+"""One synchronized Replicator capture per observation on a resident tiled World."""
+
+import json
+import os
+from pathlib import Path
+import time
+
+from .perf_trace import phase
+
+
+KIT_ARGS = " --/app/hydraEngine/waitIdle=1 --/app/updateOrder/checkForHydraRenderComplete=1000"
+
+
+def enabled(config):
+    mode = config.get("shared_world_capture_mode", "render")
+    if mode not in ("render", "zero_delay"):
+        raise ValueError(f"Unknown shared_world_capture_mode {mode!r}")
+    if mode != "zero_delay":
+        return False
+    if not config.get("shared_world") or config.get("shared_world_camera_mode", "tiled") != "tiled":
+        raise ValueError("zero_delay requires a shared World with tiled cameras")
+    if config.get("shared_world_capture_extra_reads", 0) or config.get("shared_world_warm_reset_extra_captures", 0):
+        raise ValueError("zero_delay requires zero extra camera reads")
+    return True
+
+
+def verify_kit_settings():
+    import carb.settings
+
+    settings = carb.settings.get_settings()
+    idle = settings.get("/app/hydraEngine/waitIdle")
+    order = settings.get("/app/updateOrder/checkForHydraRenderComplete")
+    if idle != 1 or order != 1000:
+        raise RuntimeError(f"zero_delay Kit settings did not take effect: waitIdle={idle}, render order={order}")
+    return {"hydra_wait_idle": bool(idle), "hydra_render_complete_order": int(order)}
+
+
+def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
+    import carb.settings
+    import omni.replicator.core as rep
+    from isaacsim.core.simulation_manager import SimulationManager
+    from isaaclab.sim.utils import is_stage_loading
+
+    manager = env.capture_manager
+    paths = [str(v._render_product_path) for v in manager.tiled_cameras]
+    if manager.per_camera_render_products or len(paths) != 3 or len(set(paths)) != 3:
+        raise RuntimeError(f"zero_delay expects three separate tiled camera products, got {paths}")
+    if cold:
+        verify_kit_settings()
+        manager.rgb_read_counts = dict.fromkeys(paths, 0)
+    counts_before = dict(manager.rgb_read_counts)
+    sim = env.sim.sim
+    tick = int(sim.current_time_step_index)
+    sim_time = float(sim.current_time)
+    started = time.monotonic()
+
+    # Keep physics frozen during Kit updates, as IsaacLab's SimulationContext.render() does.
+    # Replicator steps only the render here; each incoming lane action already advanced PhysX.
+    key = "/app/player/playSimulations"
+    settings = carb.settings.get_settings()
+    previous = settings.get(key)
+    settings.set_bool(key, False)
+    try:
+        if cold:
+            # Match IsaacLab's asset/texture readiness query, without issuing RGB captures.
+            with phase("camera.cold_asset_wait"):
+                while is_stage_loading() or SimulationManager.assets_loading():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("zero_delay cold stage assets or textures did not become ready")
+                    env.render()
+                    # SimulationContext.render() restores playSimulations=True after its Kit update.
+                    settings.set_bool(key, False)
+        render_started = time.monotonic()
+        sim.forward()
+        with phase("camera.sync_render"), observe_products(paths) as frames:
+            rep.orchestrator.step(delta_time=0.0, pause_timeline=False, rt_subframes=1, wait_for_render=True)
+        if not frames.ready():
+            raise RuntimeError(f"zero_delay missing fresh product frame: target={frames.target}, "
+                               f"seen={frames.seen}, expected={paths}")
+        rendered = time.monotonic()
+        with phase("camera.get_obs"):
+            raw = env.obs_manager.get_obs(env_idx_list=lanes)
+    finally:
+        settings.set_bool(key, previous)
+
+    finished = time.monotonic()
+    counts = {path: manager.rgb_read_counts[path] - counts_before[path] for path in paths}
+    if any(count != 1 for count in counts.values()):
+        raise RuntimeError(f"zero_delay expected one RGB readback per product, got {counts}")
+    if tick != sim.current_time_step_index or sim_time != sim.current_time:
+        raise RuntimeError("zero_delay camera capture advanced the physics clock")
+    if finished >= deadline:
+        raise TimeoutError("zero_delay synchronized capture exceeded its deadline")
+
+    record = {"physics_tick": tick, "sim_time": sim_time, "target_frame": frames.target,
+              "product_frames": frames.seen, "rgb_reads": counts, "lanes": list(lanes),
+              "cold": cold, "asset_wait_s": render_started - started,
+              "sync_render_s": rendered - render_started, "readback_s": finished - rendered}
+    path = Path(directory) / f"zero-delay-{os.getpid()}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as log:
+        log.write(json.dumps(record, separators=(",", ":")) + "\n")
+    return raw

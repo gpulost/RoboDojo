@@ -83,6 +83,59 @@ def test_pickup_reports_native_step_limit():
     assert info["candidate_state_only"] is True
 
 
+def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):
+    world = _stability_world(monkeypatch, random_mode=True)
+    world.task_config.update(task_name="general_pickup", shared_world_reset_mode="reset_dr_fast")
+    monkeypatch.setattr(shared_world, "_validate_pickup_layouts", lambda *_: {})
+    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *a, **k: pytest.fail("candidate invoked"))
+    world.env.num_envs = 4
+    world.env.step_lim = 200
+    expected = random.Random()
+    expected.setstate(world._layout_rngs[2].getstate())
+    layout, seed = expected.randrange(1000), expected.randrange(1_000_000_000)
+    calls = []
+    world._apply_reset = lambda *args: calls.append(args)
+    world.reset([2], [77])
+    assert calls == [([2], [layout], [seed], None)]
+    assert world._episode_metadata == [None, None, {"layout_id": layout, "sim_seed": seed}, None]
+    info, = world.world_topology()
+    assert info["reset_mode"] == "reset_dr_fast"
+    assert info["candidate_processes"] == 0
+
+
+def test_direct_lane_state_uses_layout_and_robot_defaults_without_peer_changes(monkeypatch):
+    values = np.array
+    obj = SimpleNamespace(default_pos=[1., 2., 3.], default_ori=[0., 0., 0., 1.],
+                          _default_linear_velocity=[0., 0., 0.], _default_angular_velocity=[0., 0., 0.])
+    monkeypatch.setattr(shared_world, "_active_rigid_bodies", lambda scene, lane: {"target": obj})
+    default_root = np.zeros((2, 13), dtype=np.float32)
+    default_root[:, 3] = 1
+    data = SimpleNamespace(default_root_state=default_root, default_joint_pos=values([[2.], [3.]]),
+                           default_joint_vel=values([[0.], [0.]]))
+    calls = []
+    camera = SimpleNamespace(get_local_pose=lambda: ([0., 1., 2.], [1., 0., 0., 0.]))
+    observations = SimpleNamespace(instruction=[["peer"], ["old"]])
+    def generate(lane, *, local_rng):
+        observations.instruction[lane].append("target" + str(local_rng.randint(99)))
+    observations.get_random_description = generate
+    observations.get_one_description_for = lambda lane, *, local_rng: local_rng.choice(observations.instruction[lane])
+    env = SimpleNamespace(scene_manager=object(), robot_manager=SimpleNamespace(robot_key=[SimpleNamespace(data=data)]),
+                          camera_manager=SimpleNamespace(cameras_xform=[[], [camera]],
+                              init_camera_pose=lambda *, env_ids, local_rng: calls.append(env_ids)),
+                          obs_manager=SimpleNamespace(desc_manager=observations))
+    rng_before = np.random.get_state()
+    (bodies, robots, cameras), instruction = shared_world._direct_lane_state(env, 1, 2345)
+    assert calls == [[1]]
+    np.testing.assert_array_equal(bodies["target"][0], obj.default_pos)
+    np.testing.assert_array_equal(robots[0][1], data.default_joint_pos[1])
+    np.testing.assert_array_equal(robots[0][5], [0.])
+    np.testing.assert_array_equal(cameras[0][0], [0., 1., 2.])
+    assert observations.instruction[0] == ["peer"]
+    assert instruction == "target" + str(np.random.RandomState(2345).randint(99))
+    assert np.array_equal(np.random.get_state()[1], rng_before[1])
+    assert np.random.get_state()[2:] == rng_before[2:]
+
+
 def test_unlabelled_pickup_bodies_have_stable_noncolliding_keys():
     rigid = SimpleNamespace(model_name="toy")
     clutter = SimpleNamespace(model_name="toy")
