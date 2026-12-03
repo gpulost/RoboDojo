@@ -1052,3 +1052,20 @@ def test_native_audit_reads_instance_colliders_and_live_flags(monkeypatch):
     active[1].clear()
     with pytest.raises(RuntimeError, match="simulation flag"):
         pool_audit.read_native_pool(world)
+
+
+@pytest.mark.parametrize("attached", [0, 9223001])
+def test_statistics_explicit_attachment_is_optional_in_timeline_mode(attached):
+    from robodojo_runtime.pool_audit import _validate_stage_ids
+    _validate_stage_ids(9223001, 9223001, attached, True, True)
+
+
+@pytest.mark.parametrize("cache,context,attached,cache_ok,context_ok", [
+    (0, 0, 0, True, True), (9223001, 9223002, 0, True, True),
+    (9223001, 9223001, 9223002, True, True), (9223001, 9223001, 0, False, True),
+    (9223001, 9223001, 0, True, False),
+])
+def test_statistics_rejects_foreign_world_stage(cache, context, attached, cache_ok, context_ok):
+    from robodojo_runtime.pool_audit import _validate_stage_ids
+    with pytest.raises(RuntimeError, match="stage mismatch"):
+        _validate_stage_ids(cache, context, attached, cache_ok, context_ok)

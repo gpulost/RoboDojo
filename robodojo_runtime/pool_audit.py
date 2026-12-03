@@ -1,23 +1,41 @@
 """Read the composed pool, bound PhysX body views and last simulated contact counts."""
 
 
+def _validate_stage_ids(cache_id, context_id, attached_id, matches_cache, matches_context):
+    # Kit timeline playback can leave IPhysxSimulation's explicit attachment at 0.
+    # Statistics must always use the positive ID of the actual World USD stage.
+    if (cache_id <= 0 or cache_id != context_id or not matches_cache or not matches_context
+            or attached_id not in (0, cache_id)):
+        raise RuntimeError(f"Pool audit stage mismatch: cache={cache_id}, context={context_id}, "
+                           f"explicit_attachment={attached_id}, cache_matches={matches_cache}, "
+                           f"context_matches={matches_context}")
+
+
 def _scene_statistics(stage, scene_path):
+    import omni.usd
     from omni.physx import get_physx_simulation_interface
     from omni.physx.bindings import _physx
-    from pxr import PhysicsSchemaTools, UsdUtils
+    from pxr import PhysicsSchemaTools, Usd, UsdUtils
 
-    stage_id = UsdUtils.StageCache.Get().GetId(stage).ToLongInt()
-    if stage_id != get_physx_simulation_interface().get_attached_stage():
-        raise RuntimeError("Pool audit found a different attached PhysX stage")
+    cache = UsdUtils.StageCache.Get()
+    stage_id = cache.GetId(stage).ToLongInt()
+    context = omni.usd.get_context()
+    context_id = int(context.get_stage_id())
+    attached_id = int(get_physx_simulation_interface().get_attached_stage())
+    _validate_stage_ids(stage_id, context_id, attached_id,
+                        cache.Find(Usd.StageCache.Id.FromLongInt(stage_id)) == stage,
+                        context.get_stage() == stage)
     stats = _physx.PhysicsSceneStats()
     interface = _physx.acquire_physx_statistics_interface()
     path = PhysicsSchemaTools.sdfPathToInt(scene_path)
     if not interface.get_physx_scene_statistics(stage_id, path, stats):
         raise RuntimeError(f"No live PhysX statistics for {scene_path}")
-    return {name: int(getattr(stats, name)) for name in (
+    counts = {name: int(getattr(stats, name)) for name in (
         "nb_dynamic_rigids", "nb_active_dynamic_rigids", "nb_static_rigids",
         "nb_convex_shapes", "nb_trimesh_shapes", "nb_discrete_contact_pairs_total",
         "nb_discrete_contact_pairs_with_contacts")}
+    counts.update(usd_cache_id=stage_id, usd_context_id=context_id, explicit_attachment_id=attached_id)
+    return counts
 
 
 def read_native_pool(world):
