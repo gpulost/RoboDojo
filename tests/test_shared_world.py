@@ -83,6 +83,37 @@ def test_pickup_reports_native_step_limit():
     assert info["candidate_state_only"] is True
 
 
+@pytest.mark.parametrize("requested", [None, "FXAA"])
+def test_cold_world_reports_aa_only_after_simulation_launch(monkeypatch, requested):
+    from unittest.mock import Mock
+
+    world = object.__new__(shared_world.SharedWorld)
+    world._zero_delay_settings = {"hydra_wait_idle": True}
+    world.task_config = {} if requested is None else {"shared_world_zero_delay_aa_mode": requested}
+    world._catalog = {}
+    env = world.env = Mock(sim=None, num_envs=1, env_seeds=[0])
+    env.launch_sim.side_effect = lambda config: setattr(env, "sim", SimpleNamespace(
+        sim=SimpleNamespace(cfg=SimpleNamespace(enable_scene_query_support=False))))
+    class PoolInitialized(Exception):
+        pass
+    env.scene_manager.initialize_shared_pool.side_effect = PoolInitialized
+    def check(aa):
+        assert aa == "FXAA" and env.sim is not None
+        return {"effective_aa_mode": aa, "kit_aa_op": 2}
+    verify = Mock(side_effect=check)
+    monkeypatch.setattr(shared_world.zero_delay, "verify_aa_mode", verify)
+    assert "effective_aa_mode" not in world.world_topology()[0]
+    with pytest.raises(PoolInitialized):
+        world._apply_reset([0], [{"Rigid": {}}], [0], states=[])
+    info, = world.world_topology()
+    if requested is None:
+        verify.assert_not_called()
+        assert "effective_aa_mode" not in info and "kit_aa_op" not in info
+    else:
+        verify.assert_called_once_with(requested)
+        assert (info["effective_aa_mode"], info["kit_aa_op"]) == ("FXAA", 2)
+
+
 def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):
     world = _stability_world(monkeypatch, random_mode=True)
     world.task_config.update(task_name="general_pickup", shared_world_reset_mode="reset_dr_fast")

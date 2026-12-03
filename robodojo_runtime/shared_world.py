@@ -812,6 +812,9 @@ class SharedWorld(NativeEnv):
             record_process_memory("startup.before_launch_sim")
             with phase("startup.launch_sim"):
                 env.launch_sim(env.config)
+            aa_mode = self.task_config.get("shared_world_zero_delay_aa_mode")
+            if aa_mode is not None:
+                self._zero_delay_settings.update(zero_delay.verify_aa_mode(aa_mode))
             record_process_memory("startup.after_launch_sim")
             if env.sim.sim.cfg.enable_scene_query_support:
                 raise RuntimeError("shared_world requires scene query support to be disabled")

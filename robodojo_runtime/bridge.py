@@ -271,6 +271,9 @@ def _build_env_cfg(args: Any) -> Any:
         force_add=True,
     )
     env_cfg.sim.seed = [0 for _ in range(capped)]
+    aa_mode = getattr(args, "shared_world_zero_delay_aa_mode", None)
+    if aa_mode is not None:
+        OmegaConf.update(env_cfg, "sim.render.antialiasing_mode", aa_mode, force_add=True)
     return env_cfg
 
 
@@ -341,6 +344,7 @@ class NativeEnv:
         self.env = None
         self.app = None
         self.task_config = task_config
+        sync_capture = zero_delay.enabled(task_config)
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         if len(self.action_dims) != 4 or any(
             not isinstance(d, (int, np.integer)) or d <= 0 for d in self.action_dims
@@ -389,7 +393,6 @@ class NativeEnv:
             )
             args.multi_gpu = False
             args.fast_shutdown = fast_shutdown
-        sync_capture = zero_delay.enabled(task_config)
         if sync_capture:
             args.kit_args += zero_delay.KIT_ARGS
         self.app = prestarted_app if prestarted_app is not None else AppLauncher(args).app
@@ -403,6 +406,7 @@ class NativeEnv:
             # The source tree imports Isaac modules, so import it only after launch.
             from src.collect_client.collect_env import create_collect_env
 
+            args.shared_world_zero_delay_aa_mode = task_config.get("shared_world_zero_delay_aa_mode")
             config = _build_env_cfg(args)
             if shared and config.sim.get("device", "cpu") != "cpu":
                 raise ValueError("shared_world requires RoboDojo CPU PhysX")
@@ -821,6 +825,7 @@ class VectorEnv:
         camera_mode = _shared_world_camera_mode(task_config)
         if camera_mode == "per_camera":
             raise RuntimeError("per_camera is disabled pending warm-reset physics validation")
+        zero_delay.enabled(task_config)
         if shared_world:
             if lanes_per_world == n_envs:
                 self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)

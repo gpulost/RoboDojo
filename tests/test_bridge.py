@@ -280,7 +280,8 @@ def test_vector_partial_reset_validation_and_global_seed_index(monkeypatch):
     assert [slot.closed for slot in env.envs] == [[False], [False]]
 
 
-def test_config_keeps_native_camera_and_pipeline_settings(monkeypatch, tmp_path):
+@pytest.mark.parametrize("aa_mode", [None, "FXAA", "DLAA"])
+def test_config_keeps_native_camera_and_pipeline_settings(monkeypatch, tmp_path, aa_mode):
     from pathlib import Path
 
     import yaml
@@ -336,12 +337,14 @@ def test_config_keeps_native_camera_and_pipeline_settings(monkeypatch, tmp_path)
             num_envs=1,
             cuda_device=0,
             save_dir=str(tmp_path),
+            **({"shared_world_zero_delay_aa_mode": aa_mode} if aa_mode else {}),
         )
     )
     assert calls == ["randomization", "fill_pen_holder"]
     assert cfg.collect_cfg.save_dir == str(tmp_path)
     assert cfg.collect_cfg.num_envs == cfg.sim.scene.num_envs == 1
     assert cfg.sim.seed == [0]
+    assert cfg.sim.get("render", {}).get("antialiasing_mode") == aa_mode
     assert cfg.camera.default_frequency == 25
     assert cfg.collect_cfg.observation.vision.depth
     assert cfg.collect_cfg.observation.vision.intrinsic_matrix

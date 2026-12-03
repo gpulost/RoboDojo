@@ -266,6 +266,22 @@ readiness. Live World cameras, their readiness checks, and the observations
 returned to the policy use the configured capture mode. The option defaults
 to false.
 
+### Synchronized single-frame capture
+
+With tiled shared Worlds, `task_config.shared_world_capture_mode: zero_delay`
+requests one synchronized RGB read per product at each observation boundary.
+Set `task_config.shared_world_zero_delay_aa_mode` to `FXAA` or `DLAA` to choose
+RTX realtime anti-aliasing. Omitting this option uses the scene's render settings.
+The first reset verifies the effective Kit setting after IsaacLab initializes
+its SimulationContext. When configured, `world_topology()` then includes
+`effective_aa_mode` and `kit_aa_op` (2 for FXAA, 4 for DLAA).
+
+In a General pickup fixed-action probe on Isaac Sim 5.1, the head camera viewed
+both moving arms after 50 controls. At the same physics tick, the first RGB's
+RMS error against a reference rendered 16 updates later in the changed image
+regions was 23.34 levels with DLAA and 4.05 with FXAA. Both modes passed the
+depth comparison. This measurement covered one layout and seed.
+
 ### Opt-in warm-reset camera reads
 
 For shared-world warm resets, `task_config.shared_world_warm_reset_extra_captures`
