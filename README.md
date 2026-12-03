@@ -197,7 +197,8 @@ these defaults.
 | `reset` | 900 | Full reset RPC, including candidate preparation, cleanup, and live restore |
 | `candidate` | 600 | Total budget for candidate startup, settling, snapshot transfer, and any retry |
 | `candidate_close` | 30 | Graceful candidate teardown after a complete result arrives |
-| `close` | 15 | Close acknowledgement and, separately, graceful Kit exit |
+| `close` | 15 | Time to receive the close acknowledgement |
+| `close_exit` | 15 (90 for `zero_delay`) | Time after acknowledgement for graceful Kit exit |
 
 The RPC deadline applies to sending the request and receiving the complete
 reply. A live RPC timeout or disconnect closes the shared vector and starts
@@ -238,6 +239,11 @@ recovery logs include the lane, frame, attempt and effective budget. This option
 does not change the candidate scene's separate camera-readiness budget.
 
 `VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
+An explicit `close` value applies to both phases unless you also specify
+`close_exit`. Without either override, `zero_delay` cameras have 90 seconds
+after acknowledgement to tear down Kit. Both budgets must be positive and
+finite. On graceful exit the owner logs the World PID, elapsed post-ACK
+seconds and budget. Nonzero exit and timeout both fail the close operation.
 Close during an active call cancels the call and reaps the worker tree.
 Close can be called again after cleanup. The isolated-slot path uses its
 existing lifecycle and configuration.

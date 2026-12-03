@@ -26,13 +26,14 @@ import struct
 import threading
 import time
 from collections.abc import Mapping
+from concurrent.futures import Future
 from contextlib import suppress
 from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.util import Finalize
 
 
-_DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "candidate_close": 30, "close": 15}
+_DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "candidate_close": 30, "close": 15, "close_exit": 15}
 _TERMINATE_GRACE = 2
 _KILL_GRACE = 3
 _SUPERVISOR_GRACE = _TERMINATE_GRACE + _KILL_GRACE + 2
@@ -50,7 +51,7 @@ def camera_timeout(config):
 def shared_timeouts(config):
     overrides = config.get("shared_world_timeouts", {})
     if not isinstance(overrides, Mapping) or set(overrides) - _DEFAULT_TIMEOUTS.keys():
-        raise ValueError("shared_world_timeouts accepts startup, call, reset, candidate, candidate_close and close")
+        raise ValueError("shared_world_timeouts accepts startup, call, reset, candidate, candidate_close, close and close_exit")
     timeouts = dict(_DEFAULT_TIMEOUTS)
     for name, value in overrides.items():
         if (
@@ -61,6 +62,11 @@ def shared_timeouts(config):
         ):
             raise ValueError(f"shared_world_timeouts.{name} must be positive finite seconds")
         timeouts[name] = value
+    if "close_exit" not in overrides:
+        if "close" not in overrides and config.get("shared_world_capture_mode") == "zero_delay":
+            timeouts["close_exit"] = 90
+        else:
+            timeouts["close_exit"] = timeouts["close"]
     if "shared_world_camera_timeout_s" in config:
         camera = camera_timeout(config)
         if "call" not in overrides:
@@ -255,7 +261,7 @@ def _reap_live_tree(process, pidfd, owns_group, abort):
 
 
 def _supervise(control, sock, worker, n_envs):
-    process = pidfd = owner_pidfd = None
+    process = pidfd = owner_pidfd = live_pid = None
     owns_group = False
     abort = True
     exitcode = error = None
@@ -280,6 +286,7 @@ def _supervise(control, sock, worker, n_envs):
                 )
                 live.start()
                 process = live
+                live_pid = live.pid
                 child_gate.close()
                 sock.close()
                 pidfd = open_pidfd(process.pid)
@@ -309,7 +316,7 @@ def _supervise(control, sock, worker, n_envs):
                     if pidfd is not None:
                         os.close(pidfd)
             try:
-                FramedSocket(control).send((exitcode, error), time.monotonic() + 1)
+                FramedSocket(control).send((live_pid, exitcode, error), time.monotonic() + 1)
             except (EOFError, OSError):
                 pass  # The caller may have exited before the tree was reaped.
 
@@ -357,6 +364,7 @@ class SharedWorker:
         self._camera_timeout = camera_timeout(config) if self._pass_deadline else None
         self._state = threading.Lock()
         self._done = threading.Event()
+        self._closing_result = None
         self._busy = self._closed = False
         caller, live = socket.socketpair()
         control, supervisor = socket.socketpair()
@@ -434,10 +442,35 @@ class SharedWorker:
             closing = self._closed
             self._closed = True
             busy = self._busy
+            if not closing:
+                self._closing_result = Future()
+            result = self._closing_result
         if closing:
-            if not self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE):
+            budget = self._timeouts["close"] + self._timeouts["close_exit"] + _SUPERVISOR_GRACE
+            if result is not None:
+                # An overlapping close observes the same cleanup outcome. A later
+                # close after cleanup is idempotent, including after forced reaping.
+                try:
+                    error = result.exception(timeout=budget)
+                except TimeoutError:
+                    raise TimeoutError("Timed out waiting for RoboDojo shared world cleanup") from None
+                if error is not None:
+                    raise error
+            elif not self._done.wait(budget):  # A failed RPC owns the cleanup.
                 raise TimeoutError("Timed out waiting for RoboDojo shared world cleanup")
             return
+        try:
+            self._close_owned(clear_cache, busy)
+        except BaseException as error:
+            result.set_exception(error)
+            raise
+        else:
+            result.set_result(None)
+        finally:
+            with self._state:
+                self._closing_result = None
+
+    def _close_owned(self, clear_cache, busy):
         if busy:
             self._shutdown(force=True)
             return
@@ -445,8 +478,11 @@ class SharedWorker:
             ok, result = self._request("close", (clear_cache,), self._deadline("close"))
             if not ok:
                 raise RuntimeError(result)
-            if not _wait_supervisor_exit(self._process, self._timeouts["close"]):
-                raise TimeoutError("RoboDojo shared worker did not exit after close acknowledgement")
+            acknowledged = time.monotonic()
+            budget = self._timeouts["close_exit"]
+            if not _wait_supervisor_exit(self._process, budget):
+                raise TimeoutError(f"RoboDojo shared worker did not exit after close acknowledgement within {budget}s")
+            graceful_exit_s = time.monotonic() - acknowledged
         except BaseException as error:
             self._abort(error)
             if isinstance(error, TimeoutError):
@@ -454,7 +490,9 @@ class SharedWorker:
             if isinstance(error, (EOFError, OSError)):
                 raise RuntimeError("RoboDojo shared worker exited before acknowledging close") from error
             raise
-        self._shutdown(force=False)
+        pid = self._shutdown(force=False)
+        logger.info("RoboDojo shared world closed pid=%d graceful_exit_s=%.3f budget_s=%.3f",
+                    pid, graceful_exit_s, budget)
 
     def _abort(self, original_error):
         try:
@@ -481,11 +519,12 @@ class SharedWorker:
                 if supervisor_exit:
                     raise RuntimeError(f"RoboDojo shared worker supervisor exited with code {supervisor_exit}")
                 status = FramedSocket(self._control)
-                exitcode, error = status.recv(time.monotonic() + 1)
+                live_pid, exitcode, error = status.recv(time.monotonic() + 1)
                 if error:
                     raise RuntimeError(error)
                 if not force and exitcode:
                     raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
+                return live_pid
         finally:
             self._finalizer.cancel()
             self._rpc.close()
