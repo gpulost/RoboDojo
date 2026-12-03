@@ -1,14 +1,22 @@
 """One synchronized Replicator capture per observation on a resident tiled World."""
 
+from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
+import signal
 import time
 
 from .perf_trace import phase
 
 
-KIT_ARGS = " --/app/hydraEngine/waitIdle=1 --/app/updateOrder/checkForHydraRenderComplete=1000"
+_ORCHESTRATOR_ENABLED = "/exts/omni.replicator.core/Orchestrator/enabled"
+_RT_SUBFRAMES = "/omni/replicator/RTSubframes"
+KIT_ARGS = (
+    " --/app/hydraEngine/waitIdle=1 --/app/updateOrder/checkForHydraRenderComplete=1000"
+    f" --{_ORCHESTRATOR_ENABLED}=true --{_RT_SUBFRAMES}=1"
+)
 
 
 def enabled(config):
@@ -30,9 +38,40 @@ def verify_kit_settings():
     settings = carb.settings.get_settings()
     idle = settings.get("/app/hydraEngine/waitIdle")
     order = settings.get("/app/updateOrder/checkForHydraRenderComplete")
-    if idle != 1 or order != 1000:
-        raise RuntimeError(f"zero_delay Kit settings did not take effect: waitIdle={idle}, render order={order}")
-    return {"hydra_wait_idle": bool(idle), "hydra_render_complete_order": int(order)}
+    # The IsaacLab headless rendering experience disables this graph by default.
+    # Replicator 1.12.27 step() waits indefinitely for its first scheduled frame
+    # if the graph and its update subscription cannot be created.
+    orchestrator = settings.get(_ORCHESTRATOR_ENABLED)
+    if idle != 1 or order != 1000 or orchestrator != 1:
+        raise RuntimeError(f"zero_delay Kit settings did not take effect: waitIdle={idle}, "
+                           f"render order={order}, orchestrator enabled={orchestrator}")
+    return {"hydra_wait_idle": bool(idle), "hydra_render_complete_order": int(order),
+            "replicator_orchestrator_enabled": bool(orchestrator)}
+
+
+@contextmanager
+def _render_deadline(deadline):
+    """Bound the synchronous SDK update loop in the Linux World worker's main thread."""
+    if not math.isfinite(deadline):
+        yield
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("zero_delay synchronized render deadline expired")
+    # Each World owns its process. Never replace a signal timer from another component.
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise RuntimeError("zero_delay World already has an active ITIMER_REAL")
+
+    def expired(_signum, _frame):
+        raise TimeoutError("zero_delay Replicator render exceeded its deadline")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
@@ -59,6 +98,7 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
     key = "/app/player/playSimulations"
     settings = carb.settings.get_settings()
     previous = settings.get(key)
+    previous_rt_subframes = settings.get(_RT_SUBFRAMES)
     settings.set_bool(key, False)
     try:
         if cold:
@@ -72,7 +112,13 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
                     settings.set_bool(key, False)
         render_started = time.monotonic()
         sim.forward()
-        with phase("camera.sync_render"), observe_products(paths, immediate=True) as frames:
+        # RoboDojo raises this floor to three while creating a DomeLight. Replicator
+        # uses max(global floor, step argument) even when step requests one.
+        settings.set_int(_RT_SUBFRAMES, 1)
+        rt_subframes = settings.get(_RT_SUBFRAMES)
+        if rt_subframes != 1:
+            raise RuntimeError(f"zero_delay could not set one RT subframe, got {rt_subframes}")
+        with phase("camera.sync_render"), observe_products(paths, immediate=True) as frames, _render_deadline(deadline):
             rep.orchestrator.step(delta_time=0.0, pause_timeline=False, rt_subframes=1, wait_for_render=True)
         if not frames.ready():
             raise RuntimeError(f"zero_delay missing fresh product frame: target={frames.target}, "
@@ -81,6 +127,7 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
         with phase("camera.get_obs"):
             raw = env.obs_manager.get_obs(env_idx_list=lanes)
     finally:
+        settings.set_int(_RT_SUBFRAMES, previous_rt_subframes)
         settings.set_bool(key, previous)
 
     finished = time.monotonic()
@@ -94,7 +141,7 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
 
     record = {"physics_tick": tick, "sim_time": sim_time, "target_frame": frames.target,
               "product_frames": frames.seen, "rgb_reads": counts, "lanes": list(lanes),
-              "cold": cold, "asset_wait_s": render_started - started,
+              "cold": cold, "rt_subframes": rt_subframes, "asset_wait_s": render_started - started,
               "sync_render_s": rendered - render_started, "readback_s": finished - rendered}
     path = Path(directory) / f"zero-delay-{os.getpid()}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)

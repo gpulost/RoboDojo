@@ -1,6 +1,8 @@
 from contextlib import contextmanager
 import json
+import signal
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -24,8 +26,9 @@ def install_module(monkeypatch, path, **attrs):
 def world(monkeypatch):
     clock = SimpleNamespace(current_time_step_index=35, current_time=3.5, forward=lambda: None)
     settings = {"/app/hydraEngine/waitIdle": True, "/app/updateOrder/checkForHydraRenderComplete": 1000,
-                "/app/player/playSimulations": True}
-    kit = SimpleNamespace(get=settings.get, set_bool=settings.__setitem__)
+                "/exts/omni.replicator.core/Orchestrator/enabled": True,
+                "/omni/replicator/RTSubframes": 3, "/app/player/playSimulations": True}
+    kit = SimpleNamespace(get=settings.get, set_bool=settings.__setitem__, set_int=settings.__setitem__)
     install_module(monkeypatch, "carb.settings", get_settings=lambda: kit)
     events = []
     paths = ["/head", "/left", "/right"]
@@ -41,6 +44,7 @@ def world(monkeypatch):
     def step(**args):
         assert args == dict(rt_subframes=1, delta_time=0.0, wait_for_render=True, pause_timeline=False)
         assert not settings["/app/player/playSimulations"]
+        assert settings["/omni/replicator/RTSubframes"] == 1
         events.append("step")
         for path in paths:
             frame.rendered(path, 9)
@@ -83,7 +87,9 @@ def test_first_and_warm_each_read_all_views_once_without_moving_physics(world, t
     assert [row["cold"] for row in records] == [True, False]
     for row in records:
         assert row["physics_tick"] == 35 and row["target_frame"] == 9
+        assert row["rt_subframes"] == 1
         assert row["rgb_reads"] == {p: 1 for p in ("/head", "/left", "/right")}
+    assert world.settings["/omni/replicator/RTSubframes"] == 3
 
 
 def test_rejects_delayed_product_before_readback(world, tmp_path):
@@ -113,6 +119,32 @@ def test_requires_effective_kit_settings(world, tmp_path):
     with pytest.raises(RuntimeError, match="did not take effect"):
         capture(world, tmp_path, True)
     assert not world.events
+
+
+def test_overrides_headless_experience_and_rejects_disabled_orchestrator(world, tmp_path):
+    key = "/exts/omni.replicator.core/Orchestrator/enabled"
+    assert f"--{key}=true" in zero_delay.KIT_ARGS.split()
+    assert "--/omni/replicator/RTSubframes=1" in zero_delay.KIT_ARGS.split()
+    world.settings[key] = False
+    with pytest.raises(RuntimeError, match="orchestrator enabled=False"):
+        capture(world, tmp_path, True)
+    assert not world.events
+
+
+def test_stalled_sdk_loop_honors_deadline_and_restores_settings(world, tmp_path):
+    def stall(**args):
+        while True:
+            time.sleep(0.01)
+    world.rep.step = stall
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    with pytest.raises(TimeoutError, match="Replicator render exceeded"):
+        zero_delay.capture_once(world.env, [1, 3], cold=True, deadline=time.monotonic() + 0.1,
+                                directory=tmp_path, observe_products=world.observe)
+    assert signal.getsignal(signal.SIGALRM) == previous_handler
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    assert world.settings["/app/player/playSimulations"] is True
+    assert world.settings["/omni/replicator/RTSubframes"] == 3
+    assert "read" not in world.events
 
 
 def test_zero_delay_configuration_preserves_other_modes():
