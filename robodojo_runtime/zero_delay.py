@@ -72,7 +72,7 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
                     settings.set_bool(key, False)
         render_started = time.monotonic()
         sim.forward()
-        with phase("camera.sync_render"), observe_products(paths) as frames:
+        with phase("camera.sync_render"), observe_products(paths, immediate=True) as frames:
             rep.orchestrator.step(delta_time=0.0, pause_timeline=False, rt_subframes=1, wait_for_render=True)
         if not frames.ready():
             raise RuntimeError(f"zero_delay missing fresh product frame: target={frames.target}, "

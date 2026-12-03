@@ -114,7 +114,7 @@ def test_direct_lane_state_uses_layout_and_robot_defaults_without_peer_changes(m
                            default_joint_vel=values([[0.], [0.]]))
     calls = []
     camera = SimpleNamespace(get_local_pose=lambda: ([0., 1., 2.], [1., 0., 0., 0.]))
-    observations = SimpleNamespace(instruction=[["peer"], ["old"]])
+    observations = SimpleNamespace(instruction=[["peer"], ["old"]], _seeds_per_env=[15, 16])
     def generate(lane, *, local_rng):
         observations.instruction[lane].append("target" + str(local_rng.randint(99)))
     observations.get_random_description = generate
@@ -131,7 +131,7 @@ def test_direct_lane_state_uses_layout_and_robot_defaults_without_peer_changes(m
     np.testing.assert_array_equal(robots[0][5], [0.])
     np.testing.assert_array_equal(cameras[0][0], [0., 1., 2.])
     assert observations.instruction[0] == ["peer"]
-    assert instruction == "target" + str(np.random.RandomState(2345).randint(99))
+    assert instruction == "target" + str(np.random.RandomState(16).randint(99))
     assert np.array_equal(np.random.get_state()[1], rng_before[1])
     assert np.random.get_state()[2:] == rng_before[2:]
 

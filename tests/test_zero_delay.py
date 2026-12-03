@@ -1,6 +1,5 @@
 from contextlib import contextmanager
 import json
-from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -34,8 +33,8 @@ def world(monkeypatch):
                               tiled_cameras=[SimpleNamespace(_render_product_path=p) for p in paths])
     frame = _CameraFrameBarrier(paths)
     @contextmanager
-    def observe(expected):
-        assert expected == paths
+    def observe(expected, *, immediate):
+        assert immediate and expected == paths
         frame.pre_update(9)
         yield frame
 

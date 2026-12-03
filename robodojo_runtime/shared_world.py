@@ -315,9 +315,12 @@ def _direct_lane_state(env, lane, seed):
         for xform in env.camera_manager.cameras_xform[lane]
     ]
     descriptions = env.obs_manager.desc_manager
+    # The native description manager keeps its own configured seed list.
+    # Camera randomization, in contrast, uses the fresh simulation seed.
+    description_seed = seed if descriptions._seeds_per_env is None else descriptions._seeds_per_env[lane]
     descriptions.instruction[lane] = []
-    descriptions.get_random_description(lane, local_rng=np.random.RandomState(seed))
-    instruction = descriptions.get_one_description_for(lane, local_rng=np.random.RandomState(seed))
+    descriptions.get_random_description(lane, local_rng=np.random.RandomState(description_seed))
+    instruction = descriptions.get_one_description_for(lane, local_rng=np.random.RandomState(description_seed))
     return (bodies, robots, cameras), instruction
 
 
@@ -455,7 +458,7 @@ class _CameraFrameBarrier:
 
 
 @contextmanager
-def _observe_product_frames(paths):
+def _observe_product_frames(paths, *, immediate=False):
     """Observe the renderer's frame numbers for the requested render products."""
     import carb.eventdispatcher
     import omni.kit.app
@@ -480,9 +483,12 @@ def _observe_product_frames(paths):
         event_name=omni.kit.app.GLOBAL_EVENT_PRE_UPDATE,
         on_event=pre_update, observer_name="robodojo-camera-swh-barrier",
     )
-    render_subscription = omni.usd.get_context().get_rendering_event_stream().create_subscription_to_pop_by_type(
-        int(omni.usd.StageRenderingEventType.NEW_FRAME), rendered, name="robodojo-camera-swh-barrier",
-    )
+    stream = omni.usd.get_context().get_rendering_event_stream()
+    # The synchronized path reads immediately after one Replicator step, before another Kit update
+    # could pop queued legacy notifications. Observe new frames at push time on this path.
+    subscribe = stream.create_subscription_to_push_by_type if immediate else stream.create_subscription_to_pop_by_type
+    render_subscription = subscribe(int(omni.usd.StageRenderingEventType.NEW_FRAME), rendered,
+                                    name="robodojo-camera-swh-barrier")
     try:
         yield barrier
     finally:
