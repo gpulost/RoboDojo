@@ -120,6 +120,12 @@ class SharedLayoutBindings:
             manager.clear_layout_state([lane])
             manager.set_saved_layout(lane, {})
             scene.config[f"env{lane}"] = {}
+        lanes = range(scene.num_envs)
+        if any(obj.child_bodies for lane in lanes for obj, _ in self._dynamic_slots(lane)):
+            # Finish the cold USD placements before parking the native actors.
+            from omni.physx import get_physx_simulation_interface
+            get_physx_simulation_interface().flush_changes()
+            self.reset_dynamic_bodies(lanes)
 
     @staticmethod
     def _park(kind, obj, index):
@@ -135,10 +141,8 @@ class SharedLayoutBindings:
             obj.set_local_pose(translation=far)
         root = obj.stage.GetPrimAtPath(obj.usd_prim_path)
         if kind == "Dynamic":
-            world = UsdGeom.XformCache().GetLocalToWorldTransform(root)
             for body in obj.child_bodies:
                 body.restore_usd()
-                body.reset(False, world)
         UsdGeom.Imageable(root).MakeInvisible()
 
     @staticmethod
@@ -253,6 +257,9 @@ class SharedLayoutBindings:
         manager = scene.layout_manager
         for lane, layout in zip(lanes, layouts, strict=True):
             selected = dict(iter_slots(layout))
+            for obj, _ in self._dynamic_slots(lane):
+                for body in obj.child_bodies:
+                    body.enable_for_placement()
             active = self.active[lane]
             pool = self.objects[lane]
             for slot in active - selected.keys():

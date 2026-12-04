@@ -37,6 +37,12 @@ class DynamicChildBody:
             raise RuntimeError(f"Expected one PhysX rigid body at {self.path}, found {self.view.count}")
         self.indices = torch.tensor([0], dtype=torch.int32, device=self.view.get_transforms().device)
 
+    def enable_for_placement(self):
+        # Kit can forward a USD edit to PhysX immediately, including velocity edits.
+        disabled = self.view.get_disable_simulations().reshape(-1)
+        if bool(disabled[0]):
+            self.view.set_disable_simulations(torch.zeros_like(disabled), self.indices.to(disabled.device))
+
     def restore_usd(self):
         for attr, value in self.usd_ops:
             if attr.Get() != value:

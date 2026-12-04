@@ -93,6 +93,9 @@ def test_dynamic_child_bodies_restore_selected_composed_layout():
     with pytest.raises(RuntimeError, match="pose_xyzw diverged in lane 1"):
         cube.verify(1)
     for active, offset in ((False, -1000), (True, 30)):
+        for body in bodies[1]:
+            body.enable_for_placement()
+            assert not body.read()["simulation_disabled"]
         roots[1].GetPrim().GetAttribute("xformOp:translate").Set((offset, 0, 0))
         for body in bodies[1]:
             body.restore_usd()
