@@ -419,6 +419,8 @@ class NativeEnv:
                 kwargs["per_camera_render_products"] = True
             if "mdl_export_overrides" in task_config:
                 config.task_env.mdl_export_overrides = task_config["mdl_export_overrides"]
+            if "rigid_mass_profiles" in task_config:
+                config.task_env.rigid_mass_profiles = task_config["rigid_mass_profiles"]
             self.env = create_collect_env(config, self.app, **kwargs)
             if state_only_candidate and self.env.capture_manager is not None:
                 raise ValueError("RoboDojo source created render products for a state-only candidate")

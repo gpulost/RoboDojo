@@ -52,6 +52,11 @@ class SceneManager:
         from env.global_configs import ASSETS_ROOT
         from robodojo_runtime.mdl_exports import MdlExportResolver
         self.mdl_exports = MdlExportResolver(ASSETS_ROOT, task_config.get("mdl_export_overrides"))
+        self.rigid_mass_profiles = None
+        profiles = task_config.get("rigid_mass_profiles")
+        if profiles is not None:
+            from robodojo_runtime.rigid_mass_profiles import RigidMassProfiles
+            self.rigid_mass_profiles = RigidMassProfiles(ASSETS_ROOT, profiles)
         self.config = DictConfig({})
         self.background_config = DictConfig({})
         self.num_envs = num_envs
@@ -769,11 +774,14 @@ class SceneManager:
             "inst_config": inst_cfg,
         }
         if obj_type == "rigid":
-            return RigidObject(
+            body = RigidObject(
                 pooled_geometry=getattr(self, "_shared_pooled_geometry", "reference"),
                 env_origin=self.sim.scene.env_origins[env_id],
                 **{k: v for k, v in base_args.items() if k != "primitive_type"},  # RigidObject does not use inst_config
             )
+            if self.rigid_mass_profiles is not None:
+                self.rigid_mass_profiles.apply(body)
+            return body
         elif obj_type == "dynamic":
             return DynamicObject(
                 pooled=hasattr(self, "shared_layouts"),

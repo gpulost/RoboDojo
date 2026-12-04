@@ -319,3 +319,32 @@ World caches the selection. The worker logs the file SHA256 and selected export.
 An explicit selection changes the caller's scene configuration. The published
 layouts that specify only a multi-material directory do not establish which
 preset to use when their default name is absent.
+
+### Optional mass calibration for derived rigid assets
+
+Use `task_config.rigid_mass_profiles` when loading a derived rigid USDZ that
+has been verified against its original package. Each entry identifies the
+derived asset used by the scene, the original package and a completed
+`verify_conditioned_body_mass.py` **verify** receipt. Relative paths start
+at `ROBODOJO_ASSETS_ROOT`. Absolute paths are supported. For example:
+
+```json
+{
+  "rigid_mass_profiles": {
+    "Assets/Object/custom/00001/object.usdz": {
+      "source": "/private/pinned/custom/00001/object.usdz",
+      "receipt": "/private/verification/custom-00001.json"
+    }
+  }
+}
+```
+
+At World construction the runtime verifies both local package SHA256 values
+and the receipt's Kit, PhysX and OpenUSD versions. Before PhysX attaches, it
+selects a calibration by the body's effective mass, composed scale, native
+instancing mode and existing mass-property opinions. It authors the verified
+automatic fields on that instance in the current stage. The asset files and
+previously authored fields retain their original values. Rotation and
+translation can vary. The tested frame uses positive scales and orthogonal
+axes with metre and kilogram stage units. Ambiguous or unverified cases
+fail during construction. Leave the option unset for ordinary evaluation.
