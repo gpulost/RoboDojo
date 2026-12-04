@@ -60,6 +60,7 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
         instance_config: str,
         mdl_name: str = "Ceiling_Tiles",
         resolution: int = 10,
+        *, mdl_exports=None,
     ):
         prim = get_prim_at_path(prim_path)
         if not prim or not prim.IsValid():
@@ -144,7 +145,6 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
             )
 
         self.mdl_file_path = mdl_file_path
-        self.mdl_name = mdl_name
         self.instance_config = instance_config
 
         resolved_mdl_path = resolve_path(self.mdl_file_path)
@@ -152,7 +152,7 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
         if not resolved_mdl_path:
             raise FileNotFoundError(f"MDL material path not found: {self.mdl_file_path}")
 
-        if not self.mdl_name:
+        if not mdl_name:
             mdl_name = os.path.splitext(os.path.basename(resolved_mdl_path))[0]
 
         # Create unique material path under geometry's Looks
@@ -161,6 +161,9 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
             is_unique_fn=lambda x: not is_prim_path_valid(x),
         )
         self.materials_prim_path = material_path
+        if mdl_exports is not None:
+            mdl_name = mdl_exports.resolve(self.mdl_file_path, mdl_name)
+        self.mdl_name = mdl_name
         create_verified_mdl(resolved_mdl_path, mdl_name, self.materials_prim_path)
         self.apply_material()
 

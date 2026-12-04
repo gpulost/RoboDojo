@@ -37,9 +37,9 @@ def resolve_mdl_paths(mdl_path_or_folder: str) -> List[str]:
     if not path.exists():
         return []
     if path.is_file() and path.suffix.lower() == ".mdl":
-        return [str(path.resolve())]
+        return [str(path.absolute())]
     if path.is_dir():
-        return [str(p.resolve()) for p in path.glob("**/*.mdl")]
+        return [str(p.absolute()) for p in path.glob("**/*.mdl")]
     return []
 
 
@@ -60,7 +60,7 @@ class Ground:
             - geometry: Geometry type for ground (default "cube", options: "cube", "plane")
     """
 
-    def __init__(self, prim_path: str, config: DictConfig, env_spacing: float):
+    def __init__(self, prim_path: str, config: DictConfig, env_spacing: float, *, mdl_exports=None):
         """Initialize the Ground object.
 
         Args:
@@ -71,6 +71,7 @@ class Ground:
         """
         self.prim_path = prim_path
         self.config = config
+        self.mdl_exports = mdl_exports
         self.env_spacing = env_spacing
         self.stage = get_current_stage()
 
@@ -445,7 +446,9 @@ class Ground:
             is_unique_fn=lambda x: not is_prim_path_valid(x),
         )
         # A requested MDL must bind successfully; do not silently change its appearance.
-        create_verified_mdl(mdl_path, mdl_name, material_path)
+        if self.mdl_exports is not None:
+            mdl_name = self.mdl_exports.resolve(mdl_path, mdl_name)
+        create_verified_mdl(str(Path(mdl_path).resolve()), mdl_name, material_path)
         self.current_material_path = material_path
         self.current_visual_material = PreviewSurface(material_path)
         bind_verified_mdl(self.prim_path, material_path, UsdShade.Tokens.strongerThanDescendants)
