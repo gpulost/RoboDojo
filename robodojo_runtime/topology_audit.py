@@ -119,7 +119,12 @@ def _task_fields(world, lane):
         if hasattr(env, name):
             values[name] = [row[lane] for row in getattr(env, name)]
     if hasattr(env, "traj"):
-        values["traj"] = {name: rows[lane] for name, rows in env.traj.items()}
+        # Imitation and mahjong own trajectories per lane; tic-tac-toe reads a shared piece/cell table.
+        trajectory = env.traj
+        if isinstance(trajectory, Mapping):
+            values["lane_trajectory"] = {name: rows[lane] for name, rows in trajectory.items()}
+        else:
+            values["shared_trajectory"] = trajectory
     recorder = env.traj_recorder
     values["trajectory_recorder"] = {name: getattr(recorder, name).get(lane) for name in
                                      ("_visions", "_states", "_actions", "_meta")}

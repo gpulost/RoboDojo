@@ -112,3 +112,22 @@ def test_authored_particle_flags_and_transform_readback(monkeypatch):
         audit._particle_state(bindings, 0, verify=True)
     enabled.Set(False)
     audit._particle_state(bindings, 0, verify=True)
+
+
+def test_shared_piece_cell_trajectories_are_not_indexed_by_lane(example):
+    world, _, _ = example
+
+    def action(piece, cell):
+        return {"status": "Success", "position": np.array([[piece, cell]], dtype=np.float32),
+                "velocity": np.zeros((1, 2), dtype=np.float32)}
+
+    world.env.traj = [[{"arm": action(piece, cell), "eef": action(piece, cell)} for cell in range(9)]
+                      for piece in range(4)]
+    before = [audit.lane_state(world, lane) for lane in range(2)]
+    world.env.traj[3][8]["arm"]["velocity"][0, 1] = 1
+    after = [audit.lane_state(world, lane) for lane in range(2)]
+    for lane in range(2):
+        assert after[lane]["digests"]["task"] != before[lane]["digests"]["task"]
+        assert after[lane]["unsupported"] == before[lane]["unsupported"]
+    world.env.traj[0][0]["arm"]["opaque"] = object()
+    assert "opaque value builtins.object" in audit.lane_state(world, 0)["unsupported"]
