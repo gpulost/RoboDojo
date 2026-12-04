@@ -29,6 +29,7 @@ class FluidObject:
         default_pos: tuple,
         default_ori: tuple,
         scale: tuple = (1.0, 1.0, 1.0),
+        *, mdl_exports=None,
     ):
         """
         Initialize the FluidObject with configuration, USD assets, and physics setup.
@@ -48,6 +49,7 @@ class FluidObject:
         self.category_name = prim_path_parts[-2]
         self.instance_name = prim_path_parts[-1]
         self.instance_config = inst_config
+        self.mdl_exports = mdl_exports
 
         self.physics_cfg = self.instance_config.get("physics", {})
 
@@ -204,6 +206,8 @@ class FluidObject:
             is_unique_fn=lambda x: not is_prim_path_valid(x),
         )
         color_material_path = unique_material_name
+        if getattr(self, "mdl_exports", None) is not None:
+            material_name = self.mdl_exports.resolve(material_url, material_name)
         create_verified_mdl(material_url, material_name, color_material_path)
 
         inst_particle_material_cfg = self.physics_cfg.get("particle_material", {})

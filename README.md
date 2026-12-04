@@ -301,3 +301,21 @@ PNG files referenced by each metal material in its adjacent subdirectory.
 The runtime validates these nine paths before scene construction, installs
 exact URL mappings through OmniClient and removes them when the World closes.
 Leaving the variable unset uses Kit's configured resolver.
+
+
+### MDL export selection
+
+`task_config.mdl_export_overrides` maps a local MDL file to the exact material
+name exported from that file. Use an absolute file path or a path relative to
+`ROBODOJO_ASSETS_ROOT`, including the `Assets/` component. Keys refer to the
+logical asset path used by the scene, so different files with the same basename
+can select different exports. For example, a custom fixture can use
+`{"Assets/Material/custom_finish/Finishes.mdl": "BrushedSteel"}`.
+
+A World uses the existing requested name when the module exports it. If the
+requested name is missing, scene creation reports the file and visible exports.
+Supply an explicit name to select a preset. Kit validates overrides and the
+World caches the selection. The worker logs the file SHA256 and selected export.
+An explicit selection changes the caller's scene configuration. The published
+layouts that specify only a multi-material directory do not establish which
+preset to use when their default name is absent.

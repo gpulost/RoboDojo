@@ -49,6 +49,9 @@ class SceneManager:
             layout_manager: LayoutManager instance for position management
             use_fabric: Whether to use fabric physics engine
         """
+        from env.global_configs import ASSETS_ROOT
+        from robodojo_runtime.mdl_exports import MdlExportResolver
+        self.mdl_exports = MdlExportResolver(ASSETS_ROOT, task_config.get("mdl_export_overrides"))
         self.config = DictConfig({})
         self.background_config = DictConfig({})
         self.num_envs = num_envs
@@ -618,10 +621,11 @@ class SceneManager:
         if kind == "Room":
             return Room(prim_path=config["prim_path"], usd_path=config["usd_path"], instance_config=config)
         if kind == "Ground":
-            return Ground(prim_path=config["prim_path"], config=config, env_spacing=self.env_spacing)
+            return Ground(prim_path=config["prim_path"], config=config, env_spacing=self.env_spacing,
+                          mdl_exports=self.mdl_exports)
         if kind == "Table":
             return Table(prim_path=config["prim_path"], mdl_file_path=config["mdl_path"],
-                         instance_config=config, mdl_name=config["mdl_name"])
+                         instance_config=config, mdl_name=config["mdl_name"], mdl_exports=self.mdl_exports)
         raise ValueError(f"Unknown scene fixture {kind}")
 
     def reload_lights(self, env_id: int):
@@ -789,6 +793,7 @@ class SceneManager:
             )
         elif obj_type == "fluid":
             return FluidObject(
+                mdl_exports=self.mdl_exports,
                 env_origin=self.sim.scene.env_origins[env_id],
                 **{k: v for k, v in base_args.items() if k != "primitive_type"},
             )
