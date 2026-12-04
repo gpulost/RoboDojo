@@ -1,7 +1,8 @@
 """Run the native task reset and reward registration against pinned saved layouts on CPU.
 
 Pass --assets-root (the parent of Assets), --layout-manifest and --trajectory-manifest.
-The command defaults to layout IDs 0, 1 and 2. Use --layout-ids to select others.
+The default layout IDs are 0, 1 and 2. Pass --all-layouts to audit every manifest
+entry, including variants with different layout counts, or select --layout-ids.
 The manifests are trusted inputs. Only size- and SHA256-verified files are consumed.
 The scene supplies saved poses, category names as descriptions and 0.1-m cube bbox
 fixtures. Selected joint and garment checks also run against two controlled states.
@@ -233,7 +234,9 @@ def main():
     parser.add_argument("--layout-manifest", required=True, type=Path)
     parser.add_argument("--trajectory-manifest", required=True, type=Path)
     parser.add_argument("--tasks", nargs="+", help="Audit only these task variants")
-    parser.add_argument("--layout-ids", nargs="+", type=int, default=[0, 1, 2])
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--layout-ids", nargs="+", type=int, default=[0, 1, 2])
+    selection.add_argument("--all-layouts", action="store_true")
     args = parser.parse_args()
     root = args.assets_root.resolve()
     os.environ["ROBODOJO_ASSETS_ROOT"] = str(root)
@@ -253,7 +256,7 @@ def main():
     for record in json.loads(args.layout_manifest.read_bytes()):
         task, number = Path(record["path"]).stem.rsplit("_", 1)
         idx = int(number)
-        if task in layouts and idx in args.layout_ids:
+        if task in layouts and (args.all_layouts or idx in args.layout_ids):
             raw = verified_bytes(root, record)
             if raw is None:
                 raise ValueError(f"Missing or unverified layout {record['path']}")
@@ -274,13 +277,14 @@ def main():
 
     result = {}
     for task, entries in layouts.items():
-        if set(entries) != set(args.layout_ids):
+        if not entries or (not args.all_layouts and set(entries) != set(args.layout_ids)):
             raise ValueError(f"Requested layout IDs unavailable for {task}: {sorted(entries)}")
         with redirect_stdout(io.StringIO()):
             result[task] = audit_variant(task, entries, load_demo)
     print(json.dumps({
         "layout_manifest": args.layout_manifest.name, "trajectory_revision": trajectories["revision"],
-        "variants": len(tasks), "layouts": sum(map(len, layouts.values())), "layout_ids": args.layout_ids,
+        "variants": len(tasks), "layouts": sum(map(len, layouts.values())),
+        "layout_ids": {task: sorted(ids) for task, ids in layouts.items()} if args.all_layouts else args.layout_ids,
         "predicates": result, "real_support_recordings": sorted(real), "fixture_support_recordings": sorted(simulated),
     }, indent=2))
 
