@@ -167,6 +167,15 @@ class SharedLayoutBindings:
                 for body in obj.child_bodies:
                     body.reset(active, world)
 
+    def publish_garment_frames(self, lanes):
+        garments = [self.objects[lane][slot][1] for lane in lanes for slot in self.active[lane]
+                    if slot[0] == "Garment"]
+        if garments:
+            from omni.physx import get_physx_simulation_interface
+            for obj in garments:
+                obj.publish_saved_frame()
+            get_physx_simulation_interface().flush_changes()
+
     def dynamic_child_states(self):
         states = []
         for lane in range(self.scene.num_envs):

@@ -272,20 +272,48 @@ class GarmentObject(SingleClothPrim):
             self.set_particle_simulation(False)
         else:
             self.reset()
-        position = np.array(self.init_pos, dtype=np.float32) + self.env_origin
-        self.set_world_pose(position, self.init_ori)
-        if hasattr(self, "set_local_scale"):
-            self.set_local_scale(self.init_scale)
+        self._set_saved_frame()
         if pooled:
             # PhysX cloth particles live in world space. Their source points
             # are mesh-local and must be submitted under the final mesh xform.
             from omni.physx import get_physx_simulation_interface
             mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
-            mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(self._authored_points))
-            velocities = np.zeros_like(self._authored_points)
-            mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocities))
+            self._saved_mesh_world = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
+            self._write_rest_points(mesh)
             get_physx_simulation_interface().flush_changes()
             self.set_particle_simulation(True)
+
+    def _set_saved_frame(self):
+        position = np.array(self.init_pos, dtype=np.float32) + self.env_origin
+        self.set_world_pose(position, self.init_ori)
+        self.set_local_scale(self.init_scale)
+
+    def _write_rest_points(self, mesh):
+        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(self._authored_points))
+        mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(np.zeros_like(self._authored_points)))
+
+    def publish_saved_frame(self):
+        # CPU PhysX publishes simulated particles in its last solver frame. Verify
+        # that they reached the saved world locations before changing USD frames.
+        mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
+        points = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float32)
+        current_frame = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
+        saved = self._saved_mesh_world
+        expected_world = self._authored_points @ saved[:3, :3] + saved[3, :3]
+        expected = (expected_world - current_frame[3, :3]) @ np.linalg.inv(current_frame[:3, :3])
+        # The published local coordinates use float32 (parked slots can exceed
+        # 1000 metres). Account for rounding the native reference frame and points.
+        magnitude = np.maximum(1., np.maximum(np.abs(points), np.abs(expected)))
+        precision = 2 * np.spacing(magnitude.astype(np.float32)) + 1e-5
+        err = np.abs(points - expected)
+        if points.shape != expected.shape or not np.all(err <= precision):
+            raise RuntimeError(f"PhysX cloth particles failed to reach saved world pose for {self.mesh_prim_path}: "
+                               f"max_local_error={np.max(err)}, max_native_precision={np.max(precision)}")
+        velocities = np.asarray(mesh.GetVelocitiesAttr().Get())
+        if velocities.shape != points.shape or not np.allclose(velocities, 0., atol=1e-5, rtol=0):
+            raise RuntimeError(f"PhysX cloth velocity failed to reset for {self.mesh_prim_path}")
+        self._set_saved_frame()
+        self._write_rest_points(mesh)
 
     def sample_mesh_vertices(self):
         """Return mesh points in world and local space."""

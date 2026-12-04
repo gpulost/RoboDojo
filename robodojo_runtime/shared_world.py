@@ -422,6 +422,9 @@ def _publish_reset_transforms(env, lanes):
         # The articulation update leaves a restored bottle's USD xform at
         # the parking location. Publish the active rigid bodies for this reset.
         _publish_selected_rigid_to_usd(env, lanes)
+        bindings = getattr(getattr(env, "scene_manager", None), "shared_layouts", None)
+        if bindings is not None:
+            bindings.publish_garment_frames(lanes)
 
 
 def _publish_selected_rigid_to_usd(env, lanes):
