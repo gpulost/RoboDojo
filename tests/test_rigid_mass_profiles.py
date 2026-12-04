@@ -23,8 +23,8 @@ def inputs(tmp_path, monkeypatch):
             "candidate": {"authored": explicit}, "restored": {"physical": source.copy(), "authored": explicit,
                    "overrides": applied, "angular_velocity": [.1, .2, .3]}}
     spec = {"mass_kg": .125, "scale": [1, 1, 1], "instanceable": True}
-    receipt = {"identity": {**VERSIONS, "source_sha256": profiles._digest(original),
-                "derived_sha256": profiles._digest(derived), "instance_specs": [spec]},
+    receipt = {"identity": {**VERSIONS, "source_sha256": profiles._digest(original)[0],
+                "derived_sha256": profiles._digest(derived)[0], "instance_specs": [spec]},
                "mode": "verify", "before_attach_tick": 0, "first_readback_tick": 2, "end_tick": 14, "cases": [case]}
     target = tmp_path / "check.json"
     target.write_text(json.dumps(receipt))
@@ -38,7 +38,7 @@ def test_configured_alias_preserves_authored_and_unrelated_bodies(inputs, monkey
     link.symlink_to(root / "derived.usdz")
     registry = profiles.RigidMassProfiles(root, config)
     authored = receipt["cases"][0]["source"]["authored"]
-    monkeypatch.setattr(profiles, "_body_identity", lambda unused: (np.ones(3), True, authored))
+    monkeypatch.setattr(profiles, "_body_identity", lambda *unused: (np.ones(3), True, authored))
     writes = []
     monkeypatch.setattr(profiles, "_write", lambda prim, values: writes.append(values))
     body = SimpleNamespace(usd_path=str(link), mass=.125, usd_prim_path="/World/Body",
@@ -81,7 +81,7 @@ def test_rejects_bad_version_hash_or_measurement(inputs, change, match):
 def test_requires_exact_calibrated_instance(inputs, monkeypatch, scale, mass, instanced, authored):
     root, _, config = inputs
     registry = profiles.RigidMassProfiles(root, config)
-    monkeypatch.setattr(profiles, "_body_identity", lambda unused: (np.array(scale), instanced, authored))
+    monkeypatch.setattr(profiles, "_body_identity", lambda *unused: (np.array(scale), instanced, authored))
     monkeypatch.setattr(profiles, "_write", lambda *args: pytest.fail("Unexpected write"))
     body = SimpleNamespace(usd_path="derived.usdz", mass=mass, usd_prim_path="/Body",
                            stage=SimpleNamespace(GetPrimAtPath=lambda unused: object()))
@@ -104,8 +104,25 @@ def test_duplicate_effective_case_cannot_apply(inputs, monkeypatch):
     receipt["identity"]["instance_specs"] *= 2
     (root / "check.json").write_text(json.dumps(receipt))
     registry = profiles.RigidMassProfiles(root, config)
-    monkeypatch.setattr(profiles, "_body_identity", lambda unused: (np.ones(3), True, receipt["cases"][0]["source"]["authored"]))
+    monkeypatch.setattr(profiles, "_body_identity", lambda *unused: (np.ones(3), True, receipt["cases"][0]["source"]["authored"]))
     body = SimpleNamespace(usd_path="derived.usdz", mass=.125, usd_prim_path="/World/Body",
                            stage=SimpleNamespace(GetPrimAtPath=lambda unused: object()))
     with pytest.raises(ValueError, match="No unique verified"):
+        registry.apply(body)
+
+
+def test_replacement_or_retarget_never_skips_a_configured_body(inputs):
+    root, _, config = inputs
+    alias = root / "staged.usdz"
+    alias.symlink_to(root / "derived.usdz")
+    registry = profiles.RigidMassProfiles(root, {alias.name: config["derived.usdz"]})
+    body = SimpleNamespace(usd_path=str(alias))
+    alias.unlink()
+    alias.symlink_to(root / "official.usdz")
+    with pytest.raises(ValueError, match="redirected"):
+        registry.apply(body)
+    alias.unlink()
+    alias.symlink_to(root / "derived.usdz")
+    (root / "derived.usdz").write_bytes(b"different")
+    with pytest.raises(ValueError, match="SHA256 changed"):
         registry.apply(body)

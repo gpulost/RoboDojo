@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from hashlib import sha256
 import json
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -11,12 +12,19 @@ logger = logging.getLogger(__name__)
 _FIELDS = {"centerOfMass": 3, "principalAxes": 4, "diagonalInertia": 3}
 
 
+def _stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _digest(path):
     digest = sha256()
     with path.open("rb") as source:
+        initial = _stamp(os.fstat(source.fileno()))
         for block in iter(lambda: source.read(1 << 20), b""):
             digest.update(block)
-    return digest.hexdigest()
+        if _stamp(os.fstat(source.fileno())) != initial or _stamp(path.stat()) != initial:
+            raise ValueError(f"Rigid asset changed while verifying {path}")
+    return digest.hexdigest(), initial
 
 
 def _versions():
@@ -82,25 +90,37 @@ def _verify_receipt(path, source, derived, versions):
         raise ValueError(f"Kit, PhysX or OpenUSD version mismatch for {path}")
     if source == derived or identity["source_sha256"] == identity["derived_sha256"]:
         raise ValueError("A rigid mass profile requires distinct source and derived packages")
-    if _digest(source) != identity["source_sha256"] or _digest(derived) != identity["derived_sha256"]:
+    source_digest, source_stamp = _digest(source)
+    derived_digest, derived_stamp = _digest(derived)
+    if source_digest != identity["source_sha256"] or derived_digest != identity["derived_sha256"]:
         raise ValueError(f"Original or derived rigid asset SHA256 mismatch for {path}")
     specs, cases = identity["instance_specs"], receipt["cases"]
     if not isinstance(specs, list) or not isinstance(cases, list) or len(cases) != len(specs) or not cases:
         raise ValueError("Rigid mass profile has no matching measurement cases")
-    return [_validate_case(spec, case) for spec, case in zip(specs, cases)]
+    cases = [_validate_case(spec, case) for spec, case in zip(specs, cases)]
+    return cases, {source: (source_digest, source_stamp), derived: (derived_digest, derived_stamp)}
 
 
-def _body_identity(prim):
+def _body_identity(prim, derived):
     import omni.timeline
     from omni.physx import get_physx_simulation_interface
-    from pxr import UsdGeom, UsdPhysics, UsdUtils
+    from pxr import Ar, UsdGeom, UsdPhysics, UsdUtils
 
     stage = prim.GetStage()
     stage_id = UsdUtils.StageCache.Get().GetId(stage).ToLongInt()
-    if not omni.timeline.get_timeline_interface().is_stopped() or get_physx_simulation_interface().get_attached_stage() == stage_id:
+    if stage_id <= 0 or not omni.timeline.get_timeline_interface().is_stopped() or get_physx_simulation_interface().get_attached_stage() == stage_id:
         raise ValueError("Rigid mass calibration must run before the stage attaches to PhysX")
     if not prim.HasAPI(UsdPhysics.RigidBodyAPI) or UsdGeom.GetStageMetersPerUnit(stage) != 1 or UsdPhysics.GetStageKilogramsPerUnit(stage) != 1:
         raise ValueError("Rigid mass calibration requires a metre/kilogram rigid body")
+    # Verify what the live stage composed as well as the loader's file argument.
+    # Packaged specs can identify either the package or an inner root layer.
+    for spec in prim.GetPrimStack():
+        if spec.path.IsRootPrimPath() and spec.layer.realPath:
+            outer, _ = Ar.SplitPackageRelativePathOuter(spec.layer.realPath)
+            if Path(outer).resolve() == derived:
+                break
+    else:
+        raise ValueError(f"Rigid body {prim.GetPath()} did not compose the verified derived root layer {derived}")
     matrix = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(prim))[:3, :3]
     scale = np.linalg.norm(matrix, axis=1)
     if not np.isfinite(scale).all() or (scale <= 0).any():
@@ -144,7 +164,7 @@ class RigidMassProfiles:
             raise ValueError("rigid_mass_profiles must map derived asset paths to source and receipt paths")
         self._root = Path(asset_root)
         self._cases = {}
-        self._paths = {}
+        self._configured_paths = {}
         if not options:
             return
         versions = _versions()
@@ -156,26 +176,35 @@ class RigidMassProfiles:
             derived, source, receipt = ((self._root / p).resolve(strict=True) for p in (asset, entry["source"], entry["receipt"]))
             if derived in self._cases:
                 raise ValueError(f"Duplicate rigid mass profile for {derived}")
+            self._configured_paths[Path(os.path.abspath(self._root / asset))] = derived
             self._cases[derived] = _verify_receipt(receipt, source, derived, versions)
             logger.info("Verified rigid mass calibration for %s from %s", derived, receipt)
 
     def apply(self, body):
         if not body.usd_path:
             return
-        # The static scene catalog reuses these paths across all pool lanes.
-        key = str(body.usd_path)
-        if key not in self._paths:
-            self._paths[key] = self._cases.get((self._root / key).resolve())
-        candidates = self._paths[key]
-        if candidates is None:
+        logical = Path(os.path.abspath(self._root / body.usd_path))
+        derived = logical.resolve()
+        expected = self._configured_paths.get(logical)
+        if expected is not None and derived != expected:
+            raise ValueError(f"Configured rigid asset was redirected after verification: {logical}")
+        profile = self._cases.get(derived)
+        if profile is None:
             return
+        candidates, fingerprints = profile
+        for path, (digest, stamp) in fingerprints.items():
+            if _stamp(path.stat()) != stamp:
+                current_digest, current_stamp = _digest(path)
+                if current_digest != digest:
+                    raise ValueError(f"Rigid asset SHA256 changed after verification: {path}")
+                fingerprints[path] = (digest, current_stamp)
         prim = body.stage.GetPrimAtPath(body.usd_prim_path)
-        scale, instanceable, authored = _body_identity(prim)
+        scale, instanceable, authored = _body_identity(prim, derived)
         mass = float(np.float32(body.mass))
         matches = [corrections for dims, kg, native, original, corrections in candidates
                    if kg == mass and native == instanceable and original == authored
                    and np.allclose(scale, dims, rtol=1e-7, atol=1e-7)]
         if len(matches) != 1:
-            raise ValueError(f"No unique verified rigid mass profile for {key}, mass={mass}, scale={scale.tolist()}, instanceable={instanceable}")
+            raise ValueError(f"No unique verified rigid mass profile for {logical}, mass={mass}, scale={scale.tolist()}, instanceable={instanceable}")
         if matches[0]:
             _write(prim, matches[0])
