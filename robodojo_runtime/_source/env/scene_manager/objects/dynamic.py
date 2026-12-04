@@ -11,7 +11,7 @@ import omni.usd
 from pxr import Gf, Usd, UsdGeom
 import torch
 
-from env.scene_manager.dynamic_bodies import DynamicChildBody
+from env.scene_manager.dynamic_bodies import DynamicChildBody, ensure_graph_nodes
 from env.scene_manager.layout_manager import LayoutManager
 
 
@@ -76,6 +76,8 @@ class DynamicObject(_SinglePrimWrapper):
             reset_xform_properties=True,
         )
         super().__init__(view=self._xform_prim_view)
+        if pooled:
+            ensure_graph_nodes(prim)
         self.child_bodies = DynamicChildBody.capture(prim) if pooled else []
 
     def initialize(self):

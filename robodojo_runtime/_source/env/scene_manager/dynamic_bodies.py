@@ -5,6 +5,30 @@ from pxr import Usd, UsdGeom, UsdPhysics
 import torch
 
 
+def ensure_graph_nodes(root):
+    """Load the installed Kit providers required by this composed asset before play."""
+    node_types = {prim.GetAttribute("node:type").Get() for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies())
+                  if prim.GetTypeName() == "OmniGraphNode"}
+    if not node_types:
+        return
+    import omni.graph.core as og
+    import omni.kit.app
+
+    present = set(og.get_registered_nodes())
+    missing = node_types - present
+    if not missing:
+        return
+    manager = omni.kit.app.get_app().get_extension_manager()
+    installed = {ext["name"] for ext in manager.get_extensions()}
+    for node_type in sorted(missing):
+        providers = [name for name in installed if node_type.startswith(name + ".")]
+        if providers:
+            manager.set_extension_enabled_immediate(max(providers, key=len), True)
+        # Kit reports a type version even for an unavailable node implementation.
+        if node_type not in og.get_registered_nodes():
+            raise RuntimeError(f"OmniGraph implementation {node_type!r} unavailable for {root.GetPath()}")
+
+
 class DynamicChildBody:
     def __init__(self, root, prim, cache):
         self.root = root

@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -39,15 +40,20 @@ class RigidView:
             self.target = None
 
 
-def test_dynamic_child_bodies_restore_selected_composed_layout():
+@pytest.fixture
+def dynamic_module():
     pytest.importorskip("pxr.UsdPhysics")
-    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
-
     source = Path(__file__).resolve().parents[1] / "robodojo_runtime/_source/env/scene_manager/dynamic_bodies.py"
     spec = importlib.util.spec_from_file_location("dynamic_bodies", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
 
+
+def test_dynamic_child_bodies_restore_selected_composed_layout(dynamic_module):
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+    module = dynamic_module
     asset = Usd.Stage.CreateInMemory()
     UsdGeom.Xform.Define(asset, "/Asset")
     branch = UsdGeom.Xform.Define(asset, "/Asset/Mount")
@@ -117,3 +123,37 @@ def test_dynamic_child_bodies_restore_selected_composed_layout():
     assert list(usd_offset.Get()) == [0, 1, 0]
     assert list(surface.Get()) == pytest.approx([-.1, 0, 0])
     assert belt.read()["kinematic"] and not cube.read()["kinematic"]
+
+
+def test_graph_providers_register_actual_node_implementations(dynamic_module, monkeypatch):
+    from pxr import Sdf, Usd
+
+    stage = Usd.Stage.CreateInMemory()
+    root = stage.DefinePrim("/Asset", "Xform")
+    node = stage.DefinePrim("/Asset/Graph/Node", "OmniGraphNode")
+    typ = node.CreateAttribute("node:type", Sdf.ValueTypeNames.Token)
+    typ.Set("test.actual.provider.Node")
+    registered, loaded = set(), []
+    installed = ["test", "test.actual", "test.actual.provider"]
+
+    def enable(provider, value):
+        loaded.append(provider)
+        registered.add(provider + ".Node")
+
+    modules = {}
+    for name in ("omni", "omni.graph", "omni.graph.core", "omni.kit", "omni.kit.app"):
+        mod = modules[name] = ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, mod)
+        parent, _, attr = name.rpartition(".")
+        if parent:
+            setattr(modules[parent], attr, mod)
+    modules["omni.graph.core"].get_registered_nodes = lambda: list(registered)
+    manager = SimpleNamespace(get_extensions=lambda: [{"name": p} for p in installed],
+                              set_extension_enabled_immediate=enable)
+    modules["omni.kit.app"].get_app = lambda: SimpleNamespace(get_extension_manager=lambda: manager)
+    dynamic_module.ensure_graph_nodes(root)
+    dynamic_module.ensure_graph_nodes(root)
+    assert loaded == ["test.actual.provider"]
+    typ.Set("test.actual.provider.DoesNotExist")
+    with pytest.raises(RuntimeError, match="DoesNotExist.*unavailable"):
+        dynamic_module.ensure_graph_nodes(root)
