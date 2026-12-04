@@ -147,6 +147,25 @@ def test_stalled_sdk_loop_honors_deadline_and_restores_settings(world, tmp_path)
     assert "read" not in world.events
 
 
+def test_late_asset_ready_cannot_begin_a_frame(world, tmp_path, monkeypatch):
+    original = world.env.render
+    monotonic = [10.]
+    monkeypatch.setattr(zero_delay, "time", SimpleNamespace(monotonic=lambda: monotonic[0]))
+
+    def late():
+        original()
+        monotonic[0] = 12.
+
+    world.env.render = late
+    world.env.sim.sim.forward = lambda: pytest.fail("Late assets began a render")
+    with pytest.raises(TimeoutError, match="cold stage assets or textures"):
+        zero_delay.capture_once(world.env, [1, 3], cold=True, deadline=11.,
+                                directory=tmp_path, observe_products=world.observe)
+    assert world.events == ["warmup"]
+    assert world.settings["/app/player/playSimulations"] is True
+    assert not list(tmp_path.glob("zero-delay-*.jsonl"))
+
+
 def test_zero_delay_configuration_preserves_other_modes():
     assert not zero_delay.enabled({})
     assert zero_delay.enabled({"shared_world_capture_mode": "zero_delay", "shared_world": True})

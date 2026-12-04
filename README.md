@@ -237,6 +237,14 @@ the parent RPC timeout remains the final bound and aborts the worker. Retry and
 recovery logs include the lane, frame, attempt and effective budget. This option
 does not change the candidate scene's separate camera-readiness budget.
 
+For `shared_world_capture_mode=zero_delay`, the World sends its first capture's
+absolute camera deadline to the owning process. The owner enforces that budget
+through cold asset readiness, synchronized rendering and RGB readback, including
+when Kit blocks inside a native call. On expiry the owner aborts the RPC, reaps
+the World process tree and raises `TimeoutError`. Process teardown can use the
+termination and reaping grace periods described above. Work elsewhere in the
+same RPC uses the ordinary RPC deadline.
+
 `VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
 Close during an active call cancels the call and reaps the worker tree.
 Close can be called again after cleanup. The isolated-slot path uses its

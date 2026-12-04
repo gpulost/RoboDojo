@@ -95,6 +95,60 @@ def test_shared_worker_transmits_real_monotonic_rpc_deadline():
         worker.close(False)
 
 
+def _cold_capture_worker(channel, config, n_envs):
+    class RenderWorld(_CpuWorld):
+        def get_obs(self):
+            if not config["stall"]:
+                time.sleep(.3)
+            self._cold_tiled_capture_pending = True
+            self._capture([0])
+            time.sleep(.3)
+            return [0]
+
+        def _store_capture(self, lanes, raw, pending):
+            (self.directory / "stored-observation").touch()
+
+    def render(*args, **kwargs):
+        assert kwargs["cold"]
+        (Path(config["test_directory"]) / "native-render-entered").touch()
+        if config["stall"]:
+            # PyDLL retains the GIL for the entire native call. Python signal
+            # handlers and watchdog threads inside this process cannot rescue it.
+            ctypes.PyDLL(None).poll(None, 0, 10000)
+        return {}
+
+    shared_world.zero_delay.capture_once = render
+    shared_world.SharedWorld = RenderWorld
+    _WORKER(channel, config, n_envs)
+
+
+@pytest.mark.parametrize("stall", [True, False])
+def test_owner_enforces_only_the_cold_capture_budget(tmp_path, stall):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    config = _config(tmp_path, stall=stall, shared_world_capture_mode="zero_delay",
+                     shared_world_camera_timeout_s=.2, timeouts={"call": 9, "startup": 8})
+    worker = SharedWorker(_cold_capture_worker, config, 1)
+    try:
+        if stall:
+            started = time.monotonic()
+            with pytest.raises(TimeoutError, match="cold zero_delay camera capture"):
+                worker.call("get_obs")
+            assert time.monotonic() - started < 4
+            _assert_reaped(_read_process(tmp_path / "live.pid"))
+            _assert_reaped(_read_process(tmp_path / "supervisor.pid"))
+            assert not (tmp_path / "stored-observation").exists()
+            with pytest.raises(RuntimeError, match="closed"):
+                worker.call("get_obs")
+        else:
+            # Non-camera work before and after the capture exceeds the camera budget.
+            assert worker.call("get_obs") == [0]
+            assert (tmp_path / "stored-observation").is_file()
+        assert (tmp_path / "native-render-entered").is_file()
+    finally:
+        worker.close(False)
+
+
 def _death_test_candidate(channel):
     # A native-library descendant that does not register a guard models the
     # boundary of PR_SET_PDEATHSIG; it must not be mistaken for a protected tree.

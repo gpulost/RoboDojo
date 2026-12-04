@@ -104,9 +104,12 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
         if cold:
             # Match IsaacLab's asset/texture readiness query, without issuing RGB captures.
             with phase("camera.cold_asset_wait"):
-                while is_stage_loading() or SimulationManager.assets_loading():
+                while True:
+                    pending = is_stage_loading() or SimulationManager.assets_loading()
                     if time.monotonic() >= deadline:
                         raise TimeoutError("zero_delay cold stage assets or textures did not become ready")
+                    if not pending:
+                        break
                     env.render()
                     # SimulationContext.render() restores playSimulations=True after its Kit update.
                     settings.set_bool(key, False)

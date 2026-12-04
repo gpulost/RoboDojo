@@ -26,7 +26,7 @@ import struct
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.util import Finalize
@@ -37,7 +37,12 @@ _TERMINATE_GRACE = 2
 _KILL_GRACE = 3
 _SUPERVISOR_GRACE = _TERMINATE_GRACE + _KILL_GRACE + 2
 _FRAME_SIZE = struct.Struct("!Q")
+_COLD_CAPTURE_DEADLINE = "cold_capture_deadline"
 logger = logging.getLogger(__name__)
+
+
+class _ColdCaptureTimeout(TimeoutError):
+    """The resident worker did not finish its first zero-delay capture on time."""
 
 
 def camera_timeout(config):
@@ -130,6 +135,15 @@ class FramedSocket:
         payload = bytearray(size)
         self._read(memoryview(payload), deadline)
         return ForkingPickler.loads(payload)
+
+    @contextmanager
+    def watch_cold_capture(self, deadline):
+        """Let the owning process enforce the deadline even inside a blocked Kit call."""
+        self.send((_COLD_CAPTURE_DEADLINE, deadline), deadline)
+        try:
+            yield
+        finally:
+            self.send((_COLD_CAPTURE_DEADLINE, None), deadline)
 
     def close(self):
         self.socket.close()
@@ -393,7 +407,19 @@ class SharedWorker:
     def _request(self, method, args, deadline):
         request = (method, args, deadline) if self._pass_deadline else (method, args)
         self._rpc.send(request, deadline)
-        return self._rpc.recv(deadline)
+        reply = self._rpc.recv(deadline)
+        while reply[0] == _COLD_CAPTURE_DEADLINE:
+            capture_deadline = min(deadline, reply[1])
+            try:
+                ended = self._rpc.recv(capture_deadline)
+            except TimeoutError as error:
+                raise _ColdCaptureTimeout(
+                    f"RoboDojo cold zero_delay camera capture exceeded its deadline during {method}"
+                ) from error
+            if ended != (_COLD_CAPTURE_DEADLINE, None):
+                raise RuntimeError("Missing end of RoboDojo cold camera capture")
+            reply = self._rpc.recv(deadline)
+        return reply
 
     def call(self, method, *args):
         with self._state:
@@ -413,6 +439,8 @@ class SharedWorker:
                 self._abort(error)
             if closing:
                 raise RuntimeError("RoboDojo shared world was closed during the call") from error
+            if isinstance(error, _ColdCaptureTimeout):
+                raise
             if isinstance(error, TimeoutError):
                 detail = (f" (RPC budget {self._timeouts['reset' if method == 'reset' else 'call']}s; "
                           f"per-frame camera budget {self._camera_timeout}s)") if self._pass_deadline else ""

@@ -610,6 +610,8 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
 
             verify_exec_allocator("world")
             native = SharedWorld(task_config, n_envs, fast_shutdown=True)
+            if task_config.get("shared_world_capture_mode") == "zero_delay":
+                native._watch_cold_capture = connection.watch_cold_capture
         connection.send((True, None))
         while True:
             request = connection.recv()

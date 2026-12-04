@@ -3,7 +3,7 @@
 from .perf_trace import phase, traced, record_process_memory
 from . import zero_delay
 from .layout_pool import SavedLayoutPool
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from copy import deepcopy
 import hashlib
@@ -941,7 +941,6 @@ class SharedWorld(NativeEnv):
     def _capture(self, lanes):
         if not lanes:
             return
-        from env.camera_manager.capture.camera_view import CameraNotReady
 
         env = self.env
         # A nonempty buffer does not guarantee that cold RTX materials have
@@ -955,12 +954,16 @@ class SharedWorld(NativeEnv):
             deadline = time.monotonic() + camera_timeout(config)
             if getattr(self, "_rpc_deadline", None) is not None:
                 deadline = min(deadline, self._rpc_deadline - 1.0)
-            raw = zero_delay.capture_once(
-                env, lanes, cold=self._cold_tiled_capture_pending, deadline=deadline,
-                directory=config.get("save_dir", "."), observe_products=_observe_product_frames,
-            )
+            guard = getattr(self, "_watch_cold_capture", nullcontext) if self._cold_tiled_capture_pending else nullcontext
+            with guard(deadline):
+                raw = zero_delay.capture_once(
+                    env, lanes, cold=self._cold_tiled_capture_pending, deadline=deadline,
+                    directory=config.get("save_dir", "."), observe_products=_observe_product_frames,
+                )
             self._store_capture(lanes, raw, pending)
             return
+        from env.camera_manager.capture.camera_view import CameraNotReady
+
         warm = bool(pending)
         warm_extra = _warm_reset_extra_captures(config) if warm else 0
         extra = max(_step_extra_captures(config), warm_extra)
