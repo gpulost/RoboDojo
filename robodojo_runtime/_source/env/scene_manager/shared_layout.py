@@ -154,30 +154,36 @@ class SharedLayoutBindings:
                     transform = obj.point_instancer.GetLocalTransformation()
                     pos = transform.ExtractTranslation()
                     expected_pos = obj.init_pos
-                    checks.extend(((obj.get_particle_positions()[0], obj.init_particle_positions),
-                                   (obj.point_instancer.GetVelocitiesAttr().Get(), obj.init_particle_velocities)))
+                    checks.extend((("particle_positions", obj.get_particle_positions()[0], obj.init_particle_positions),
+                                   ("particle_velocities", obj.point_instancer.GetVelocitiesAttr().Get(), obj.init_particle_velocities)))
                 else:
                     if kind == "Garment":
                         pos, rot = obj.get_world_pose()
                         expected_pos = np.asarray(obj.init_pos) + obj.env_origin
                         expected_rot = obj.init_ori
                         mesh = UsdGeom.Mesh.Get(obj.stage, obj.mesh_prim_path)
-                        checks.append((mesh.GetPointsAttr().Get(), obj.initial_points_positions))
+                        checks.append(("mesh_points", mesh.GetPointsAttr().Get(), obj.initial_points_positions))
                     else:
                         pos, rot = obj.get_local_pose()
                         expected_pos, expected_rot = obj.default_pos, obj.default_ori
                     quat = self._array(rot)
                     target = np.array(expected_rot, dtype=float)
                     target /= np.linalg.norm(target)
-                    checks.append((quat, target if np.dot(quat, target) >= 0 else -target))
+                    checks.append(("orientation", quat, target if np.dot(quat, target) >= 0 else -target))
                     if kind == "Articulation":
                         velocities = self._array(obj.get_joint_velocities())
-                        checks.extend(((obj.get_joint_positions(), obj.initial_joint_positions),
-                                       (velocities, np.zeros_like(velocities))))
-                checks.append((pos, expected_pos))
-                for actual, expected in checks:
-                    if not np.allclose(self._array(actual), self._array(expected), atol=1e-5, rtol=0):
-                        raise RuntimeError(f"Saved {kind} state diverged in lane {lane}: {name}")
+                        checks.extend((("joint_positions", obj.get_joint_positions(), obj.initial_joint_positions),
+                                       ("joint_velocities", velocities, np.zeros_like(velocities))))
+                checks.append(("position", pos, expected_pos))
+                for field, actual, expected in checks:
+                    actual = self._array(actual)
+                    expected = self._array(expected)
+                    if actual.shape != expected.shape or not np.allclose(actual, expected, atol=1e-5, rtol=0):
+                        raise RuntimeError(
+                            f"Saved {kind} {field} diverged in lane {lane}: {name}; "
+                            f"actual{actual.shape}={np.array2string(actual, precision=9, threshold=8)}, "
+                            f"expected{expected.shape}={np.array2string(expected, precision=9, threshold=8)}"
+                        )
 
     def snapshot(self, lane):
         """Read non-rigid peer state for the first live partial reset audit."""
@@ -248,13 +254,17 @@ class SharedLayoutBindings:
                         obj.activate_for_reset()
                 else:
                     obj.instance_config = record
+                    # USD xform setters may preserve rounded source values (e.g. 0.707).
+                    # Supply a unit quaternion to every backend that writes a saved rotation.
+                    orientation = np.asarray(record["default_ori"], dtype=np.float64)
+                    unit_orientation = (orientation / np.linalg.norm(orientation)).tolist()
                     if kind in ("Garment", "Fluid"):
                         obj.init_pos = record["default_pos"]
-                        obj.init_ori = record["default_ori"]
+                        obj.init_ori = unit_orientation
                         obj.set_particle_simulation(True)
                     else:
                         obj.default_pos = record["default_pos"]
-                        obj.default_ori = record["default_ori"]
+                        obj.default_ori = unit_orientation
                     if record.get("visual", {}).get("visible", True):
                         UsdGeom.Imageable(obj.stage.GetPrimAtPath(obj.usd_prim_path)).MakeVisible()
             self.active[lane] = set(selected)

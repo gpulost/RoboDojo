@@ -456,3 +456,32 @@ def test_native_placement_skips_only_requested_lanes_and_settle(scene):
     scene.sim.sim_step = lambda **kw: pytest.fail("A selective reset stepped physics")
     scene.apply_saved_poses([2], settle=False)
     assert calls == [(2, "table"), (2, "joint", False), (2, "garment"), (2, "fluid", True)]
+
+
+def test_geometry_rebind_writes_unit_quaternion_and_checks_readback(scene):
+    from env.scene_manager.shared_layout import SharedLayoutBindings
+    from robodojo_runtime.layout_pool import SavedLayoutPool, iter_slots
+
+    record = {
+        "category_idx": 0, "label": "stand", "default_pos": [0., -0.47, 0.765],
+        "default_ori": [0.707, -0.707, 0., 0.], "scale": [1., 1., 1.],
+        "physics": {"type": "geometry"}, "visual": {"visible": False},
+    }
+    layout = {"Geometry": {"stand": [record]}}
+    bindings = SharedLayoutBindings(scene, SavedLayoutPool([layout]))
+    slot, _ = next(iter_slots(layout))
+    stand = SimpleNamespace()
+    bindings.objects[0][slot] = (("/stand0", "stand0"), stand, 0)
+    scene.update_env_seeds([4, 3, 2, 1])
+    scene.layout_manager.load_saved_layout = lambda *args, **kwargs: deepcopy(layout)
+    scene.apply_saved_poses = lambda lanes, settle: setattr(stand, "pose", (stand.default_pos, stand.default_ori))
+    stand.get_local_pose = lambda: stand.pose
+
+    bindings.reload([0], [layout])
+    np.testing.assert_allclose(stand.pose[1], [2**-.5, -2**-.5, 0., 0.], atol=1e-7)
+    assert record["default_ori"] == [0.707, -0.707, 0., 0.]
+    bindings.verify_saved_poses([0])
+    # The backend reconstructed the remaining component from the rounded scalar.
+    stand.pose = (stand.pose[0], [-0.707, np.sqrt(1. - 0.707**2), 0., 0.])
+    with pytest.raises(RuntimeError, match=r"Geometry orientation diverged.*stand0.*actual.*expected"):
+        bindings.verify_saved_poses([0])
