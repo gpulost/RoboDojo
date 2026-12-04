@@ -12,6 +12,8 @@ from omegaconf import DictConfig
 from pxr import PhysxSchema, Usd, UsdGeom, UsdShade, Vt
 import torch
 
+from robodojo_runtime.cloth_state import verify_particle_placement
+
 from robodojo_runtime.mdl_material import bind_verified_material, referenced_material_prim
 
 
@@ -298,17 +300,8 @@ class GarmentObject(SingleClothPrim):
         mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
         points = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float32)
         current_frame = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
-        saved = self._saved_mesh_world
-        expected_world = self._authored_points @ saved[:3, :3] + saved[3, :3]
-        expected = (expected_world - current_frame[3, :3]) @ np.linalg.inv(current_frame[:3, :3])
-        # The published local coordinates use float32 (parked slots can exceed
-        # 1000 metres). Account for rounding the native reference frame and points.
-        magnitude = np.maximum(1., np.maximum(np.abs(points), np.abs(expected)))
-        precision = 2 * np.spacing(magnitude.astype(np.float32)) + 1e-5
-        err = np.abs(points - expected)
-        if points.shape != expected.shape or not np.all(err <= precision):
-            raise RuntimeError(f"PhysX cloth particles failed to reach saved world pose for {self.mesh_prim_path}: "
-                               f"max_local_error={np.max(err)}, max_native_precision={np.max(precision)}")
+        verify_particle_placement(self.mesh_prim_path, self._authored_points, self._saved_mesh_world,
+                                  points, current_frame)
         velocities = np.asarray(mesh.GetVelocitiesAttr().Get())
         if velocities.shape != points.shape or not np.allclose(velocities, 0., atol=1e-5, rtol=0):
             raise RuntimeError(f"PhysX cloth velocity failed to reset for {self.mesh_prim_path}")
