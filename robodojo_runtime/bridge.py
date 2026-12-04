@@ -342,6 +342,7 @@ class NativeEnv:
         self._closed = False
         self.env = None
         self.app = None
+        self._mdl_cache_aliases = None
         self.task_config = task_config
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         if len(self.action_dims) != 4 or any(
@@ -397,6 +398,8 @@ class NativeEnv:
             args.kit_args += zero_delay.KIT_ARGS
         self.app = prestarted_app if prestarted_app is not None else AppLauncher(args).app
         try:
+            from robodojo_runtime.isaac_mdl_cache import install_mdl_cache
+            self._mdl_cache_aliases = install_mdl_cache()
             if sync_capture:
                 import omni.replicator.core as rep
                 self._zero_delay_settings = zero_delay.verify_kit_settings()
@@ -553,10 +556,14 @@ class NativeEnv:
                         if scene is not None:
                             scene.close()
                 finally:
-                    if shared:
-                        self.app.close(wait_for_replicator=False)
-                    else:
-                        self.app.close()
+                    try:
+                        if getattr(self, "_mdl_cache_aliases", None) is not None:
+                            self._mdl_cache_aliases.close()
+                    finally:
+                        if shared:
+                            self.app.close(wait_for_replicator=False)
+                        else:
+                            self.app.close()
             if clear_cache:
                 import gc
 
