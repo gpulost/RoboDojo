@@ -124,6 +124,9 @@ class SceneManager:
 
         for env_idx in range(self.num_envs):
             self._set_env_seed(env_idx)
+            if hasattr(self, "shared_layouts"):
+                # All wrapper types are created together, before the collision filters and physics play.
+                continue
             if self.device.type == "cuda":
                 # Create dynamic and articulation objects for CUDA
                 self.spawn_scene_objects(
@@ -147,6 +150,10 @@ class SceneManager:
         with phase("startup.spawn_pool_objects"):
             for lane in range(self.num_envs):
                 # CPU initialize deliberately defers rigid and geometry objects.
+                if hasattr(self, "shared_layouts"):
+                    self.spawn_scene_objects(lane)
+                    self.shared_layouts.spawn_fixtures(lane)
+                    continue
                 self.spawn_scene_objects(lane, exclude_types=["articulation"])
                 self.reload_ground(lane)
                 self.reload_room(lane)
@@ -398,7 +405,7 @@ class SceneManager:
             obj.initialize()
         self.pending_initialization.clear()
 
-    def apply_saved_poses(self, env_idx_list: List[int]):
+    def apply_saved_poses(self, env_idx_list: List[int], *, settle=True):
         """Restore all scene objects to their saved eval-layout poses.
 
         Tables are applied first so support surfaces are in place, then rigid,
@@ -410,8 +417,9 @@ class SceneManager:
             if self._tables[env_idx] is not None:
                 self._tables[env_idx].apply_saved_pose()
 
-        for _ in range(20):  # waiting for tables to settle down
-            self.sim.sim_step(render=False)
+        if settle:
+            for _ in range(20):
+                self.sim.sim_step(render=False)
 
         for env_idx in env_idx_list:
             for obj_dict in [
@@ -422,10 +430,16 @@ class SceneManager:
                 self._fluid_objects[env_idx],
             ]:
                 for obj in obj_dict.values():
-                    obj.apply_saved_pose()
+                    if not settle and isinstance(obj, ArticulationObject):
+                        obj.apply_saved_pose(update_app=False)
+                    elif not settle and isinstance(obj, FluidObject):
+                        obj.apply_saved_pose(restore_authored=True)
+                    else:
+                        obj.apply_saved_pose()
 
-        for _ in range(int(__import__('os').environ.get('ROBODOJO_PLACEMENT_SETTLE_STEPS', '20'))):
-            self.sim.sim_step(render=False)
+        if settle:
+            for _ in range(int(__import__('os').environ.get('ROBODOJO_PLACEMENT_SETTLE_STEPS', '20'))):
+                self.sim.sim_step(render=False)
 
     def reload_env_scene(self, env_id: int, object_types: List[str] = None):
         """Reload scene objects for the specified environment.
@@ -597,6 +611,19 @@ class SceneManager:
             self._background.inst_config = deepcopy(self.background_config)
             self._background.reset()
 
+    def create_saved_fixture(self, kind, config):
+        if kind == "Light":
+            return [Light(prim_path=row["prim_path"], light_type=row["types"], config=row)
+                    for row in config.values()]
+        if kind == "Room":
+            return Room(prim_path=config["prim_path"], usd_path=config["usd_path"], instance_config=config)
+        if kind == "Ground":
+            return Ground(prim_path=config["prim_path"], config=config, env_spacing=self.env_spacing)
+        if kind == "Table":
+            return Table(prim_path=config["prim_path"], mdl_file_path=config["mdl_path"],
+                         instance_config=config, mdl_name=config["mdl_name"])
+        raise ValueError(f"Unknown scene fixture {kind}")
+
     def reload_lights(self, env_id: int):
         """Reset lights for the specified environment.
 
@@ -614,11 +641,7 @@ class SceneManager:
         self.delete_fixture_prims(env_id, "Light")
 
         # Clear light references and recreate
-        self._lights[env_id].clear()
-        for light in light_cfg.values():
-            light_type = light["types"]
-            light_prim_path = light["prim_path"]
-            self._lights[env_id].append(Light(prim_path=light_prim_path, light_type=light_type, config=light))
+        self._lights[env_id] = self.create_saved_fixture("Light", light_cfg)
 
     def reload_ground(self, env_id: int):
         """Reset ground for the specified environment.
@@ -636,14 +659,7 @@ class SceneManager:
 
         self.delete_fixture_prims(env_id, "Ground")
 
-        self._grounds[env_id].clear()
-        self._grounds[env_id].append(
-            Ground(
-                prim_path=ground_cfg["prim_path"],
-                config=ground_cfg,
-                env_spacing=self.env_spacing,
-            )
-        )
+        self._grounds[env_id] = [self.create_saved_fixture("Ground", ground_cfg)]
 
     def reload_room(self, env_id: int):
         """Reset room for the specified environment.
@@ -660,11 +676,7 @@ class SceneManager:
 
         self.delete_fixture_prims(env_id, "Room")
 
-        self._rooms[env_id] = Room(
-            prim_path=room_cfg["prim_path"],
-            usd_path=room_cfg["usd_path"],
-            instance_config=room_cfg,
-        )
+        self._rooms[env_id] = self.create_saved_fixture("Room", room_cfg)
 
     def reload_table(self, env_id: int):
         """Reset table for the specified environment.
@@ -681,12 +693,7 @@ class SceneManager:
 
         self.delete_fixture_prims(env_id, "Table")
 
-        self._tables[env_id] = Table(
-            prim_path=table_cfg["prim_path"],
-            mdl_file_path=table_cfg["mdl_path"],
-            instance_config=table_cfg,
-            mdl_name=table_cfg["mdl_name"],
-        )
+        self._tables[env_id] = self.create_saved_fixture("Table", table_cfg)
 
     def delete_fixture_prims(self, env_id: int, types: str):
         env_root = self.env_roots[env_id]
@@ -775,6 +782,7 @@ class SceneManager:
             )
         elif obj_type == "garment":
             return GarmentObject(
+                pooled=hasattr(self, "shared_layouts"),
                 env_origin=self.sim.scene.env_origins[env_id],
                 **{k: v for k, v in base_args.items()},
             )

@@ -10,7 +10,7 @@ from isaacsim.core.utils.string import find_unique_string_name
 import numpy as np
 from omegaconf import DictConfig
 import omni.kit.commands
-from pxr import Usd, UsdGeom, UsdShade, Vt
+from pxr import PhysxSchema, Usd, UsdGeom, UsdShade, Vt
 import torch
 
 
@@ -31,6 +31,7 @@ class GarmentObject(SingleClothPrim):
         default_ori: tuple,
         scale: tuple,
         primitive_type: str = None,
+        pooled: bool = False,
     ):
         """
         Initialize the GarmentObject with position, orientation, and configuration.
@@ -96,6 +97,10 @@ class GarmentObject(SingleClothPrim):
             self.particle_system_path = f"/Particle_Attribute/{self.env_name}/particle_system"
         else:
             self.particle_system_path = f"/Particle_Attribute/{self.env_name}/garment_particle_system"
+
+        if pooled and not interaction_flag:
+            # Mutually exclusive garments may use different PBD materials and system parameters.
+            self.particle_system_path = f"/Particle_Attribute/{self.env_name}/{self.instance_name}/garment_particle_system"
 
         # Initialize or reuse particle system
         if is_prim_path_valid(self.particle_system_path):
@@ -176,6 +181,12 @@ class GarmentObject(SingleClothPrim):
 
         # Set initial pose
         self.set_world_pose(position=self.init_pos, orientation=self.init_ori)
+        if pooled and self._device == "cpu":
+            self._authored_points = np.array(
+                UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path).GetPointsAttr().Get(), dtype=np.float32
+            )
+            if self._authored_points.ndim != 2 or self._authored_points.shape[1:] != (3,) or not self._authored_points.size:
+                raise ValueError(f"Invalid rest points for garment {self.mesh_prim_path}")
 
     def _apply_color_material(self, color):
         """Creates or updates the PreviewSurface material with the specified color."""
@@ -227,7 +238,10 @@ class GarmentObject(SingleClothPrim):
         Initialize the object by capturing initial particle information
         and setting up initial state.
         """
-        self._get_initial_info()
+        if hasattr(self, "_authored_points"):
+            self.initial_points_positions = self._authored_points
+        else:
+            self._get_initial_info()
 
     def reset(self):
         """
@@ -257,8 +271,16 @@ class GarmentObject(SingleClothPrim):
                 except Exception as e:
                     print(f"Error setting world positions in reset for {self._prim_path}: {e}")
 
+    def set_particle_simulation(self, enabled):
+        api = PhysxSchema.PhysxParticleAPI(self.stage.GetPrimAtPath(self.mesh_prim_path))
+        api.CreateParticleEnabledAttr().Set(enabled)
+
     def apply_saved_pose(self):
         self.reset()
+        if hasattr(self, "_authored_points"):
+            mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
+            velocities = np.zeros_like(self.initial_points_positions, dtype=np.float32)
+            mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocities.reshape(-1, 3)))
         position = self.init_pos
         orientation = self.init_ori
         scale = self.init_scale

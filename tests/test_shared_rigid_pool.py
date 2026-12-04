@@ -1,5 +1,6 @@
 from copy import deepcopy
 import importlib.util
+import random
 from itertools import product
 from pathlib import Path
 import sys
@@ -390,3 +391,68 @@ def test_preplay_groups_cover_lane_shapes_and_reject_global_colliders(real_usd_m
         assert set(Usd.CollectionAPI.ComputeIncludedPaths(member, stage)) == {expected[lane]}
         for other_lane, other in enumerate(groups):
             assert table.IsCollisionEnabled(group.GetPath(), other.GetPath()) == (lane == other_lane)
+
+
+def test_direct_pool_resets_repeated_instances_without_stepping_or_mutating_peer(scene, monkeypatch):
+    from env.scene_manager.shared_layout import SharedLayoutBindings
+    from robodojo_runtime.layout_pool import SavedLayoutPool
+
+    first = bottle_layout([2, 2], 0)
+    second = bottle_layout([2, 5], 2)
+    second["Rigid"]["bottle"][0]["physics"]["mass"] = 0.4
+    catalog = SavedLayoutPool([first, second])
+    scene.shared_layouts = SharedLayoutBindings(scene, catalog)
+    scene.update_env_seeds([1, 2, 3, 4])
+    for lane in range(scene.num_envs):
+        manager = scene.layout_manager
+        manager.set_saved_layout(lane, catalog.cold_layout(first))
+        scene.config[f"env{lane}"] = manager.load_saved_layout(lane)
+        scene.spawn_scene_objects(lane)
+    scene.shared_layouts.initialize()
+    # The stub PhysX backend keeps world positions and velocities on each wrapper.
+    def apply(obj):
+        obj.set_world_pose(np.add(obj.env_origin, obj.default_pos), obj.default_ori)
+        obj._apply_default_velocities()
+    for pool in scene._shared_rigid_pool:
+        for obj in pool.values():
+            monkeypatch.setattr(obj, "apply_saved_pose", lambda obj=obj: apply(obj))
+    scene.shared_layouts.reload([0, 3], [first, first])
+    peer = {name: (obj, obj.position.copy()) for name, obj in scene._rigid_and_dynamic_objects[0].items()}
+    first_names = tuple(scene._rigid_and_dynamic_objects[3])
+    assert len(set(first_names)) == 2
+    assert scene._rigid_and_dynamic_objects[1] == {}
+    np_state, py_state = np.random.get_state(), random.getstate()
+    scene.shared_layouts.reload([3], [second])
+    assert random.getstate() == py_state
+    np.testing.assert_array_equal(np.random.get_state()[1], np_state[1])
+    assert np.random.get_state()[2:] == np_state[2:]
+    assert list(scene._rigid_and_dynamic_objects[0]) == list(peer)
+    for name, (obj, position) in peer.items():
+        assert scene._rigid_and_dynamic_objects[0][name] is obj
+        np.testing.assert_array_equal(obj.position, position)
+    assert not set(first_names).intersection(scene._rigid_and_dynamic_objects[3])
+    for obj in scene._rigid_and_dynamic_objects[3].values():
+        assert obj.simulation
+        np.testing.assert_allclose(obj.position, np.add(scene.env_origins[3], obj.default_pos))
+    scene.shared_layouts.reload([3], [first])
+    assert tuple(scene._rigid_and_dynamic_objects[3]) == first_names
+
+
+def test_native_placement_skips_only_requested_lanes_and_settle(scene):
+    from env.scene_manager.objects.articulation import ArticulationObject
+    from env.scene_manager.objects.fluid import FluidObject
+
+    calls = []
+    for lane in (0, 2):
+        scene._tables[lane] = SimpleNamespace(apply_saved_pose=lambda lane=lane: calls.append((lane, "table")))
+        articulation = ArticulationObject()
+        articulation.apply_saved_pose = lambda *, update_app, lane=lane: calls.append((lane, "joint", update_app))
+        scene._articulation_objects[lane]["joint"] = articulation
+        fluid = FluidObject()
+        fluid.apply_saved_pose = lambda *, restore_authored, lane=lane: calls.append((lane, "fluid", restore_authored))
+        scene._fluid_objects[lane]["particles"] = fluid
+        scene._garment_objects[lane]["shirt"] = SimpleNamespace(
+            apply_saved_pose=lambda lane=lane: calls.append((lane, "garment")))
+    scene.sim.sim_step = lambda **kw: pytest.fail("A selective reset stepped physics")
+    scene.apply_saved_poses([2], settle=False)
+    assert calls == [(2, "table"), (2, "joint", False), (2, "garment"), (2, "fluid", True)]

@@ -148,9 +148,21 @@ class FluidObject:
 
         self.point_instancer = UsdGeom.PointInstancer.Get(self.stage, self.particle_point_instancer_path)
 
-        init_scale_array = np.array(self.init_scale, dtype=np.float32)
-        combined_scale = init_scale_array * self.visual_scale
+        self._place_particles()
 
+        proto_path = self.particle_point_instancer_path.AppendChild("particlePrototype0")
+        self.particle_prototype_path = proto_path
+
+        particle_prototype_sphere = UsdGeom.Sphere.Get(self.stage, proto_path)
+        particle_prototype_sphere.CreateRadiusAttr().Set(fluid_rest_offset)
+        if inst_particle_system_cfg.get("isosurface", True):
+            UsdGeom.Imageable(particle_prototype_sphere).MakeInvisible()
+
+        # --- 6. Initial Material and Physics Properties Setup ---
+        self._apply_material()
+
+    def _place_particles(self):
+        combined_scale = np.asarray(self.init_scale, dtype=np.float32) * self.visual_scale
         physicsUtils.set_or_add_scale_orient_translate(
             self.point_instancer,
             translate=Gf.Vec3f([float(v) for v in self.init_pos]),
@@ -165,16 +177,9 @@ class FluidObject:
             scale=Gf.Vec3f([float(v) for v in combined_scale]),
         )
 
-        proto_path = self.particle_point_instancer_path.AppendChild("particlePrototype0")
-        self.particle_prototype_path = proto_path
-
-        particle_prototype_sphere = UsdGeom.Sphere.Get(self.stage, proto_path)
-        particle_prototype_sphere.CreateRadiusAttr().Set(fluid_rest_offset)
-        if inst_particle_system_cfg.get("isosurface", True):
-            UsdGeom.Imageable(particle_prototype_sphere).MakeInvisible()
-
-        # --- 6. Initial Material and Physics Properties Setup ---
-        self._apply_material()
+    def set_particle_simulation(self, enabled):
+        api = PhysxSchema.PhysxParticleAPI(self.point_instancer.GetPrim())
+        api.CreateParticleEnabledAttr().Set(enabled)
 
     def _apply_material(self):
         """
@@ -240,8 +245,17 @@ class FluidObject:
     def initialize(self):
         self.init_position, _, _ = self.get_particle_positions()
 
-    def apply_saved_pose(self):
-        self.set_particle_positions(self.init_position)
+    def apply_saved_pose(self, *, restore_authored=False):
+        if restore_authored:
+            self._place_particles()
+            positions = np.asarray(self.init_particle_positions, dtype=np.float32)
+            velocities = np.asarray(self.init_particle_velocities, dtype=np.float32)
+            if positions.ndim != 2 or positions.shape[1:] != (3,) or not positions.size:
+                raise ValueError(f"Invalid generated particles for {self.prim_path}")
+            self.set_particle_positions(positions)
+            self.point_instancer.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocities))
+        else:
+            self.set_particle_positions(self.init_position)
 
     def get_particle_positions(self):
         """

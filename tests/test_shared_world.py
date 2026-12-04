@@ -142,7 +142,7 @@ def test_pool_audit_rejects_foreign_stage(args):
 def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):
     world = _stability_world(monkeypatch, random_mode=True)
     world.task_config.update(task_name="general_pickup", shared_world_reset_mode="reset_dr_fast")
-    monkeypatch.setattr(shared_world, "_validate_pickup_layouts", lambda *_: {})
+    world._catalog = SimpleNamespace(validate=lambda layout: None)
     monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *a, **k: pytest.fail("candidate invoked"))
     world.env.num_envs = 4
     world.env.step_lim = 200
@@ -150,11 +150,16 @@ def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):
     expected.setstate(world._layout_rngs[2].getstate())
     layout, seed = expected.randrange(1000), expected.randrange(1_000_000_000)
     calls = []
-    world._apply_reset = lambda *args: calls.append(args)
+    world._apply_reset = lambda *args, layout_ids: calls.append((*args, layout_ids))
     world.reset([2], [77])
-    assert calls == [([2], [layout], [seed], None)]
+    assert calls == [([2], [layout], [seed], None, [layout])]
     assert world._episode_metadata == [None, None, {"layout_id": layout, "sim_seed": seed}, None]
+    world.env.sim = SimpleNamespace(sim=SimpleNamespace(current_time_step_index=7))
+    world.env.take_action_cnt = [4, 8, 0, 0]
     info, = world.world_topology()
+    assert info["physics_tick"] == 7
+    assert info["lane_action_counts"] == [4, 8, 0, 0]
+    assert info["lane_episodes"][2] == {"layout_id": layout, "sim_seed": seed}
     assert info["reset_mode"] == "reset_dr_fast"
     assert info["candidate_processes"] == 0
 
@@ -170,15 +175,13 @@ def test_direct_lane_state_uses_layout_and_robot_defaults_without_peer_changes(m
                            default_joint_vel=values([[0.], [0.]]))
     calls = []
     camera = SimpleNamespace(get_local_pose=lambda: ([0., 1., 2.], [1., 0., 0., 0.]))
-    observations = SimpleNamespace(instruction=[["peer"], ["old"]], _seeds_per_env=[15, 16])
-    def generate(lane, *, local_rng):
-        observations.instruction[lane].append("target" + str(local_rng.randint(99)))
-    observations.get_random_description = generate
-    observations.get_one_description_for = lambda lane, *, local_rng: local_rng.choice(observations.instruction[lane])
+    def sample(lane, seed):
+        assert (lane, seed) == (1, 2345)
+        return "instruction for lane one"
     env = SimpleNamespace(scene_manager=object(), robot_manager=SimpleNamespace(robot_key=[SimpleNamespace(data=data)]),
                           camera_manager=SimpleNamespace(cameras_xform=[[], [camera]],
                               init_camera_pose=lambda *, env_ids, local_rng: calls.append(env_ids)),
-                          obs_manager=SimpleNamespace(desc_manager=observations))
+                          obs_manager=SimpleNamespace(sample_lane_instruction=sample))
     rng_before = np.random.get_state()
     (bodies, robots, cameras), instruction = shared_world._direct_lane_state(env, 1, 2345)
     assert calls == [[1]]
@@ -186,8 +189,7 @@ def test_direct_lane_state_uses_layout_and_robot_defaults_without_peer_changes(m
     np.testing.assert_array_equal(robots[0][1], data.default_joint_pos[1])
     np.testing.assert_array_equal(robots[0][5], [0.])
     np.testing.assert_array_equal(cameras[0][0], [0., 1., 2.])
-    assert observations.instruction[0] == ["peer"]
-    assert instruction == "target" + str(np.random.RandomState(16).randint(99))
+    assert instruction == "instruction for lane one"
     assert np.array_equal(np.random.get_state()[1], rng_before[1])
     assert np.random.get_state()[2:] == rng_before[2:]
 

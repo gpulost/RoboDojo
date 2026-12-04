@@ -157,7 +157,8 @@ class LayoutManager:
             usd_path = f"{OBJECTS_PATH}/{object_type}/{category}/{model_id:05d}/object.usd"
         return usd_path
 
-    def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True, rigid_paths=None):
+    def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True, rigid_paths=None,
+                          object_paths=None, fixture_paths=None):
         if reseed:
             self._set_env_seed(env_idx)
         env_config = deepcopy(self.saved_layouts[env_idx])
@@ -174,11 +175,13 @@ class LayoutManager:
         for key, value in env_config.items():
             if key in OBJECT_CONFIG_TYPES:
                 for cat, inst_list in value.items():
-                    for inst in inst_list:
+                    for index, inst in enumerate(inst_list):
                         cat_idx = inst.get("category_idx", None)
                         identity = ("Clutter" if inst.get("type") == "cluttered" else "Rigid", cat, cat_idx)
                         paths = (rigid_paths.get(identity, rigid_paths.get((cat, cat_idx)))
                                  if key == "Rigid" and rigid_paths else None)
+                        if object_paths is not None:
+                            paths = object_paths[key, cat][index]
                         if paths is None:
                             paths = self._generate_object_paths(env_idx, cat, cat_idx, type=key.lower())
                         prim_path, inst_name = paths
@@ -211,13 +214,13 @@ class LayoutManager:
                         self.object_records_by_type[key].add_instance(env_idx, inst, data)
                         self.instance_type_by_env[env_idx][inst_name] = key.lower()
             elif key == "Room":
-                value = self.select_room(env_idx, room_cfg=value)
+                value = self.select_room(env_idx, room_cfg=value, paths=(fixture_paths or {}).get(key))
             elif key == "Table":
-                value = self.select_table(env_idx, table_cfg=value)
+                value = self.select_table(env_idx, table_cfg=value, paths=(fixture_paths or {}).get(key))
             elif key == "Ground":
-                value = self.select_ground(env_idx, ground_cfg=value)
+                value = self.select_ground(env_idx, ground_cfg=value, paths=(fixture_paths or {}).get(key))
             elif key == "Light":
-                value = self.select_light(env_idx, light_cfg=value)
+                value = self.select_light(env_idx, light_cfg=value, paths=(fixture_paths or {}).get(key))
         self.cluttered_generator_init(env_idx)
         return env_config
 
@@ -272,7 +275,7 @@ class LayoutManager:
         self.background = background_cfg
         return background_cfg
 
-    def select_room(self, env_idx, room_cfg=None):
+    def select_room(self, env_idx, room_cfg=None, paths=None):
         if room_cfg is None:
             room_cfg = deepcopy(self.scene_config.Room)
             room_cfg = OmegaConf.to_container(room_cfg, resolve=True)
@@ -289,7 +292,7 @@ class LayoutManager:
         usd_path = os.path.join(room_dir, usd_files[0])
         if not usd_path:
             raise ValueError(f"env_id {env_idx} room category {cat_name} missing 'usd_path' field.")
-        prim_path, inst_name = self._generate_object_paths(env_idx, cat_name, len(self.rooms[env_idx]), type="Rooms")
+        prim_path, inst_name = paths or self._generate_object_paths(env_idx, cat_name, len(self.rooms[env_idx]), type="Rooms")
         self.rooms[env_idx].append(inst_name)
         self.instance_type_by_env[env_idx][inst_name] = "room"
         if "random" in room_cfg:
@@ -299,7 +302,7 @@ class LayoutManager:
         room_cfg["inst_name"] = inst_name
         return room_cfg
 
-    def select_light(self, env_idx, light_cfg=None):
+    def select_light(self, env_idx, light_cfg=None, paths=None):
         if light_cfg is None:
             light_cfg = deepcopy(self.scene_config.Light)
             light_cfg = OmegaConf.to_container(light_cfg, resolve=True)
@@ -313,7 +316,7 @@ class LayoutManager:
             for lt in all_light_type:
                 if lt != light_type and lt in light_cfg[light_config_key]:
                     light_cfg[light_config_key].pop(lt)
-            prim_path, inst_name = self._generate_object_paths(
+            prim_path, inst_name = (paths or {}).get(light_config_key) or self._generate_object_paths(
                 env_idx, light_type, len(self.lights[env_idx]), type="Light"
             )
             light_cfg[light_config_key]["prim_path"] = prim_path
@@ -322,7 +325,7 @@ class LayoutManager:
             self.instance_type_by_env[env_idx][inst_name] = "light"
         return light_cfg
 
-    def select_ground(self, env_idx, ground_cfg=None):
+    def select_ground(self, env_idx, ground_cfg=None, paths=None):
         if ground_cfg is None:
             ground_cfg = deepcopy(self.scene_config.Ground)
             ground_cfg = OmegaConf.to_container(ground_cfg, resolve=True)
@@ -331,14 +334,14 @@ class LayoutManager:
             "size": [-self.env_spacing / 2, -self.env_spacing / 2, self.env_spacing / 2, self.env_spacing / 2],
             "height": ground_cfg.get("thickness", 0.1) / 2,
         }
-        prim_path, inst_name = self._generate_object_paths(env_idx, "Ground", len(self.grounds[env_idx]), type="Ground")
+        prim_path, inst_name = paths or self._generate_object_paths(env_idx, "Ground", len(self.grounds[env_idx]), type="Ground")
         ground_cfg["prim_path"] = prim_path
         ground_cfg["inst_name"] = inst_name
         self.grounds[env_idx].append(inst_name)
         self.instance_type_by_env[env_idx][inst_name] = "ground"
         return ground_cfg
 
-    def select_table(self, env_idx, table_cfg=None):
+    def select_table(self, env_idx, table_cfg=None, paths=None):
         if table_cfg is None:
             table_cfg = deepcopy(self.scene_config.Table)
             table_cfg = OmegaConf.to_container(table_cfg, resolve=True)
@@ -359,7 +362,7 @@ class LayoutManager:
         mdl_files = [f for f in os.listdir(mdl_dir) if f.endswith(".mdl")]
         table_cfg["mdl_path"] = os.path.join(mdl_dir, mdl_files[0])
         table_cfg["mdl_name"] = os.path.splitext(mdl_files[0])[0]
-        prim_path, inst_name = self._generate_object_paths(env_idx, cat_name, len(self.tables[env_idx]), type="Table")
+        prim_path, inst_name = paths or self._generate_object_paths(env_idx, cat_name, len(self.tables[env_idx]), type="Table")
         table_cfg["prim_path"] = prim_path
         table_cfg["inst_name"] = inst_name
         self.tables[env_idx].append(inst_name)

@@ -55,7 +55,8 @@ def read_native_pool(world):
     for lane, pool in enumerate(scene._shared_rigid_pool):
         collection = groups[lane].GetCollidersCollectionAPI()
         membership = set(Usd.CollectionAPI.ComputeIncludedPaths(collection.ComputeMembershipQuery(), stage))
-        active_paths = {obj.prim_path for obj in scene._rigid_and_dynamic_objects[lane].values()}
+        active_paths = {obj.prim_path for obj in scene._rigid_and_dynamic_objects[lane].values()
+                        if hasattr(obj, "_rigid_prim_view")}
         instances = enabled = owned = colliders = rigid_views = rigid_shapes = simulated = 0
         for obj in pool.values():
             prim = stage.GetPrimAtPath(obj.prim_path)
@@ -88,7 +89,7 @@ def read_native_pool(world):
                       "collision_group_members": len(membership),
                       "active_layout_bodies": len(active_paths)})
     physics_scene, = (p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene))
-    return {"layout_count": len(world.env.seed_manager.seed_info), "catalog_variants": len(world._catalog),
+    return {"layout_count": len(world.env.seed_manager.seed_info), "catalog_variants": len(world._catalog.objects) if hasattr(world._catalog, "objects") else len(world._catalog),
             "unique_prototypes": len(all_prototypes), "collision_matrix_verified": matrix_ok,
             "per_lane": lanes, "physics_scene_path": str(physics_scene.GetPath()),
             "physx_scene": _scene_statistics(stage, physics_scene.GetPath())}

@@ -259,7 +259,8 @@ def _build_env_cfg(args: Any) -> Any:
             "eval_cfg": collect_cfg,
         }
     )
-    capped = resolve_random_task_num_envs(args.task, args.num_envs, env_cfg.sim)
+    capped = (args.num_envs if getattr(args, "direct_shared_reset", False)
+              else resolve_random_task_num_envs(args.task, args.num_envs, env_cfg.sim))
     OmegaConf.update(env_cfg, "sim.scene.num_envs", capped, force_add=True)
     OmegaConf.update(env_cfg, "collect_cfg.num_envs", capped, force_add=True)
     env_cfg = process_randomization(env_cfg)
@@ -378,6 +379,7 @@ class NativeEnv:
         args.kit_args = task_config.get("kit_args", "") + (
             " --enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
         )
+        args.direct_shared_reset = shared and task_config.get("shared_world_reset_mode") == "reset_dr_fast"
         args.task = task_config["task_name"]
         args.env_cfg_type = task_config.get("env_cfg_type", "arx_x5")
         args.num_envs = n_envs

@@ -2,6 +2,7 @@
 
 from .perf_trace import phase, traced, record_process_memory
 from . import zero_delay
+from .layout_pool import SavedLayoutPool
 from contextlib import contextmanager
 
 from copy import deepcopy
@@ -64,8 +65,9 @@ def _pooled_geometry(config):
     mode = config.get("shared_world_pooled_geometry", "reference")
     if mode not in ("reference", "native_instance"):
         raise ValueError(f"Unsupported pooled geometry: {mode!r}")
-    if mode == "native_instance" and config.get("task_name") != "general_pickup":
-        raise ValueError("Native instance pools require general_pickup")
+    if (mode == "native_instance" and config.get("shared_world_reset_mode") != "reset_dr_fast"
+            and config.get("task_name") != "general_pickup"):
+        raise ValueError("Native instance pools require direct reset or the legacy pickup candidate")
     audit = config.get("shared_world_pool_audit", False)
     if type(audit) is not bool or (audit and mode != "native_instance"):
         raise ValueError("Pool audit requires native_instance and a boolean flag")
@@ -117,7 +119,11 @@ def _active_rigid_bodies(scene, lane):
         key = ((label, record["category_idx"]) if label is not None else
                (None, "Clutter" if record.get("type") == "cluttered" else "Rigid",
                 obj.model_name, record["category_idx"]))
-        if key in bodies:
+        if hasattr(scene, "shared_layouts"):
+            # Instance names come from the resident pool and stay stable even for
+            # repeated, unlabeled copies of the same model.
+            key = record["inst_name"]
+        elif key in bodies:
             raise ValueError(f"Duplicate active shared body identity {key}")
         bodies[key] = obj
     return bodies
@@ -327,13 +333,7 @@ def _direct_lane_state(env, lane, seed):
         tuple(_as_numpy(value) for value in xform.get_local_pose())
         for xform in env.camera_manager.cameras_xform[lane]
     ]
-    descriptions = env.obs_manager.desc_manager
-    # The native description manager keeps its own configured seed list.
-    # Camera randomization, in contrast, uses the fresh simulation seed.
-    description_seed = seed if descriptions._seeds_per_env is None else descriptions._seeds_per_env[lane]
-    descriptions.instruction[lane] = []
-    descriptions.get_random_description(lane, local_rng=np.random.RandomState(description_seed))
-    instruction = descriptions.get_one_description_for(lane, local_rng=np.random.RandomState(description_seed))
+    instruction = env.obs_manager.sample_lane_instruction(lane, seed)
     return (bodies, robots, cameras), instruction
 
 
@@ -407,6 +407,10 @@ def _verify_state(env, lane, expected):
 def _publish_reset_transforms(env, lanes):
     """Make restored body poses visible to mounted cameras without a physics tick."""
     sim = env.sim.sim
+    if hasattr(getattr(env, "scene_manager", None), "shared_layouts"):
+        # Flush lane-local scene/particle placement even when a layout has no rigid bodies.
+        from omni.physx import get_physx_simulation_interface
+        get_physx_simulation_interface().flush_changes()
     if env.use_fabric:
         sim.forward()
     else:
@@ -614,17 +618,16 @@ class SharedWorld(NativeEnv):
             raise RuntimeError("Isaac shared world must run on the main thread")
         if not config.get("headless", True):
             raise ValueError("shared_world requires headless mode because idle shapes remain visible to scene queries")
-        if (
-            config["task_name"] not in ("put_bottles_into_dustbin", "general_pickup")
-            or config.get("env_cfg_type", "arx_x5") != "arx_x5"
-        ):
-            raise ValueError("shared_world supports put_bottles_into_dustbin or general_pickup with arx_x5")
         enabled = config.get("shared_world_prestart_candidate", False)
         reset_mode = config.get("shared_world_reset_mode", "candidate")
         if reset_mode not in ("candidate", "reset_dr_fast"):
             raise ValueError(f"Unknown shared_world_reset_mode {reset_mode!r}")
-        if reset_mode == "reset_dr_fast" and (config["task_name"] != "general_pickup" or enabled):
-            raise ValueError("reset_dr_fast requires general_pickup with candidate prestart disabled")
+        if config.get("env_cfg_type", "arx_x5") != "arx_x5":
+            raise ValueError("shared_world requires the arx_x5 environment configuration")
+        if reset_mode == "reset_dr_fast" and enabled:
+            raise ValueError("Direct reset cannot prestart a candidate")
+        if reset_mode == "candidate" and config["task_name"] not in ("put_bottles_into_dustbin", "general_pickup"):
+            raise ValueError("This task requires shared_world_reset_mode=reset_dr_fast")
         if type(enabled) is not bool:
             raise ValueError("shared_world_prestart_candidate must be boolean")
         if type(config.get("shared_world_candidate_state_only", False)) is not bool:
@@ -650,7 +653,7 @@ class SharedWorld(NativeEnv):
         self._usable = True
         self._layout_rngs = _layout_rngs(config, n_envs)
         self._episode_metadata = [None] * n_envs
-        if config["task_name"] == "general_pickup":
+        if reset_mode == "candidate" and config["task_name"] == "general_pickup":
             self.env.scene_manager._shared_include_clutter = True
         self._fixtures = None
         self._prestart_enabled = enabled
@@ -667,8 +670,8 @@ class SharedWorld(NativeEnv):
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if getattr(self, "_zero_delay_settings", None):
             info.update(capture_mode="zero_delay", **self._zero_delay_settings)
-        if self.task_config.get("task_name") == "general_pickup":
-            info.update(task_name="general_pickup", native_step_limit=int(self.env.step_lim))
+        if self.task_config.get("task_name"):
+            info.update(task_name=self.task_config["task_name"], native_step_limit=int(self.env.step_lim))
             if self.task_config.get("shared_world_pool_audit", False) and all(self._initialized):
                 if self._cold_pool_audit is None:
                     from .pool_audit import read_native_pool
@@ -676,6 +679,10 @@ class SharedWorld(NativeEnv):
                 info["pool_audit"] = self._cold_pool_audit
         if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
             info.update(reset_mode="reset_dr_fast", candidate_processes=_candidate_processes_started)
+            if getattr(self.env, "sim", None) is not None and any(self._initialized):
+                info.update(physics_tick=int(self.env.sim.sim.current_time_step_index),
+                            lane_action_counts=[int(n) for n in self.env.take_action_cnt],
+                            lane_episodes=deepcopy(self._episode_metadata))
         return [info]
 
     def _require_usable(self):
@@ -707,16 +714,19 @@ class SharedWorld(NativeEnv):
         deadline = time.monotonic() + shared_timeouts(self.task_config)["candidate"] if self.random else None
         for attempt in range(_RANDOM_STABILITY_ATTEMPTS if self.random else 1):
             layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
+            if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
+                if env.sim is None:
+                    self._catalog = SavedLayoutPool(env.seed_manager.get_seed_scene_info(index)
+                                                    for index in env.seed_manager.seed_info)
+                for layout in layouts:
+                    self._catalog.validate(layout)
+                states, fixtures = None, None
+                break
             pickup = self.task_config.get("task_name") == "general_pickup"
             fixtures = (_validate_pickup_layouts if pickup else _validate_layouts)(layouts, self._fixtures)
             env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
             if env.sim is None:
                 self._catalog = (_prepare_pickup_catalog if pickup else _prepare_shared_catalog)(env, fixtures)
-            if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
-                # The objects must be rebound to their selected layouts before
-                # constructing the reset state in the resident World.
-                states = None
-                break
             try:
                 prestarted, self._prestarted_candidate = getattr(self, "_prestarted_candidate", None), None
                 if self.random:
@@ -754,7 +764,10 @@ class SharedWorld(NativeEnv):
                     layout_ids[i] = rng.randrange(inventory_size)
                     seeds[i] = rng.randrange(1_000_000_000)
         self._usable = False
-        self._apply_reset(lanes, layouts, seeds, states)
+        if states is None:
+            self._apply_reset(lanes, layouts, seeds, states, layout_ids=layout_ids)
+        else:
+            self._apply_reset(lanes, layouts, seeds, states)
         for lane, rng in pending_rngs.items():
             self._layout_rngs[lane].setstate(rng.getstate())
         self._usable = True
@@ -788,7 +801,7 @@ class SharedWorld(NativeEnv):
             super().close(clear_cache)
 
     @traced("world.apply_reset")
-    def _apply_reset(self, lanes, layouts, seeds, states):
+    def _apply_reset(self, lanes, layouts, seeds, states, *, layout_ids=None):
         env = self.env
         scene = env.scene_manager
         direct = states is None
@@ -796,8 +809,11 @@ class SharedWorld(NativeEnv):
         if check_tick:
             start_tick = int(env.sim.sim.current_time_step_index)
         peer_states = {}
+        peer_scene_states = {}
         if check_tick and not getattr(self, "_direct_peers_checked", False):
-            peer_states = {lane: _export_state(env, lane) for lane in range(env.num_envs) if lane not in lanes}
+            peer_states = {lane: _export_state(env, lane) for lane in range(env.num_envs)
+                           if lane not in lanes and self._initialized[lane]}
+            peer_scene_states = {lane: scene.shared_layouts.snapshot(lane) for lane in peer_states}
         all_seeds = list(env.env_seeds)
         for lane, seed in zip(lanes, seeds):
             all_seeds[lane] = seed
@@ -808,8 +824,14 @@ class SharedWorld(NativeEnv):
         if env.sim is None:
             # Every lane and model must exist before the first physics play.
             representatives = self._catalog
+            if direct:
+                from env.scene_manager.shared_layout import SharedLayoutBindings
+                scene.shared_layouts = SharedLayoutBindings(scene, self._catalog)
             pickup = self.task_config.get("task_name") == "general_pickup"
             for lane in range(env.num_envs):
+                if direct:
+                    scene.layout_manager.set_saved_layout(lane, self._catalog.cold_layout(layouts[0]))
+                    continue
                 pooled = deepcopy(layouts[0])
                 if pickup:
                     pooled["Rigid"] = {}
@@ -830,20 +852,27 @@ class SharedWorld(NativeEnv):
                 scene.layout_manager.set_saved_layout(lane, pooled)
             scene._shared_preallocate = True
             scene._shared_pooled_geometry = _pooled_geometry(self.task_config)
-            scene._shared_pool_size = len(representatives)
+            if not direct:
+                scene._shared_pool_size = len(representatives)
             record_process_memory("startup.before_launch_sim")
             with phase("startup.launch_sim"):
                 env.launch_sim(env.config)
             record_process_memory("startup.after_launch_sim")
             if env.sim.sim.cfg.enable_scene_query_support:
                 raise RuntimeError("shared_world requires scene query support to be disabled")
-            scene.initialize_shared_pool()
+            if direct:
+                scene.shared_layouts.initialize()
+            else:
+                scene.initialize_shared_pool()
             record_process_memory("startup.after_initialize_pool")
             env.robot_manager.reset()
             env.capture_manager.reset()
             scene.setup_scene = False
 
-        scene.reload_selected_rigid(lanes, layouts)
+        if direct:
+            scene.shared_layouts.reload(lanes, layouts)
+        else:
+            scene.reload_selected_rigid(lanes, layouts)
         if direct:
             with phase("world.direct_state_build"):
                 states = [_direct_lane_state(env, lane, seed)
@@ -858,23 +887,34 @@ class SharedWorld(NativeEnv):
             env.end_flag[lane] = False
             env.take_action_cnt[lane] = 0
         _publish_reset_transforms(env, lanes)
+        if direct:
+            scene.shared_layouts.verify_saved_poses(lanes)
         for lane, (state, _) in zip(lanes, states, strict=True):
             _verify_state(env, lane, state)
         env.robot_manager.control_manager.reset_selected(lanes)
         env.robot_manager.set_origin_endpose(lanes)
         env.robot_manager.set_robot_init_state(lanes)
-        reward_manager = env.reward_manager
-        reward_manager.reset_selected(lanes)
-        reward_manager.init_state(lanes)
-        with reward_manager.registration_lanes(lanes):
-            env.run_reward()
-            if hasattr(env, "get_score"):
-                env.get_score()
+        if direct:
+            env.reset_task_lanes(lanes, layout_ids)
+        else:
+            reward_manager = env.reward_manager
+            reward_manager.reset_selected(lanes)
+            reward_manager.init_state(lanes)
+            with reward_manager.registration_lanes(lanes):
+                env.run_reward()
+                if hasattr(env, "get_score"):
+                    env.get_score()
         if check_tick and int(env.sim.sim.current_time_step_index) != start_tick:
             raise RuntimeError("Direct reset advanced the resident World's physics clock")
         if peer_states:
             for peer, expected in peer_states.items():
                 _verify_state(env, peer, expected)
+                current = scene.shared_layouts.snapshot(peer)
+                before = peer_scene_states[peer]
+                if current.keys() != before.keys() or any(
+                    not np.allclose(current[key], value, atol=1e-5, rtol=0) for key, value in before.items()
+                ):
+                    raise RuntimeError(f"Direct reset changed native scene state in untouched lane {peer}")
             self._direct_peers_checked = True
             logger.info("Direct reset verified %d untouched peer lanes at physics tick %d", len(peer_states), start_tick)
 

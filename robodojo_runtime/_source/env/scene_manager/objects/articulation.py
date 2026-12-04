@@ -229,14 +229,15 @@ class ArticulationObject(SingleArticulation):
                     modified_config[param] = randomized_list
         return modified_config
 
-    def initialize(self):
+    def initialize(self, *, update_app=True):
         self.physics_sim_view = SimulationManager.get_physics_sim_view()
         super().initialize(physics_sim_view=self.physics_sim_view)
         self.upper_joint_positions = self.dof_properties["upper"].copy()
         self.lower_joint_positions = self.dof_properties["lower"].copy()
         self.initial_joint_positions = self.get_current_joint_positions()
         self.app = omni.kit.app.get_app()
-        self.app.update()
+        if update_app:
+            self.app.update()
 
     def get_current_joint_positions(self):
         return self.get_joint_positions()
@@ -257,15 +258,18 @@ class ArticulationObject(SingleArticulation):
             pass
         return None
 
-    def apply_saved_pose(self):
+    def apply_saved_pose(self, *, update_app=True):
         self.set_current_joint_positions(self.initial_joint_positions)
+        if not update_app:
+            self.set_joint_velocities(torch.zeros_like(torch.as_tensor(self.initial_joint_positions)))
         pos = self.default_pos
         ori = self.default_ori
         scale = self.init_scale
         self.set_local_pose(pos, ori)
         self.set_local_scale(np.array(scale))
         self._apply_default_velocities()
-        self.app.update()
+        if update_app:
+            self.app.update()
         visible = self.visual_cfg.get("visible", True)
         imageable = UsdGeom.Imageable(self.prim)
         if imageable:
