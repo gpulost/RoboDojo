@@ -281,3 +281,15 @@ remain latched. When both options are set, their maximum applies, not their
 sum. Cold-start 64-read warmup is unchanged. This opt-in addresses a measured
 one-frame lag but needs hardware- and workload-specific GPU validation;
 nonempty data alone is not a general proof of freshness.
+
+
+### Offline X5 render materials
+
+Set `ROBODOJO_ISAAC_MDL_CACHE` to the local copy of the NVIDIA public Materials
+2023.1 `Base/` directory when Kit workers cannot reach the NVIDIA asset service.
+The X5 scene references `Metals/Aluminum_Anodized.mdl`,
+`Metals/Aluminum_Cast.mdl` and `Plastics/Plastic_ABS.mdl`. Include the three
+PNG files referenced by each metal material in its adjacent subdirectory.
+The runtime validates these nine paths before scene construction, installs
+exact URL mappings through OmniClient and removes them when the World closes.
+Leaving the variable unset uses Kit's configured resolver.
