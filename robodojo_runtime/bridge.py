@@ -421,6 +421,10 @@ class NativeEnv:
             if self.env.num_envs != n_envs:
                 raise ValueError(f"Task limits the scene to {self.env.num_envs} of {n_envs} lanes")
         except BaseException:
+            # Diagnostic only: fast Isaac shutdown can exit before the RPC layer
+            # reports the original startup exception to its caller.
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
             if per_camera_render_products and fast_shutdown:
                 logger.exception("Failed to start the RoboDojo per-camera scene")
             try:
