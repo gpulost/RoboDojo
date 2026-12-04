@@ -41,7 +41,7 @@ class RigidView:
 
 def test_dynamic_child_bodies_restore_selected_composed_layout():
     pytest.importorskip("pxr.UsdPhysics")
-    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
     source = Path(__file__).resolve().parents[1] / "robodojo_runtime/_source/env/scene_manager/dynamic_bodies.py"
     spec = importlib.util.spec_from_file_location("dynamic_bodies", source)
@@ -58,6 +58,8 @@ def test_dynamic_child_bodies_restore_selected_composed_layout():
         api = UsdPhysics.RigidBodyAPI.Apply(prim)
         api.CreateRigidBodyEnabledAttr(name != "Decoration")
         api.CreateKinematicEnabledAttr(name == "Belt")
+        if name == "Belt":
+            prim.CreateAttribute("physxSurfaceVelocity:surfaceVelocity", Sdf.ValueTypeNames.Vector3f).Set((-.1, 0, 0))
         if name == "Cube":
             api.CreateVelocityAttr(Gf.Vec3f(1, 2, 3))
             api.CreateAngularVelocityAttr(Gf.Vec3f(0, 0, 90))
@@ -84,6 +86,10 @@ def test_dynamic_child_bodies_restore_selected_composed_layout():
     belt, cube = bodies[1]
     assert cube.read()["pose_xyzw"][:3] == pytest.approx([8, 2, 0])
     assert cube.read()["velocity"] == pytest.approx([1, 2, 3, 0, 0, torch.pi / 2])
+    surface = stage.GetPrimAtPath(belt.path).GetAttribute("physxSurfaceVelocity:surfaceVelocity")
+    surface.Set((.01, 0., 0.))
+    with pytest.raises(RuntimeError, match="surfaceVelocity diverged in lane 1"):
+        belt.verify(1)
     views[belt.path].velocity.fill_(100)
     views[belt.path].target.fill_(100)
     views[cube.path].velocity.fill_(100)
@@ -109,4 +115,5 @@ def test_dynamic_child_bodies_restore_selected_composed_layout():
             assert views[belt.path].target is None
         assert [body.read() for body in bodies[0]] == peer
     assert list(usd_offset.Get()) == [0, 1, 0]
+    assert list(surface.Get()) == pytest.approx([-.1, 0, 0])
     assert belt.read()["kinematic"] and not cube.read()["kinematic"]

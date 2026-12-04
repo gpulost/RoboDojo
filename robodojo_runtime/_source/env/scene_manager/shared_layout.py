@@ -236,6 +236,8 @@ class SharedLayoutBindings:
                 state = body.read()
                 for key in ("pose_xyzw", "velocity", "simulation_disabled"):
                     values[body.path, key] = np.asarray(state[key])
+                for key, value in state["surface"].items():
+                    values[body.path, key] = np.asarray(value)
         for slot in self.active[lane]:
             kind = slot[0]
             if kind == "Rigid":

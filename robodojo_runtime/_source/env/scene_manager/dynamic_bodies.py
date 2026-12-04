@@ -22,6 +22,10 @@ class DynamicChildBody:
             attrs = [op.GetAttr() for op in xform.GetOrderedXformOps()]
             attrs.append(xform.GetXformOpOrderAttr())
             self.usd_ops = [(attr, attr.Get()) for attr in attrs if attr.Get() is not None]
+        # A runtime graph can update contact surface velocity independently of
+        # the actor velocity. Capture its USD schema values before graph execution.
+        self.surface_attrs = [(attr, attr.Get()) for attr in prim.GetAttributes()
+                              if attr.GetNamespace() == "physxSurfaceVelocity" and attr.Get() is not None]
         self.view = None
 
     @classmethod
@@ -44,7 +48,7 @@ class DynamicChildBody:
             self.view.set_disable_simulations(torch.zeros_like(disabled), self.indices.to(disabled.device))
 
     def restore_usd(self):
-        for attr, value in self.usd_ops:
+        for attr, value in (*self.usd_ops, *self.surface_attrs):
             if attr.Get() != value:
                 attr.Set(value)
 
@@ -76,10 +80,15 @@ class DynamicChildBody:
         return dict(path=self.path, kinematic=self.kinematic,
                     pose_xyzw=self.view.get_transforms()[0].tolist(),
                     velocity=self.view.get_velocities()[0].tolist(),
+                    surface={attr.GetName(): np.asarray(attr.Get()).tolist() for attr, _ in self.surface_attrs},
                     simulation_disabled=bool(self.view.get_disable_simulations().reshape(-1)[0]))
 
     def verify(self, lane):
         actual = self.read()
+        for attr, value in self.surface_attrs:
+            if attr.Get() != value:
+                raise RuntimeError(f"Dynamic rigid body {self.path} {attr.GetName()} diverged in lane {lane}: "
+                                   f"actual={attr.Get()}, expected={value}")
         pose = np.array(actual["pose_xyzw"])
         if np.dot(pose[3:], self.expected_pose[3:]) < 0:
             pose[3:] *= -1
