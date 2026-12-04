@@ -48,7 +48,7 @@ class ObsManager:
         self.collect_extrinsic_matrix = vision_cfg.get("extrinsic_matrix", False)
         self.collect_shape = vision_cfg.get("shape", True)
 
-    def initialize(self, env):
+    def initialize(self, env, *, defer_templates=False):
         self.env = env
         if hasattr(env, "robot_manager"):
             self.robot_manager = env.robot_manager
@@ -63,11 +63,22 @@ class ObsManager:
         else:
             self.camera_manager = None
 
-        self.initialize_instruction()
+        self.initialize_instruction(defer_templates=defer_templates)
 
-    def initialize_instruction(self):
-        self.desc_manager.initialize(self.env)
+    def initialize_instruction(self, *, defer_templates=False):
+        self.desc_manager.initialize(self.env, defer_templates=defer_templates)
         self.instruction = self.desc_manager.get_one_description()
+
+    def sample_lane_instruction(self, env_idx, sim_seed):
+        """Generate the native templates after rebinding the lane's layout."""
+        descriptions = self.desc_manager
+        with self.env.reward_manager.registration_lanes([env_idx]):
+            descriptions.templates[env_idx] = self.env.gen_instruction(env_idx)
+        # Native descriptions keep their own configured per-environment seeds.
+        seed = sim_seed if descriptions._seeds_per_env is None else descriptions._seeds_per_env[env_idx]
+        descriptions.instruction[env_idx] = []
+        descriptions.get_random_description(env_idx, local_rng=np.random.RandomState(seed))
+        return descriptions.get_one_description_for(env_idx, local_rng=np.random.RandomState(seed))
 
     def reset(self):
         self.desc_manager.reset()

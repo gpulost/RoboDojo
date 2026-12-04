@@ -44,7 +44,7 @@ def test_selected_initial_state_only_changes_selected_lanes():
     )
     parser.robot_manager = SimpleNamespace(
         robot_list=[SimpleNamespace(arm_name="arm")],
-        get_real_endpose=lambda robot: {i: [i] for i in range(4)},
+        get_real_endpose=lambda robot, env_idx_list: {i: [i] for i in env_idx_list},
     )
     parser.pre_state = [{"original": i} for i in range(4)]
     reward.reset_selected([3, 1])
@@ -81,3 +81,38 @@ def test_reward_evaluation_consumes_selected_final_checks_only():
     assert reward.final_check_list == [[[("final", {})]], [], [[("final", {})]], []]
     assert reward._gated_score_lst == [10, 0, 30, 0]
     assert reward.get_reward() == [1.0] * 4
+
+
+def test_repeats_and_metadata_queries_skip_unselected_lanes():
+    reward = RewardManager(3)
+    parser = reward.func_parser
+    parser.env = SimpleNamespace(success=[True] * 3)
+    visited = []
+
+    def instance(env_idx, label):
+        visited.append(env_idx)
+        return label
+
+    parser.layout_manager = SimpleNamespace(
+        get_instance_name=instance,
+        get_instance_metadata=lambda inst_name, env_idx: {"model_id": env_idx + 1},
+        get_labels_by_prefix=lambda prefix, env_idx: [f"{prefix}{env_idx}"],
+        get_instance_pose=lambda label, env_idx: ([env_idx, 0, 0], [1, 0, 0, 0]),
+    )
+    with reward.registration_lanes([2, 1]):
+        counts, = parser.get_label_cat_index(["button"])
+        assert counts == [None, 2, 3]
+        assert parser.get_label_by_prefix("target") == [[], ["target1"], ["target2"]]
+        assert parser.get_label_pose("target")[0] == [[], [1, 0, 0], [2, 0, 0]]
+        reward.repeat([["button"]], counts)
+    assert visited == [2, 1]
+    assert list(map(len, reward.check_list)) == [0, 2, 3]
+
+
+def test_reward_evaluation_leaves_shared_registration_arguments_unchanged():
+    reward = RewardManager(2)
+    reward.func_parser.probe = lambda args: args["env_idx"]
+    check = ("probe", {})
+    reward.check([check])
+    assert reward.call_func_parser(check, 1) == 1
+    assert reward.check_list[0] == [[("probe", {})]]

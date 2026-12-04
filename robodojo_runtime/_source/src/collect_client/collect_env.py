@@ -27,9 +27,16 @@ def _expand_control_info(env, control_info: dict, env_idx: int):
     """Expand one 25Hz control target into per-substep control dicts using the
     same 8:2 interpolation convention as the eval client."""
     interpolation_nums = int(env.obs_manager.collect_interval)
+    control_info_list = [deepcopy(control_info) for _ in range(max(1, interpolation_nums))]
+    if getattr(env, "interact", False):
+        env.query_support_arm_traj(env_idx)
+        queue = env.support_arm_action[env_idx]
+        count = min(len(control_info_list), len(queue))
+        for control, support in zip(control_info_list, queue[:count]):
+            control.update(support)
+        del queue[:count]
     if interpolation_nums <= 0:
-        return [deepcopy(control_info)]
-    control_info_list = [deepcopy(control_info) for _ in range(interpolation_nums)]
+        return control_info_list
     for robot in env.robot_manager.robot_list:
         if robot.type != "target":
             continue
@@ -89,6 +96,7 @@ def create_collect_env(config, app, **kwargs):
             super().__init__(config, app, **kwargs)
             self.shared_world = shared_world
             self.collect_cfg = config.collect_cfg
+            self.eval_seed = self.collect_cfg.get("seed", 0)
             self.task_name = self.collect_cfg.get("task_name", None)
             self.save_dir = self.collect_cfg.get("save_dir", os.path.join(ROOT_DIR, "collect_result"))
             self.num_episodes = int(self.collect_cfg.get("num_episodes", 1))
@@ -172,6 +180,22 @@ def create_collect_env(config, app, **kwargs):
             # this, get_reward() sees a non-empty check list and reports 0.
             self.run_reward()
 
+        def reset_task_lanes(self, lanes, layout_ids):
+            """Rebuild the selected lanes' task state from their active layouts and poses."""
+            layout_by_lane = dict(zip(lanes, layout_ids, strict=True))
+            reward = self.reward_manager
+            with reward.registration_lanes(lanes):
+                if not hasattr(self, "_episode_layout_ids"):
+                    self._episode_layout_ids = {}
+                self._episode_layout_ids.update(layout_by_lane)
+                if hasattr(self, "reset_episode_state"):
+                    self.reset_episode_state(lanes)
+                reward.reset_selected(lanes)
+                reward.init_state(lanes)
+                self.run_reward()
+                if hasattr(self, "get_score"):
+                    self.get_score()
+
         def setup_scene(self, *, retry_candidate_camera=False):
             from robodojo_runtime.perf_trace import phase
             with phase("candidate.apply_saved_poses"):
@@ -210,7 +234,9 @@ def create_collect_env(config, app, **kwargs):
             super()._post_setup_scene(sim)
             if self.shared_world:
                 sim.scene.filter_collisions()
-            self.obs_manager.initialize(self)
+            # Pool prims have placeholder labels until their lane's layout is active.
+            defer_templates = getattr(self.scene_manager, "_shared_preallocate", False)
+            self.obs_manager.initialize(self, defer_templates=defer_templates)
 
         # ---------------- stepping ----------------
         def step(self, env_idx_list, decimation=1, *, preserve_unselected=False):

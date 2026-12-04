@@ -39,7 +39,7 @@ class ArrangeLargestNumberCommon:
             ]
             for env_idx in range(self.num_envs)
         ]
-        for env_idx in range(self.num_envs):
+        for env_idx in self.reward_manager.registration_indices:
             env_checks = []
             for step_idx, (label, digit_value) in enumerate(ordered_labels_per_env[env_idx]):
                 env_checks.extend(self._digit_checks(label, step_idx, digit_value))
@@ -95,7 +95,7 @@ class ArrangeLargestNumberCommon:
             for env_idx in range(self.num_envs)
         ]
         score_lists = {4: [5, 15, 30, 100], 5: [5, 15, 25, 40, 100]}
-        for env_idx in range(self.num_envs):
+        for env_idx in self.reward_manager.registration_indices:
             ordered = ordered_labels_per_env[env_idx]
             n = len(ordered)
             stages = [

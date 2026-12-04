@@ -77,6 +77,12 @@ class TaskEnv(BaseEnv):
             self.capture_manager.initialize(sim)
         self.camera_manager.post_init()
 
+    def get_episode_layout_id(self, env_idx):
+        """A support demonstration belongs to the layout even when the simulation seed varies."""
+        if hasattr(self, "_episode_layout_ids"):
+            return self._episode_layout_ids[env_idx]
+        return self.get_env_seed(env_idx)
+
     def update_seed(self, seed: Any | None = None):
         super().update_seed(seed)
         if hasattr(self, "scene_manager") and self.scene_manager is not None:

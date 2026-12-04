@@ -20,17 +20,17 @@ class CoverBlocksCommon:
         red_pos, _ = self.reward_manager.func_parser.get_label_pose("red")
         green_pos, _ = self.reward_manager.func_parser.get_label_pose("green")
         blue_pos, _ = self.reward_manager.func_parser.get_label_pose("blue")
-        left_labels, middle_labels, right_labels = ([], [], [])
-        for env_idx in range(self.num_envs):
+        left_labels, middle_labels, right_labels = ([None] * self.num_envs for _ in range(3))
+        for env_idx in self.reward_manager.registration_indices:
             labels_with_x = [
                 ("red", red_pos[env_idx][0]),
                 ("green", green_pos[env_idx][0]),
                 ("blue", blue_pos[env_idx][0]),
             ]
             sorted_labels = sorted(labels_with_x, key=lambda pair: pair[1])
-            left_labels.append(sorted_labels[0][0])
-            middle_labels.append(sorted_labels[1][0])
-            right_labels.append(sorted_labels[2][0])
+            left_labels[env_idx] = sorted_labels[0][0]
+            middle_labels[env_idx] = sorted_labels[1][0]
+            right_labels[env_idx] = sorted_labels[2][0]
         return (left_labels, middle_labels, right_labels)
 
     def run_reward(self):

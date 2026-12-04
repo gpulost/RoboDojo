@@ -38,11 +38,11 @@ class DescManager:
             raise IndexError(f"Requested env_id {env_id} exceeds configured seeds (len={len(self._seeds_per_env)}).")
         seed_everywhere(self._seeds_per_env[env_id])
 
-    def initialize(self, env):
+    def initialize(self, env, *, defer_templates=False):
         self.env = env
         self.layout_manager = env.scene_manager.layout_manager
 
-        if hasattr(self.env, "gen_instruction"):
+        if not defer_templates and hasattr(self.env, "gen_instruction"):
             for env_idx in range(self.num_envs):
                 self.templates[env_idx] = self.env.gen_instruction(env_idx=env_idx)
                 self.get_random_description(env_idx=env_idx)

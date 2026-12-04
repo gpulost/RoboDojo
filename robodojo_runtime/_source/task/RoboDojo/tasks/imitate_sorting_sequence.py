@@ -1,10 +1,9 @@
 import os
 
-import numpy as np
-
 from env.environment.task_env import TaskEnv
 from env.global_configs import *
 from env.reward_manager.reward_manager import RewardManager
+from task.RoboDojo.support_trajectory import support_controls
 from utils.load_file import load_pkl
 
 
@@ -14,6 +13,10 @@ class ImitateSortingSequenceCommon:
         self.reward_manager = RewardManager(self.num_envs)
         self.step_lim = 1600
         self.interact = True
+        self.traj = {"arm": [None] * self.num_envs, "eef": [None] * self.num_envs}
+        self.target_label = [[None] * self.num_envs for _ in range(5)]
+        self.aim_label = [[None] * self.num_envs for _ in range(5)]
+        self.target_place_tag = [[None] * self.num_envs for _ in range(5)]
         self.support_arm_action = [[] for _ in range(self.num_envs)]
         self.query_support_times = [0 for _ in range(self.num_envs)]
         self.support_checked = [False for _ in range(self.num_envs)]
@@ -24,52 +27,31 @@ class ImitateSortingSequenceCommon:
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed, options=options)
-        self.support_arm_action = [[] for _ in range(self.num_envs)]
-        self.query_support_times = [0 for _ in range(self.num_envs)]
-        self.support_checked = [False for _ in range(self.num_envs)]
+        self.reset_episode_state(range(self.num_envs))
         self.reward_manager.reset()
 
+    def reset_episode_state(self, lanes):
+        for lane in lanes:
+            self.support_arm_action[lane] = []
+            self.query_support_times[lane] = 0
+            self.support_checked[lane] = False
+
     def load_support_arm_traj(self):
-        self.traj = {"arm": [], "eef": []}
-        self.target_label, self.aim_label, self.target_place_tag = (
-            [[] for _ in range(5)],
-            [[] for _ in range(5)],
-            [[] for _ in range(5)],
-        )
-        for env_idx in range(self.num_envs):
-            seed = self.get_env_seed(env_idx)
+        # Registered checks retain their own episode's label vectors.
+        self.target_label = [labels.copy() for labels in self.target_label]
+        for env_idx in self.reward_manager.registration_indices:
+            layout_id = self.get_episode_layout_id(env_idx)
             traj_path = os.path.join(
-                ASSETS_PATH, "Traj", f"{BENCHMARK}", "imitate_sorting_sequence", f"{self.eval_seed}", f"{seed}.pkl"
+                ASSETS_PATH, "Traj", BENCHMARK, "imitate_sorting_sequence", str(self.eval_seed), f"{layout_id}.pkl"
             )
             data = load_pkl(traj_path)
-            arm_position, arm_velocity = ([], [])
-            eef_position, eef_velocity = ([], [])
-            for action in data["joint_path"]:
-                for step in action:
-                    arm_state = step["support_arm0_joint_state"]
-                    eef_state = step["support_ee0_joint_state"]
-                    arm_position.append(arm_state["position"])
-                    arm_velocity.append(arm_state["velocity"])
-                    eef_position.append(eef_state["position"])
-                    eef_velocity.append(eef_state["velocity"])
+            controls = support_controls(data["joint_path"])
+            for actor in controls:
+                self.traj[actor][env_idx] = controls[actor]
             for i in range(5):
-                self.target_label[i].append(data["target_label"][i])
-                self.aim_label[i].append(data["aim_label"][i])
-                self.target_place_tag[i].append(data["target_place_tag"][i])
-            self.traj["arm"].append(
-                {
-                    "status": "Success",
-                    "position": np.asarray(arm_position, dtype=np.float32),
-                    "velocity": np.asarray(arm_velocity, dtype=np.float32),
-                }
-            )
-            self.traj["eef"].append(
-                {
-                    "status": "Success",
-                    "position": np.asarray(eef_position, dtype=np.float32),
-                    "velocity": np.asarray(eef_velocity, dtype=np.float32),
-                }
-            )
+                self.target_label[i][env_idx] = data["target_label"][i]
+                self.aim_label[i][env_idx] = data["aim_label"][i]
+                self.target_place_tag[i][env_idx] = data["target_place_tag"][i]
 
     def query_support_arm_traj(self, env_idx):
         if self.query_support_times[env_idx] > 0 or len(self.support_arm_action[env_idx]) > 0:
