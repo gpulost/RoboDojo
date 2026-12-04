@@ -101,7 +101,7 @@ def _verify_receipt(path, source, derived, versions):
     return cases, {source: (source_digest, source_stamp), derived: (derived_digest, derived_stamp)}
 
 
-def _body_identity(prim, derived):
+def _body_identity(prim, derived, declared_mass):
     import omni.timeline
     from omni.physx import get_physx_simulation_interface
     from pxr import Ar, UsdGeom, UsdPhysics, UsdUtils
@@ -114,13 +114,17 @@ def _body_identity(prim, derived):
         raise ValueError("Rigid mass calibration requires a metre/kilogram rigid body")
     # Verify what the live stage composed as well as the loader's file argument.
     # Packaged specs can identify either the package or an inner root layer.
+    local_layers = set(stage.GetLayerStack())
+    sources = set()
     for spec in prim.GetPrimStack():
-        if spec.path.IsRootPrimPath() and spec.layer.realPath:
+        if spec.layer not in local_layers and spec.path.IsRootPrimPath() and spec.layer.realPath:
             outer, _ = Ar.SplitPackageRelativePathOuter(spec.layer.realPath)
-            if Path(outer).resolve() == derived:
-                break
-    else:
-        raise ValueError(f"Rigid body {prim.GetPath()} did not compose the verified derived root layer {derived}")
+            sources.add(Path(outer).resolve())
+    if sources != {derived}:
+        raise ValueError(f"Rigid body {prim.GetPath()} did not compose the verified derived root layer {derived} exclusively")
+    mass_attr = UsdPhysics.MassAPI(prim).GetMassAttr()
+    if mass_attr.GetNumTimeSamples() or mass_attr.Get() != declared_mass:
+        raise ValueError(f"No unique verified mass profile: loader mass {declared_mass} differs from composed mass {mass_attr.Get()}")
     matrix = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(prim))[:3, :3]
     scale = np.linalg.norm(matrix, axis=1)
     if not np.isfinite(scale).all() or (scale <= 0).any():
@@ -199,8 +203,8 @@ class RigidMassProfiles:
                     raise ValueError(f"Rigid asset SHA256 changed after verification: {path}")
                 fingerprints[path] = (digest, current_stamp)
         prim = body.stage.GetPrimAtPath(body.usd_prim_path)
-        scale, instanceable, authored = _body_identity(prim, derived)
         mass = float(np.float32(body.mass))
+        scale, instanceable, authored = _body_identity(prim, derived, mass)
         matches = [corrections for dims, kg, native, original, corrections in candidates
                    if kg == mass and native == instanceable and original == authored
                    and np.allclose(scale, dims, rtol=1e-7, atol=1e-7)]

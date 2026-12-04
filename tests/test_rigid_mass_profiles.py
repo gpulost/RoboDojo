@@ -126,3 +126,58 @@ def test_replacement_or_retarget_never_skips_a_configured_body(inputs):
     (root / "derived.usdz").write_bytes(b"different")
     with pytest.raises(ValueError, match="SHA256 changed"):
         registry.apply(body)
+
+
+def test_live_composition_identity_mass_and_attach_guard(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+    pytest.importorskip("pxr")
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdUtils
+
+    timeline = SimpleNamespace(is_stopped=lambda: True)
+    physics = SimpleNamespace(get_attached_stage=lambda: 0)
+    omni = ModuleType("omni")
+    omni.timeline = ModuleType("omni.timeline")
+    omni.timeline.get_timeline_interface = lambda: timeline
+    omni.physx = ModuleType("omni.physx")
+    omni.physx.get_physx_simulation_interface = lambda: physics
+    for module in (omni, omni.timeline, omni.physx):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def asset(name):
+        path = tmp_path / name
+        layer = Usd.Stage.CreateNew(str(path))
+        root = UsdGeom.Xform.Define(layer, "/Asset").GetPrim()
+        layer.SetDefaultPrim(root)
+        UsdPhysics.RigidBodyAPI.Apply(root)
+        UsdPhysics.MassAPI.Apply(root).CreateMassAttr(.125)
+        layer.GetRootLayer().Save()
+        return path
+
+    selected, other = asset("selected.usda"), asset("other.usda")
+    stage = Usd.Stage.CreateInMemory()
+    cache = UsdUtils.StageCache.Get()
+    stage_id = cache.Insert(stage)
+    try:
+        UsdGeom.SetStageMetersPerUnit(stage, 1.)
+        parent = UsdGeom.Xform.Define(stage, "/RotatedParent")
+        parent.AddRotateZOp().Set(37.)
+        body = UsdGeom.Xform.Define(stage, "/RotatedParent/Body")
+        prim = body.GetPrim()
+        prim.GetReferences().AddReference(str(selected))
+        body.AddScaleOp().Set(Gf.Vec3f(.5, 1., 2.))
+        scale, native, authored = profiles._body_identity(prim, selected, .125)
+        np.testing.assert_allclose(scale, [.5, 1., 2.])
+        assert not native and authored == {}
+        with pytest.raises(ValueError, match="composed mass"):
+            profiles._body_identity(prim, selected, .25)
+        with pytest.raises(ValueError, match="derived root"):
+            profiles._body_identity(prim, other, .125)
+        prim.GetReferences().AddReference(str(other))
+        with pytest.raises(ValueError, match="exclusively"):
+            profiles._body_identity(prim, selected, .125)
+        physics.get_attached_stage = stage_id.ToLongInt
+        with pytest.raises(ValueError, match="before the stage attaches"):
+            profiles._body_identity(prim, selected, .125)
+    finally:
+        cache.Erase(stage)
