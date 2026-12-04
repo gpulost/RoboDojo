@@ -124,3 +124,12 @@ def test_fluid_binds_requested_mdl_with_cold_commands(monkeypatch, tmp_path):
     ]
     pbd = omni.physx.scripts.particleUtils.add_pbd_particle_material.call_args
     assert pbd.kwargs["stage"] is stage and pbd.kwargs["path"] == material
+
+    # The fallback must use the configured asset mount, independent of cwd.
+    default_mdl = str(tmp_path / "Assets" / "Material" / "Fluid" / "Linen_Blue.mdl")
+    monkeypatch.setitem(sys.modules, "env.global_configs", SimpleNamespace(ASSETS_PATH=str(tmp_path / "Assets")))
+    actor.instance_config = {"visual": {}}
+    shader.GetSourceAsset.return_value = SimpleNamespace(path=default_mdl, resolvedPath="")
+    scene_utils.create_mdl_material.reset_mock()
+    fluid.FluidObject._apply_material(actor)
+    scene_utils.create_mdl_material.assert_called_once_with(default_mdl, "Linen_Blue", material)
