@@ -79,9 +79,9 @@ class TaskEnv(BaseEnv):
 
     def get_episode_layout_id(self, env_idx):
         """A support demonstration belongs to the layout even when the simulation seed varies."""
-        if hasattr(self, "_episode_layout_ids"):
+        if env_idx in getattr(self, "_episode_layout_ids", {}):
             return self._episode_layout_ids[env_idx]
-        return self.get_env_seed(env_idx)
+        return self.seed_manager.get_layout_file_id(self.get_env_seed(env_idx))
 
     def update_seed(self, seed: Any | None = None):
         super().update_seed(seed)

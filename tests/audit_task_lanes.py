@@ -204,6 +204,7 @@ def audit_variant(task, layouts, load_demo):
         reward.initialize(env)
         env.obs_manager.initialize(env, defer_templates=True)
         scene = env.scene_manager.layout_manager
+        queue_index = {env.seed_manager.get_layout_file_id(i): i for i in env.seed_manager.seed_info}
 
         def reset(lane, idx):
             scene.allowed = {lane}
@@ -211,7 +212,7 @@ def audit_variant(task, layouts, load_demo):
             env.seeds[lane] = 10_000 + 7 * idx
             instruction = env.obs_manager.sample_lane_instruction(lane, env.seeds[lane])
             assert instruction and "<" not in instruction and ">" not in instruction, repr(instruction)
-            env.reset_task_lanes([lane], [idx])
+            env.reset_task_lanes([lane], [queue_index[idx]])
             assert reward.check_list[lane] or reward.final_check_list[lane] or reward.trigger_check_list[lane]
 
         reset(2, min(layouts))
@@ -231,6 +232,7 @@ def main():
     parser.add_argument("--assets-root", required=True, type=Path)
     parser.add_argument("--layout-manifest", required=True, type=Path)
     parser.add_argument("--trajectory-manifest", required=True, type=Path)
+    parser.add_argument("--tasks", nargs="+", help="Audit only these task variants")
     parser.add_argument("--layout-ids", nargs="+", type=int, default=[0, 1, 2])
     args = parser.parse_args()
     root = args.assets_root.resolve()
@@ -242,11 +244,16 @@ def main():
     sys.modules["utils.cluttered_generator"] = SimpleNamespace(UnStableError=RuntimeError)
     sys.modules["env.seeding"] = SimpleNamespace(seed_everywhere=lambda *_: None)
     tasks = sorted(p.stem for p in (SOURCE / "task/RoboDojo/tasks").glob("*.py"))
+    if args.tasks:
+        unknown = set(args.tasks) - set(tasks)
+        if unknown:
+            raise ValueError(f"Unknown tasks: {sorted(unknown)}")
+        tasks = args.tasks
     layouts = {task: {} for task in tasks}
     for record in json.loads(args.layout_manifest.read_bytes()):
         task, number = Path(record["path"]).stem.rsplit("_", 1)
         idx = int(number)
-        if idx in args.layout_ids:
+        if task in layouts and idx in args.layout_ids:
             raw = verified_bytes(root, record)
             if raw is None:
                 raise ValueError(f"Missing or unverified layout {record['path']}")

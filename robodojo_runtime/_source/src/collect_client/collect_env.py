@@ -130,6 +130,7 @@ def create_collect_env(config, app, **kwargs):
         # ---------------- lifecycle ----------------
         def reset(self, seed=None, options=None):
             self.traj_recorder.reset_all()
+            self._episode_layout_ids = {}
             if self.random_mode:
                 # Fresh random layout + scene per episode: bypass the saved
                 # eval-layout queue and let the layout manager sample object
@@ -182,7 +183,8 @@ def create_collect_env(config, app, **kwargs):
 
         def reset_task_lanes(self, lanes, layout_ids):
             """Rebuild the selected lanes' task state from their active layouts and poses."""
-            layout_by_lane = dict(zip(lanes, layout_ids, strict=True))
+            layout_by_lane = {lane: self.seed_manager.get_layout_file_id(index)
+                              for lane, index in zip(lanes, layout_ids, strict=True)}
             reward = self.reward_manager
             with reward.registration_lanes(lanes):
                 if not hasattr(self, "_episode_layout_ids"):

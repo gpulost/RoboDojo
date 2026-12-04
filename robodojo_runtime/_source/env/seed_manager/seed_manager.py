@@ -37,10 +37,8 @@ class SeedManager:
             key=lambda p: int(p.stem.rsplit("_", 1)[-1]),
         )
 
-        matching_files = [str(p) for p in matching_files]
-        self.seed_info = {}
-        for idx, file_path in enumerate(matching_files):
-            self.seed_info[idx] = {"scene_layout": file_path}
+        self.seed_info = {idx: {"scene_layout": str(path), "file_id": int(path.stem.rsplit("_", 1)[1])}
+                          for idx, path in enumerate(matching_files)}
 
         all_layout_ids = list(range(len(matching_files)))
         excluded = set(int(s) for s in (completed_layout_ids or [])) | set(int(s) for s in (abandoned_layout_ids or []))
@@ -91,6 +89,10 @@ class SeedManager:
         self.idx += self.num_envs
         self._current_batch_seeds = batch
         return batch
+
+    def get_layout_file_id(self, index: int) -> int:
+        """Map a queue index to the numeric suffix used by external episode assets."""
+        return self.seed_info[index]["file_id"]
 
     def get_seed_scene_info(self, seed: int) -> Dict[str, Any]:
         seed_info = self.seed_info.get(seed)

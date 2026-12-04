@@ -64,7 +64,7 @@ def native_scene():
     env.take_action_cnt = [0]
     env.end_flag = [False]
     env.seed_manager = SimpleNamespace(
-        seed_info={0: {}}, get_seed_scene_info=lambda seed: {"template": seed}
+        seed_info={0: {}}, get_seed_scene_info=lambda seed: {"template": seed}, get_layout_file_id=lambda index: 19
     )
     env.traj_recorder = SimpleNamespace(reset_all=lambda: events.append("recorder"))
     env.scene_manager = SimpleNamespace(

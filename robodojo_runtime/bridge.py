@@ -61,9 +61,10 @@ def _shared_world_camera_mode(task_config: dict) -> str:
 
 def _random_reset(env) -> None:
     """Choose a saved template and a fresh simulation seed for each reset."""
-    template = env.seed_manager.get_seed_scene_info(
-        random.randrange(len(env.seed_manager.seed_info))
-    )
+    index = random.randrange(len(env.seed_manager.seed_info))
+    template = env.seed_manager.get_seed_scene_info(index)
+    file_id = env.seed_manager.get_layout_file_id(index)
+    env._episode_layout_ids = dict.fromkeys(range(env.num_envs), file_id)
     fresh = [random.randrange(0, 1_000_000_000) for _ in range(env.num_envs)]
     _reset_layouts(env, [template] * env.num_envs, fresh)
 

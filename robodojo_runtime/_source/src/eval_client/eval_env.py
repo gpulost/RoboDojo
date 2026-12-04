@@ -219,6 +219,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
         def reset(self, seed=None, options=None):
             self.traj_recorder.reset_all()
+            self._episode_layout_ids = {}
             if os.environ.get("ROBODOJO_RANDOM") == "1":
                 # Random-layout rollout.  put_bottles has no official _random
                 # layout set; a std layout JSON only stores the placement
@@ -229,9 +230,10 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 # random_mode in collect_env had that bug.)
                 import random as _random
 
-                template = self.seed_manager.get_seed_scene_info(
-                    _random.randrange(len(self.seed_manager.seed_info))
-                )
+                index = _random.randrange(len(self.seed_manager.seed_info))
+                template = self.seed_manager.get_seed_scene_info(index)
+                file_id = self.seed_manager.get_layout_file_id(index)
+                self._episode_layout_ids = dict.fromkeys(range(self.num_envs), file_id)
                 fresh = [_random.randrange(0, 1_000_000_000) for _ in range(self.num_envs)]
                 self.env_seeds = fresh
                 self.success = [True] * self.num_envs
