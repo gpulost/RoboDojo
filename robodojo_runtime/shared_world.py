@@ -687,6 +687,10 @@ class SharedWorld(NativeEnv):
                 bindings = getattr(getattr(self.env, "scene_manager", None), "shared_layouts", None)
                 if bindings is not None:
                     info["dynamic_child_bodies"] = bindings.dynamic_child_states()
+                    if os.environ.get("ROBODOJO_WORLD_TOPOLOGY_AUDIT") == "1":
+                        from .topology_audit import lane_state
+                        info["lane_state_audit"] = [lane_state(self, lane) for lane in range(self.env.num_envs)]
+                        info["last_reset_audit"] = deepcopy(self._last_reset_audit)
         return [info]
 
     def _require_usable(self):
@@ -767,6 +771,12 @@ class SharedWorld(NativeEnv):
                     rng = pending_rngs[lanes[i]]
                     layout_ids[i] = rng.randrange(inventory_size)
                     seeds[i] = rng.randrange(1_000_000_000)
+        audit = states is None and os.environ.get("ROBODOJO_WORLD_TOPOLOGY_AUDIT") == "1"
+        if audit:
+            from .topology_audit import finish_reset, global_rng_state, lane_state
+            global_before = global_rng_state() if env.sim is not None else None
+            peer_audit = {i: lane_state(self, i) for i in range(env.num_envs)
+                          if i not in lanes and self._initialized[i]}
         self._usable = False
         if states is None:
             self._apply_reset(lanes, layouts, seeds, states, layout_ids=layout_ids)
@@ -774,7 +784,6 @@ class SharedWorld(NativeEnv):
             self._apply_reset(lanes, layouts, seeds, states)
         for lane, rng in pending_rngs.items():
             self._layout_rngs[lane].setstate(rng.getstate())
-        self._usable = True
         self._fixtures = fixtures
         for lane in lanes:
             self._initialized[lane] = True
@@ -785,6 +794,9 @@ class SharedWorld(NativeEnv):
             self._episode_metadata = [None] * len(self._initialized)
         for lane, layout_id, seed in zip(lanes, layout_ids, seeds, strict=True):
             self._episode_metadata[lane] = {"layout_id": int(layout_id), "sim_seed": int(seed)}
+        if audit:
+            self._last_reset_audit = finish_reset(self, lanes, layouts, peer_audit, global_before)
+        self._usable = True
         if _warm_reset_extra_captures(self.task_config):
             if not hasattr(self, "_warm_reset_pending"):
                 self._warm_reset_pending = set()
