@@ -10,10 +10,11 @@ from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
 from isaacsim.core.utils.string import find_unique_string_name
 import numpy as np
 from omegaconf import DictConfig
-import omni.kit.commands
 import omni.usd
 from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 import torch
+
+from robodojo_runtime.mdl_material import bind_verified_material, referenced_material_prim
 
 
 class GeometryObject(SingleGeometryPrim):
@@ -149,20 +150,11 @@ class GeometryObject(SingleGeometryPrim):
                 is_unique_fn=lambda x: not is_prim_path_valid(x),
             )
         material_prim = get_prim_at_path(self.color_material_path)
-        if not material_prim:
-            material = PreviewSurface(prim_path=self.color_material_path, color=torch.tensor(color_rgb))
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.prim.GetPath(),
-                material_path=self.color_material_path,
-                strength=UsdShade.Tokens.strongerThanDescendants,
-            )
+        if material_prim:
+            PreviewSurface(prim_path=self.color_material_path).set_color(np.array(color_rgb))
         else:
-            material = PreviewSurface(prim_path=self.color_material_path)
-            try:
-                material.set_color(np.array(color_rgb))
-            except Exception as e:
-                print(f"Error setting color for material {self.color_material_path}: {e}")
+            PreviewSurface(prim_path=self.color_material_path, color=torch.tensor(color_rgb))
+        bind_verified_material(self.prim.GetPath(), self.color_material_path, UsdShade.Tokens.strongerThanDescendants)
 
     def _apply_visual_material(self, material_path: str):
         self.visual_material_path = find_unique_string_name(
@@ -170,29 +162,14 @@ class GeometryObject(SingleGeometryPrim):
         )
         add_reference_to_stage(usd_path=material_path, prim_path=self.visual_material_path)
         visual_material_ref_prim = prims_utils.get_prim_at_path(self.visual_material_path)
-        material_children = prims_utils.get_prim_children(visual_material_ref_prim)
-        if not material_children:
-            print(f"Warning: Material USD at {material_path} has no child prims to bind.")
-            return
-        self.material_prim = material_children[0]
+        self.material_prim = referenced_material_prim(visual_material_ref_prim, material_path)
         self.material_prim_path = self.material_prim.GetPath()
         self.visual_material = PreviewSurface(self.material_prim_path)
-        object_prim = self.prim
-        omni.kit.commands.execute(
-            "BindMaterialCommand",
-            prim_path=object_prim.GetPath(),
-            material_path=self.material_prim_path,
-            strength=UsdShade.Tokens.strongerThanDescendants,
-        )
-        children_prims = prims_utils.get_prim_children(object_prim)
-        for prim in children_prims:
+        strength = UsdShade.Tokens.strongerThanDescendants
+        bind_verified_material(self.prim.GetPath(), self.material_prim_path, strength)
+        for prim in prims_utils.get_prim_children(self.prim):
             if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
-                omni.kit.commands.execute(
-                    "BindMaterialCommand",
-                    prim_path=prim.GetPath(),
-                    material_path=self.material_prim_path,
-                    strength=UsdShade.Tokens.strongerThanDescendants,
-                )
+                bind_verified_material(prim.GetPath(), self.material_prim_path, strength)
 
     def _apply_default_material(self, material_name: str = "default_material", prim_path: str = None) -> str:
         """Creates a default PreviewSurface material (no color) and binds it to the prim.
@@ -211,12 +188,7 @@ class GeometryObject(SingleGeometryPrim):
             prim_path = self.prim.GetPath()
         opaque_mtl_path = f"{self.usd_prim_path}/Looks/{material_name}"
         PreviewSurface(prim_path=opaque_mtl_path)
-        omni.kit.commands.execute(
-            "BindMaterialCommand",
-            prim_path=prim_path,
-            material_path=opaque_mtl_path,
-            strength=UsdShade.Tokens.strongerThanDescendants,
-        )
+        bind_verified_material(prim_path, opaque_mtl_path, UsdShade.Tokens.strongerThanDescendants)
         return opaque_mtl_path
 
     def apply_saved_pose(self):

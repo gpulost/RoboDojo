@@ -9,9 +9,10 @@ from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
 from isaacsim.core.utils.string import find_unique_string_name
 import numpy as np
 from omegaconf import DictConfig
-import omni.kit.commands
 from pxr import PhysxSchema, Usd, UsdGeom, UsdShade, Vt
 import torch
+
+from robodojo_runtime.mdl_material import bind_verified_material, referenced_material_prim
 
 
 class GarmentObject(SingleClothPrim):
@@ -195,31 +196,21 @@ class GarmentObject(SingleClothPrim):
             is_unique_fn=lambda x: not is_prim_path_valid(x),
         )
         material_prim = get_prim_at_path(material_path)
-        if not material_prim:
-            material = PreviewSurface(prim_path=material_path, color=torch.tensor(color))
-            # Bind the new material to the geometry prim and its submeshes
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.mesh_prim_path,  # Bind to the mesh prim
-                material_path=material_path,
-                strength=UsdShade.Tokens.strongerThanDescendants,
-            )
-            # Also bind to submeshes if they exist
-            mesh_prim_to_bind = prims_utils.get_prim_at_path(self.mesh_prim_path)
-            if mesh_prim_to_bind:
-                garment_submesh = prims_utils.get_prim_children(mesh_prim_to_bind)
-                if len(garment_submesh) > 0:
-                    for sub_prim in garment_submesh:
-                        if sub_prim.IsA(UsdGeom.Gprim):
-                            omni.kit.commands.execute(
-                                "BindMaterialCommand",
-                                prim_path=sub_prim.GetPath(),
-                                material_path=material_path,
-                                strength=UsdShade.Tokens.strongerThanDescendants,
-                            )
+        if material_prim:
+            PreviewSurface(prim_path=material_path).set_color(np.array(color))
         else:
-            material = PreviewSurface(prim_path=material_path)
-            material.set_color(np.array(color))
+            PreviewSurface(prim_path=material_path, color=torch.tensor(color))
+        self._bind_mesh_material(material_path)
+
+    def _bind_mesh_material(self, material_path):
+        mesh = get_prim_at_path(self.mesh_prim_path)
+        if not mesh:
+            raise RuntimeError(f"Cannot bind garment material to missing mesh {self.mesh_prim_path}")
+        strength = UsdShade.Tokens.strongerThanDescendants
+        bind_verified_material(self.mesh_prim_path, material_path, strength)
+        for child in prims_utils.get_prim_children(mesh):
+            if child.IsA(UsdGeom.Gprim):
+                bind_verified_material(child.GetPath(), material_path, strength)
 
     def _find_first_mesh_in_hierarchy(self, prim_path: str) -> str:
         """Recursively searches for the first prim of type UsdGeom.Mesh under the given path."""
@@ -320,43 +311,10 @@ class GarmentObject(SingleClothPrim):
         add_reference_to_stage(usd_path=material_path, prim_path=self.visual_material_path)
 
         self.visual_material_prim = prims_utils.get_prim_at_path(self.visual_material_path)
-        # Check if visual_material_prim is valid and has children
-        if not self.visual_material_prim or not self.visual_material_prim.IsValid():
-            print(f"Warning: Could not get valid prim at {self.visual_material_path}")
-            return
-        children = prims_utils.get_prim_children(self.visual_material_prim)
-        if not children:
-            print(f"Warning: Material prim at {self.visual_material_path} has no children.")
-            return
-
-        self.material_prim = children[0]
+        self.material_prim = referenced_material_prim(self.visual_material_prim, material_path)
         self.material_prim_path = self.material_prim.GetPath()
         self.visual_material = PreviewSurface(self.material_prim_path)
-
-        mesh_prim_to_bind = prims_utils.get_prim_at_path(self.mesh_prim_path)
-        if not mesh_prim_to_bind:
-            print(f"Warning: Could not find mesh prim at {self.mesh_prim_path} to bind material.")
-            return
-
-        # Apply material to main mesh with strongerThanDescendants
-        omni.kit.commands.execute(
-            "BindMaterialCommand",
-            prim_path=self.mesh_prim_path,
-            material_path=self.material_prim_path,
-            strength=UsdShade.Tokens.strongerThanDescendants,
-        )
-
-        # Apply material to submeshes if any, also with strongerThanDescendants
-        garment_submesh = prims_utils.get_prim_children(mesh_prim_to_bind)
-        if len(garment_submesh) > 0:
-            for prim in garment_submesh:
-                if prim.IsA(UsdGeom.Gprim):
-                    omni.kit.commands.execute(
-                        "BindMaterialCommand",
-                        prim_path=prim.GetPath(),
-                        material_path=self.material_prim_path,
-                        strength=UsdShade.Tokens.strongerThanDescendants,
-                    )
+        self._bind_mesh_material(self.material_prim_path)
 
     def _extract_env_id_from_prim_path(self):
         """get env_id from prim_path"""

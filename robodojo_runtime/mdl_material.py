@@ -52,7 +52,20 @@ def create_verified_mdl(mdl_path, mdl_name, material_path):
     return material
 
 
-def bind_verified_mdl(prim_path, material_path, strength=None):
+def referenced_material_prim(root, source_path):
+    """Return the material authored by a referenced USD wrapper or material root."""
+    from pxr import UsdShade
+
+    if root and root.IsA(UsdShade.Material):
+        return root
+    if root:
+        for child in root.GetChildren():
+            if child.IsA(UsdShade.Material):
+                return child
+    raise RuntimeError(f"Referenced USD has no bindable material: {source_path}")
+
+
+def bind_verified_material(prim_path, material_path, strength=None):
     """Bind the requested material and fail if the resulting binding differs."""
     import omni.kit.commands as commands
     import omni.usd
@@ -64,8 +77,12 @@ def bind_verified_mdl(prim_path, material_path, strength=None):
     ok, _ = commands.execute("BindMaterialCommand", prim_path=prim_path,
                              material_path=material_path, **options)
     if not ok:
-        raise RuntimeError(f"Failed to bind MDL {material_path} to {prim_path}")
+        raise RuntimeError(f"Failed to bind material {material_path} to {prim_path}")
     prim = omni.usd.get_context().get_stage().GetPrimAtPath(prim_path)
     bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
     if not bound or str(bound.GetPath()) != str(material_path):
-        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
+        raise RuntimeError(f"Material binding mismatch for {prim_path}: expected {material_path}")
+
+
+# Existing fixture and fluid callers use the MDL-specific spelling.
+bind_verified_mdl = bind_verified_material
