@@ -9,6 +9,7 @@ from omegaconf import DictConfig
 from pxr import UsdGeom
 
 from env.scene_manager.objects.articulation import ArticulationObject
+from robodojo_runtime.articulation_drives import read_drives
 from robodojo_runtime.layout_pool import FIXTURE_TYPES, OBJECT_TYPES, fixture_key, iter_slots
 from robodojo_runtime.rotations import ROTATION_TOLERANCE_RAD, rotation_error_radians
 from utils.path import deep_resolve_paths
@@ -212,9 +213,8 @@ class SharedLayoutBindings:
                     checks.append(("orientation", quat, target if np.dot(quat, target) >= 0 else -target))
                     if kind == "Articulation":
                         velocities = self._array(obj.get_joint_velocities())
-                        view = obj._articulation_view._physics_view
-                        for field, target in obj.initial_drives.items():
-                            checks.append((field, getattr(view, f"get_dof_{field}")(), target))
+                        drives = read_drives(obj._articulation_view._physics_view)
+                        checks.extend((field, value, obj.initial_drives[field]) for field, value in drives.items())
                         checks.extend((("root_linear_velocity", obj.get_linear_velocity(), obj._default_linear_velocity),
                                        ("root_angular_velocity", obj.get_angular_velocity(), obj._default_angular_velocity)))
                         checks.extend((("joint_positions", obj.get_joint_positions(), obj.initial_joint_positions),
@@ -255,8 +255,7 @@ class SharedLayoutBindings:
                 if kind == "Articulation":
                     components += (obj.get_joint_positions(), obj.get_joint_velocities(),
                                    obj.get_linear_velocity(), obj.get_angular_velocity())
-                    view = obj._articulation_view._physics_view
-                    components += tuple(getattr(view, f"get_dof_{field}")() for field in obj.initial_drives)
+                    components += tuple(read_drives(obj._articulation_view._physics_view).values())
                 elif kind == "Garment":
                     mesh = UsdGeom.Mesh.Get(obj.stage, obj.mesh_prim_path)
                     components += (mesh.GetPointsAttr().Get(), mesh.GetVelocitiesAttr().Get())
