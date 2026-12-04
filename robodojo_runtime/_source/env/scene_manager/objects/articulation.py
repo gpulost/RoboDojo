@@ -235,6 +235,10 @@ class ArticulationObject(SingleArticulation):
         self.upper_joint_positions = self.dof_properties["upper"].copy()
         self.lower_joint_positions = self.dof_properties["lower"].copy()
         self.initial_joint_positions = self.get_current_joint_positions()
+        if not update_app:
+            view = self._articulation_view._physics_view
+            self.initial_drives = {field: getattr(view, f"get_dof_{field}")().clone()
+                                   for field in ("position_targets", "velocity_targets", "actuation_forces")}
         self.app = omni.kit.app.get_app()
         if update_app:
             self.app.update()
@@ -262,6 +266,10 @@ class ArticulationObject(SingleArticulation):
         self.set_current_joint_positions(self.initial_joint_positions)
         if not update_app:
             self.set_joint_velocities(torch.zeros_like(torch.as_tensor(self.initial_joint_positions)))
+            view = self._articulation_view._physics_view
+            for field, target in self.initial_drives.items():
+                indices = torch.tensor([0], dtype=torch.int32, device=target.device)
+                getattr(view, f"set_dof_{field}")(target, indices)
         pos = self.default_pos
         ori = self.default_ori
         scale = self.init_scale

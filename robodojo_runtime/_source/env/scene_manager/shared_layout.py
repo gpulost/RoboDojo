@@ -212,6 +212,11 @@ class SharedLayoutBindings:
                     checks.append(("orientation", quat, target if np.dot(quat, target) >= 0 else -target))
                     if kind == "Articulation":
                         velocities = self._array(obj.get_joint_velocities())
+                        view = obj._articulation_view._physics_view
+                        for field, target in obj.initial_drives.items():
+                            checks.append((field, getattr(view, f"get_dof_{field}")(), target))
+                        checks.extend((("root_linear_velocity", obj.get_linear_velocity(), obj._default_linear_velocity),
+                                       ("root_angular_velocity", obj.get_angular_velocity(), obj._default_angular_velocity)))
                         checks.extend((("joint_positions", obj.get_joint_positions(), obj.initial_joint_positions),
                                        ("joint_velocities", velocities, np.zeros_like(velocities))))
                 checks.append(("position", pos, expected_pos))
@@ -250,6 +255,8 @@ class SharedLayoutBindings:
                 if kind == "Articulation":
                     components += (obj.get_joint_positions(), obj.get_joint_velocities(),
                                    obj.get_linear_velocity(), obj.get_angular_velocity())
+                    view = obj._articulation_view._physics_view
+                    components += tuple(getattr(view, f"get_dof_{field}")() for field in obj.initial_drives)
                 elif kind == "Garment":
                     mesh = UsdGeom.Mesh.Get(obj.stage, obj.mesh_prim_path)
                     components += (mesh.GetPointsAttr().Get(), mesh.GetVelocitiesAttr().Get())
