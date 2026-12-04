@@ -7,6 +7,8 @@ import random
 
 import numpy as np
 
+from robodojo_runtime.rotations import ROTATION_TOLERANCE_RAD, rotation_error_radians
+
 
 def _digest(value, unsupported):
     def encode(item):
@@ -59,8 +61,7 @@ def _fixture_values(bindings, lane, *, verify=False, layout=None):
                 expected = bindings._array(position) if active else [0., 0., -20000. - 100. * index]
                 orient = bindings._array(rotation)
                 if (visible != active or not np.allclose(pos, expected, atol=1e-5, rtol=0)
-                    or (active and not np.allclose(rot, orient if np.dot(rot, orient) >= 0 else -orient,
-                                                   atol=1e-5, rtol=0))):
+                    or (active and rotation_error_radians(rot, orient) > ROTATION_TOLERANCE_RAD)):
                     raise RuntimeError(f"Fixture visibility or transform differs in lane {lane} for {kind} slot {index}")
     return values
 
@@ -97,8 +98,7 @@ def _particle_state(bindings, lane, *, verify=False):
             if verify:
                 target = np.array(obj.init_ori, dtype=float, copy=True)
                 target /= np.linalg.norm(target)
-                if not (np.allclose(rotation, target if np.dot(rotation, target) >= 0 else -target,
-                                    atol=1e-5, rtol=0) and
+                if not (rotation_error_radians(rotation, target) <= ROTATION_TOLERANCE_RAD and
                         np.allclose(scale, np.asarray(obj.init_scale) * obj.visual_scale, atol=1e-5, rtol=0)):
                     raise RuntimeError(f"Fluid orientation or scale differs in lane {lane}")
     return values

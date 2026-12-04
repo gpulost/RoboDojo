@@ -10,6 +10,7 @@ from pxr import UsdGeom
 
 from env.scene_manager.objects.articulation import ArticulationObject
 from robodojo_runtime.layout_pool import FIXTURE_TYPES, OBJECT_TYPES, fixture_key, iter_slots
+from robodojo_runtime.rotations import ROTATION_TOLERANCE_RAD, rotation_error_radians
 from utils.path import deep_resolve_paths
 
 
@@ -217,7 +218,10 @@ class SharedLayoutBindings:
                 for field, actual, expected in checks:
                     actual = self._array(actual)
                     expected = self._array(expected)
-                    if actual.shape != expected.shape or not np.allclose(actual, expected, atol=1e-5, rtol=0):
+                    equal = (actual.shape == expected.shape and
+                             (rotation_error_radians(actual, expected) <= ROTATION_TOLERANCE_RAD
+                              if field == "orientation" else np.allclose(actual, expected, atol=1e-5, rtol=0)))
+                    if not equal:
                         raise RuntimeError(
                             f"Saved {kind} {field} diverged in lane {lane}: {name}; "
                             f"actual{actual.shape}={np.array2string(actual, precision=9, threshold=8)}, "
