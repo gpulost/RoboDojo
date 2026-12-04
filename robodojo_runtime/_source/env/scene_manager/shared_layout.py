@@ -321,7 +321,8 @@ class SharedLayoutBindings:
                     if kind in ("Garment", "Fluid"):
                         obj.init_pos = record["default_pos"]
                         obj.init_ori = unit_orientation
-                        obj.set_particle_simulation(True)
+                        if kind == "Fluid":
+                            obj.set_particle_simulation(True)
                     else:
                         obj.default_pos = record["default_pos"]
                         obj.default_ori = unit_orientation

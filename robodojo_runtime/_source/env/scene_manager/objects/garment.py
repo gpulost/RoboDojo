@@ -267,19 +267,25 @@ class GarmentObject(SingleClothPrim):
         api.CreateParticleEnabledAttr().Set(enabled)
 
     def apply_saved_pose(self):
-        self.reset()
-        if hasattr(self, "_authored_points"):
-            mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
-            velocities = np.zeros_like(self.initial_points_positions, dtype=np.float32)
-            mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocities.reshape(-1, 3)))
-        position = self.init_pos
-        orientation = self.init_ori
-        scale = self.init_scale
-
-        position = np.array(position, dtype=np.float32) + self.env_origin
-        self.set_world_pose(position, orientation)
+        pooled = hasattr(self, "_authored_points")
+        if pooled:
+            self.set_particle_simulation(False)
+        else:
+            self.reset()
+        position = np.array(self.init_pos, dtype=np.float32) + self.env_origin
+        self.set_world_pose(position, self.init_ori)
         if hasattr(self, "set_local_scale"):
-            self.set_local_scale(scale)
+            self.set_local_scale(self.init_scale)
+        if pooled:
+            # PhysX cloth particles live in world space. Their source points
+            # are mesh-local and must be submitted under the final mesh xform.
+            from omni.physx import get_physx_simulation_interface
+            mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
+            mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(self._authored_points))
+            velocities = np.zeros_like(self._authored_points)
+            mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocities))
+            get_physx_simulation_interface().flush_changes()
+            self.set_particle_simulation(True)
 
     def sample_mesh_vertices(self):
         """Return mesh points in world and local space."""
