@@ -11,6 +11,7 @@ import omni.usd
 from pxr import Gf, Usd, UsdGeom
 import torch
 
+from env.scene_manager.dynamic_bodies import DynamicChildBody
 from env.scene_manager.layout_manager import LayoutManager
 
 
@@ -26,6 +27,7 @@ class DynamicObject(_SinglePrimWrapper):
         default_pos: tuple,
         default_ori: tuple,
         scale: tuple,
+        pooled: bool = False,
     ):
         if not usd_path:
             raise ValueError("DynamicObject requires a valid usd_path.")
@@ -74,10 +76,13 @@ class DynamicObject(_SinglePrimWrapper):
             reset_xform_properties=True,
         )
         super().__init__(view=self._xform_prim_view)
+        self.child_bodies = DynamicChildBody.capture(prim) if pooled else []
 
     def initialize(self):
         self.physics_sim_view = SimulationManager.get_physics_sim_view()
         super().initialize(physics_sim_view=self.physics_sim_view)
+        for body in self.child_bodies:
+            body.initialize(self.physics_sim_view)
 
     def _find_first_mesh_in_hierarchy(self, prim_path: str) -> str | None:
         start_prim = get_prim_at_path(prim_path)

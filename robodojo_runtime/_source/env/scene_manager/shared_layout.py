@@ -133,7 +133,13 @@ class SharedLayoutBindings:
             obj.set_world_pose(position=far + obj.env_origin.detach().cpu().numpy())
         else:
             obj.set_local_pose(translation=far)
-        UsdGeom.Imageable(obj.stage.GetPrimAtPath(obj.usd_prim_path)).MakeInvisible()
+        root = obj.stage.GetPrimAtPath(obj.usd_prim_path)
+        if kind == "Dynamic":
+            world = UsdGeom.XformCache().GetLocalToWorldTransform(root)
+            for body in obj.child_bodies:
+                body.restore_usd()
+                body.reset(False, world)
+        UsdGeom.Imageable(root).MakeInvisible()
 
     @staticmethod
     def _array(value):
@@ -141,9 +147,38 @@ class SharedLayoutBindings:
             value = value.detach().cpu().numpy()
         return np.array(value, copy=True)
 
+    def _dynamic_slots(self, lane):
+        for slot, (_, obj, _) in self.objects[lane].items():
+            if slot[0] == "Dynamic":
+                yield obj, slot in self.active[lane]
+
+    def reset_dynamic_bodies(self, lanes):
+        cache = UsdGeom.XformCache()
+        for lane in lanes:
+            for obj, active in self._dynamic_slots(lane):
+                root = obj.stage.GetPrimAtPath(obj.usd_prim_path)
+                world = cache.GetLocalToWorldTransform(root)
+                for body in obj.child_bodies:
+                    body.reset(active, world)
+
+    def dynamic_child_states(self):
+        states = []
+        for lane in range(self.scene.num_envs):
+            bodies = [dict(active=active, expected_pose_xyzw=body.expected_pose.tolist(),
+                           expected_velocity=body.expected_velocity.tolist(),
+                           expected_simulation_disabled=body.expected_disabled, **body.read())
+                      for obj, active in self._dynamic_slots(lane) for body in obj.child_bodies]
+            bodies.sort(key=lambda body: body["path"])
+            active_count = sum(body["active"] for body in bodies)
+            states.append(dict(active_count=active_count, parked_count=len(bodies) - active_count, bodies=bodies))
+        return states
+
     def verify_saved_poses(self, lanes):
         """Check placed native wrappers after USD and PhysX publish the reset."""
         for lane in lanes:
+            for obj, _ in self._dynamic_slots(lane):
+                for body in obj.child_bodies:
+                    body.verify(lane)
             for slot in self.active[lane]:
                 kind = slot[0]
                 if kind == "Rigid":
@@ -188,6 +223,11 @@ class SharedLayoutBindings:
     def snapshot(self, lane):
         """Read non-rigid peer state for the first live partial reset audit."""
         values = {}
+        for obj, _ in self._dynamic_slots(lane):
+            for body in obj.child_bodies:
+                state = body.read()
+                for key in ("pose_xyzw", "velocity", "simulation_disabled"):
+                    values[body.path, key] = np.asarray(state[key])
         for slot in self.active[lane]:
             kind = slot[0]
             if kind == "Rigid":
@@ -269,3 +309,7 @@ class SharedLayoutBindings:
                         UsdGeom.Imageable(obj.stage.GetPrimAtPath(obj.usd_prim_path)).MakeVisible()
             self.active[lane] = set(selected)
         scene.apply_saved_poses(lanes, settle=False)
+        for lane in lanes:
+            for obj, _ in self._dynamic_slots(lane):
+                for body in obj.child_bodies:
+                    body.restore_usd()

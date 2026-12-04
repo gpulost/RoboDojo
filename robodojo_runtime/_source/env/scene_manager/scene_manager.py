@@ -772,6 +772,7 @@ class SceneManager:
             )
         elif obj_type == "dynamic":
             return DynamicObject(
+                pooled=hasattr(self, "shared_layouts"),
                 env_origin=self.sim.scene.env_origins[env_id],
                 **{k: v for k, v in base_args.items() if k != "primitive_type"},
             )

@@ -411,6 +411,7 @@ def _publish_reset_transforms(env, lanes):
         # Flush lane-local scene/particle placement even when a layout has no rigid bodies.
         from omni.physx import get_physx_simulation_interface
         get_physx_simulation_interface().flush_changes()
+        env.scene_manager.shared_layouts.reset_dynamic_bodies(lanes)
     if env.use_fabric:
         sim.forward()
     else:
@@ -683,6 +684,9 @@ class SharedWorld(NativeEnv):
                 info.update(physics_tick=int(self.env.sim.sim.current_time_step_index),
                             lane_action_counts=[int(n) for n in self.env.take_action_cnt],
                             lane_episodes=deepcopy(self._episode_metadata))
+                bindings = getattr(getattr(self.env, "scene_manager", None), "shared_layouts", None)
+                if bindings is not None:
+                    info["dynamic_child_bodies"] = bindings.dynamic_child_states()
         return [info]
 
     def _require_usable(self):
