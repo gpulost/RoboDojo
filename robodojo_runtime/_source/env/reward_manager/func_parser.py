@@ -1556,8 +1556,8 @@ class Func_Parser:
         for label in label_list:
             inst_name = self.layout_manager.get_instance_name(label=label, env_idx=env_idx)
             pos, rot = self.layout_manager.get_instance_pose(inst_name=inst_name, env_idx=env_idx)
-            pos_list[env_idx] = pos
-            rot_list[env_idx] = rot
+            pos_list.append(pos)
+            rot_list.append(rot)
 
         pts = np.array([[pos[0], pos[1]] for pos in pos_list], dtype=float)
         if pts.shape[0] < 2:

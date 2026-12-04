@@ -116,3 +116,19 @@ def test_reward_evaluation_leaves_shared_registration_arguments_unchanged():
     reward.check([check])
     assert reward.call_func_parser(check, 1) == 1
     assert reward.check_list[0] == [[("probe", {})]]
+
+
+def test_in_line_evaluates_all_block_poses_in_one_lane():
+    reward = RewardManager(3)
+    positions = {"a": [0., 0., 0.], "b": [1., 0., 0.], "c": [2., 0., 0.]}
+    def lookup(inst_name, env_idx):
+        assert env_idx == 2
+        return positions[inst_name], [1., 0., 0., 0.]
+
+    reward.func_parser.layout_manager = SimpleNamespace(
+        get_instance_name=lambda label, env_idx: label, get_instance_pose=lookup,
+    )
+    check = reward.is_in_line(["a", "b", "c"], threshold=0.01, is_align=True, align_threshold=10)
+    assert reward.call_func_parser(check, 2) == 1.0
+    positions["b"][1] = 1.0
+    assert reward.call_func_parser(check, 2) == 0.0
