@@ -4,14 +4,14 @@ import carb
 from isaacsim.core.utils.prims import delete_prim, is_prim_path_valid
 from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
 from isaacsim.core.utils.string import find_unique_string_name
-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
 import numpy as np
 from omegaconf import DictConfig, ListConfig
-import omni.kit.commands
 from omni.physx.scripts import particleUtils, physicsUtils
 from pxr import Gf, PhysxSchema, Sdf, UsdGeom, Vt
 from scipy.spatial import Delaunay
 import torch
+
+from robodojo_runtime.mdl_material import bind_verified_mdl, create_verified_mdl
 
 
 class FluidObject:
@@ -203,7 +203,7 @@ class FluidObject:
             is_unique_fn=lambda x: not is_prim_path_valid(x),
         )
         color_material_path = unique_material_name
-        create_mdl_material(material_url, material_name, color_material_path)
+        create_verified_mdl(material_url, material_name, color_material_path)
 
         inst_particle_material_cfg = self.physics_cfg.get("particle_material", {})
         particleUtils.add_pbd_particle_material(
@@ -226,21 +226,13 @@ class FluidObject:
             cfl_coefficient=inst_particle_material_cfg.get("cfl_coefficient"),
         )
 
-        omni.kit.commands.execute(
-            "BindMaterialCommand",
-            prim_path=self.particle_system_path,
-            material_path=color_material_path,
-        )
+        bind_verified_mdl(self.particle_system_path, color_material_path)
         particle_system_prim = self.stage.GetPrimAtPath(self.particle_system_path)
         if particle_system_prim and particle_system_prim.IsValid():
             particle_system_prim.CreateAttribute("primvars:doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
 
         if hasattr(self, "particle_prototype_path") and is_prim_path_valid(self.particle_prototype_path):
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.particle_prototype_path,
-                material_path=color_material_path,
-            )
+            bind_verified_mdl(self.particle_prototype_path, color_material_path)
 
     def initialize(self):
         self.init_position, _, _ = self.get_particle_positions()

@@ -68,3 +68,59 @@ def test_mdl_identity_accepts_legacy_string_and_asset_path(tmp_path):
 def test_mdl_identity_rejects_missing_or_wrong_data(asset, name):
     with pytest.raises(RuntimeError, match='identity mismatch'):
         _verify_mdl_identity(asset, name, '/material.mdl', 'Wood', '/World/Mat')
+
+
+def test_fluid_binds_requested_mdl_with_cold_commands(monkeypatch, tmp_path):
+    import importlib.util
+    from pathlib import Path
+    import sys
+    from unittest.mock import MagicMock, call
+
+    omni, pxr, scene_utils = MagicMock(), MagicMock(), MagicMock()
+    commands = omni.kit.commands
+    registry = Registry()
+    commands.get_command_class.side_effect = registry.get_command_class
+    commands.register.side_effect = registry.register
+    commands.execute.return_value = (True, None)
+    omni.usd.commands.usd_commands = COMMANDS
+    modules = {
+        "omni": omni, "omni.kit": omni.kit, "omni.kit.commands": commands,
+        "omni.usd": omni.usd, "omni.usd.commands": omni.usd.commands,
+        "omni.usd.commands.usd_commands": COMMANDS, "omni.physx.scripts": omni.physx.scripts,
+        "isaacsim.replicator.behavior.utils.scene_utils": scene_utils,
+        "isaacsim.core.utils.prims": MagicMock(), "isaacsim.core.utils.stage": MagicMock(),
+        "isaacsim.core.utils.string": MagicMock(), "pxr": pxr, "carb": MagicMock(),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    source = Path(__file__).parents[1] / "robodojo_runtime/_source/env/scene_manager/objects/fluid.py"
+    spec = importlib.util.spec_from_file_location("test_fluid_runtime", source)
+    fluid = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fluid)
+    system, prototype = "/ParticleSystem", "/World/Fluid/particles/particlePrototype0"
+    material = "/World/Fluid/Looks/material"
+    mdl = str(tmp_path / "Linen_Blue.mdl")
+    fluid.is_prim_path_valid.side_effect = lambda path: path == prototype
+    fluid.find_unique_string_name.return_value = material
+    stage = omni.usd.get_context.return_value.get_stage.return_value
+    actor = SimpleNamespace(prim_path="/World/Fluid", stage=stage, physics_cfg={},
+                            instance_config={"visual": {"visual_mdl_path": mdl}},
+                            particle_system_path=system, particle_prototype_path=prototype)
+    shader = pxr.UsdShade.Shader.return_value
+    shader.GetSourceAsset.return_value = SimpleNamespace(path=mdl, resolvedPath="")
+    shader.GetSourceAssetSubIdentifier.return_value = "Linen_Blue"
+    created = scene_utils.create_mdl_material.return_value
+    created.GetPath.return_value = material
+    pxr.UsdShade.MaterialBindingAPI.return_value.ComputeBoundMaterial.return_value = (created, None)
+
+    fluid.FluidObject._apply_material(actor)
+
+    assert registry.registered == [CreateMdlMaterialPrimCommand, BindMaterialCommand, CreatePrimCommand]
+    scene_utils.create_mdl_material.assert_called_once_with(mdl, "Linen_Blue", material)
+    assert commands.execute.call_args_list == [
+        call("BindMaterialCommand", prim_path=system, material_path=material),
+        call("BindMaterialCommand", prim_path=prototype, material_path=material),
+    ]
+    pbd = omni.physx.scripts.particleUtils.add_pbd_particle_material.call_args
+    assert pbd.kwargs["stage"] is stage and pbd.kwargs["path"] == material

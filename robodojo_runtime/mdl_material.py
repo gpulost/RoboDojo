@@ -52,7 +52,7 @@ def create_verified_mdl(mdl_path, mdl_name, material_path):
     return material
 
 
-def bind_verified_mdl(prim_path, material_path, strength):
+def bind_verified_mdl(prim_path, material_path, strength=None):
     """Bind the requested material and fail if the resulting binding differs."""
     import omni.kit.commands as commands
     import omni.usd
@@ -60,8 +60,9 @@ def bind_verified_mdl(prim_path, material_path, strength):
     from pxr import UsdShade
 
     _ensure_usd_commands(commands, usd_commands)
+    options = {} if strength is None else {"strength": strength}
     ok, _ = commands.execute("BindMaterialCommand", prim_path=prim_path,
-                             material_path=material_path, strength=strength)
+                             material_path=material_path, **options)
     if not ok:
         raise RuntimeError(f"Failed to bind MDL {material_path} to {prim_path}")
     prim = omni.usd.get_context().get_stage().GetPrimAtPath(prim_path)
