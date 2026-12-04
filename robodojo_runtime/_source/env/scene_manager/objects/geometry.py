@@ -15,6 +15,7 @@ from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 import torch
 
 from robodojo_runtime.mdl_material import bind_verified_material, referenced_material_prim
+from robodojo_runtime.rotations import write_saved_orientation
 
 
 class GeometryObject(SingleGeometryPrim):
@@ -192,7 +193,8 @@ class GeometryObject(SingleGeometryPrim):
         return opaque_mtl_path
 
     def apply_saved_pose(self):
-        self.set_local_pose(translation=self.default_pos, orientation=self.default_ori)
+        self.set_local_pose(translation=self.default_pos)
+        write_saved_orientation(self.prim, self.default_ori)
         self.set_local_scale(np.array(self.scale))
 
     def relocate_offscreen(self):
