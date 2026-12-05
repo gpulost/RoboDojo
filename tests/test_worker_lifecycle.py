@@ -174,6 +174,147 @@ def test_default_camera_budget_enforced_during_gil_holding_native_capture(tmp_pa
         worker.close(False)
 
 
+def _initialization_budget_worker(channel, config, n_envs):
+    directory = Path(config["test_directory"])
+    time.sleep(config.get("startup_delay", 0))
+    channel.send((True, None))
+    while True:
+        request = channel.recv()
+        method = request[0]
+        with (directory / "calls").open("a") as stream:
+            stream.write(method + "\n")
+        if method == "close":
+            channel.send((True, None))
+            return
+        time.sleep(config.get(method + "_delay", 0))
+        channel.send((True, [0] if method in ("get_obs", "step") else None))
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), True, "5"])
+def test_initialization_budget_validation(value):
+    from robodojo_runtime.worker_lifecycle import initialization_timeout
+    assert initialization_timeout({}) is None
+    assert initialization_timeout({"shared_world_initialization_timeout_s": None}) is None
+    with pytest.raises(ValueError, match="shared_world_initialization_timeout_s"):
+        initialization_timeout({"shared_world_initialization_timeout_s": value})
+
+
+@pytest.mark.parametrize("phase", ["startup", "reset", "first_observation"])
+def test_initialization_budget_bounds_each_phase(tmp_path, phase):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+    delays = {"startup": "startup_delay", "reset": "reset_delay", "first_observation": "get_obs_delay"}
+    config = _config(tmp_path, shared_world_initialization_timeout_s=2.5,
+                     timeouts={"startup": 8, "reset": 8, "call": 8}, **{delays[phase]: 8})
+    started = time.monotonic()
+    worker = None
+    try:
+        if phase == "startup":
+            with pytest.raises(TimeoutError, match="initialization timed out during startup") as caught:
+                SharedWorker(_initialization_budget_worker, config, 1)
+        else:
+            worker = SharedWorker(_initialization_budget_worker, config, 1)
+            if phase == "first_observation":
+                worker.call("reset", [0], [7])
+            with pytest.raises(TimeoutError, match="initialization timed out") as caught:
+                worker.call("reset", [0], [7]) if phase == "reset" else worker.call("get_obs")
+        assert caught.value.robodojo_failure["phase"] == phase
+        assert caught.value.robodojo_failure["category"] == "initialization_timeout"
+        assert caught.value.robodojo_failure["state_invalid"] is True
+        assert time.monotonic() - started < 7
+    finally:
+        if worker is not None:
+            worker.close(False)
+
+
+def test_initialization_budget_is_cumulative_and_includes_idle(tmp_path):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+    config = _config(tmp_path, startup_delay=.25, reset_delay=.25,
+                     shared_world_initialization_timeout_s=2.5,
+                     timeouts={"startup": 8, "reset": 8, "call": 8})
+    worker = SharedWorker(_initialization_budget_worker, config, 1)
+    try:
+        worker.call("reset", [0], [7])
+        time.sleep(max(0, worker._initialization_deadline - time.monotonic()) + .1)
+        # There is intentionally no background idle watchdog.
+        assert worker._process.is_alive()
+        with pytest.raises(TimeoutError, match="first_observation") as caught:
+            worker.call("get_obs")
+        assert caught.value.robodojo_failure["category"] == "initialization_timeout"
+        # The expired call is rejected before it can reach the World.
+        assert (tmp_path / "calls").read_text().splitlines() == ["reset"]
+    finally:
+        worker.close(False)
+
+
+def test_existing_phase_timeout_can_expire_before_initialization_budget(tmp_path):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+    config = _config(tmp_path, reset_delay=5, shared_world_initialization_timeout_s=10,
+                     timeouts={"startup": 8, "reset": .25, "call": 8})
+    worker = SharedWorker(_initialization_budget_worker, config, 1)
+    try:
+        with pytest.raises(TimeoutError, match="Timed out in RoboDojo shared world reset") as caught:
+            worker.call("reset", [0], [7])
+        assert type(caught.value) is TimeoutError
+        assert caught.value.robodojo_failure["category"] == "timeout"
+        assert any("existing phase and camera timeouts can expire earlier" in note
+                   for note in caught.value.__notes__)
+    finally:
+        worker.close(False)
+
+
+@pytest.mark.parametrize("first_method", ["get_obs", "step"])
+def test_initialization_budget_ends_after_first_observation(tmp_path, first_method):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+    config = _config(tmp_path, shared_world_initialization_timeout_s=2,
+                     timeouts={"startup": 8, "reset": 8, "call": 8})
+    worker = SharedWorker(_initialization_budget_worker, config, 1)
+    try:
+        worker.call("reset", [0], [7])
+        assert worker.call(first_method) == [0]
+        time.sleep(max(0, worker._initialization_deadline - time.monotonic()) + .1)
+        assert worker.call("get_obs") == [0]
+    finally:
+        worker.close(False)
+
+
+def test_initialization_budget_bounds_blocked_cold_capture(tmp_path):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+    config = _config(tmp_path, stall=True, stall_ms=10000,
+                     shared_world_capture_mode="zero_delay",
+                     shared_world_initialization_timeout_s=2.5,
+                     shared_world_camera_timeout_s=10,
+                     timeouts={"call": 15, "startup": 8})
+    worker = SharedWorker(_cold_capture_worker, config, 1)
+    try:
+        with pytest.raises(TimeoutError, match="initialization timed out") as caught:
+            worker.call("get_obs")
+        assert caught.value.robodojo_failure["category"] == "initialization_timeout"
+        assert caught.value.robodojo_failure["phase"] == "first_observation"
+        assert (tmp_path / "native-render-entered").is_file()
+        assert not (tmp_path / "stored-observation").exists()
+    finally:
+        worker.close(False)
+
+
+def test_camera_timeout_can_expire_before_initialization_budget(tmp_path):
+    from robodojo_runtime.worker_lifecycle import SharedWorker, _ColdCaptureTimeout
+    config = _config(tmp_path, stall=True, stall_ms=10000,
+                     shared_world_capture_mode="zero_delay",
+                     shared_world_initialization_timeout_s=8,
+                     shared_world_camera_timeout_s=.25,
+                     timeouts={"call": 9, "startup": 8})
+    worker = SharedWorker(_cold_capture_worker, config, 1)
+    try:
+        with pytest.raises(_ColdCaptureTimeout) as caught:
+            worker.call("get_obs")
+        assert type(caught.value) is _ColdCaptureTimeout
+        assert caught.value.robodojo_failure["category"] == "cold_capture_timeout"
+        assert any("existing phase and camera timeouts can expire earlier" in note
+                   for note in caught.value.__notes__)
+    finally:
+        worker.close(False)
+
+
 def _failing_rpc_worker(channel, config, n_envs):
     channel.send((True, None))
     method, *_ = channel.recv()
@@ -264,6 +405,7 @@ def test_no_second_call_enters_between_failed_reply_and_abort():
     worker._state = threading.Lock()
     worker._closed = worker._busy = False
     worker._first_observation_pending = False
+    worker._initialization_deadline = None
     worker._timeouts = {"call": 5, "reset": 5}
     worker._pass_deadline = False
     entered_abort = threading.Event()
@@ -305,6 +447,7 @@ def test_observation_phase_changes_before_owner_lock_is_released():
     worker = SharedWorker.__new__(SharedWorker)
     worker._closed = worker._busy = False
     worker._first_observation_pending = True
+    worker._initialization_deadline = None
     worker._timeouts = {"call": 5, "reset": 5}
     worker._pass_deadline = False
     calls = []
