@@ -171,6 +171,7 @@ class WorldLogGate:
         self.closed_streams = set()
         self.retention = retention
         self._rolling_logs = {}
+        self._first_queue_gap = {}
         self.max_bytes = max_bytes
         self.started_monotonic = time.monotonic()
         self.counts = {'stdout': 0, 'stderr': 0}
@@ -292,6 +293,7 @@ class WorldLogGate:
                         try:
                             self._events.put_nowait((name, accepted))
                         except queue.Full:
+                            self._first_queue_gap.setdefault(name, self.observed[name] - len(data))
                             self._fail('log writer queue overflow; stream evidence incomplete')
                     if dropped:
                         self._fail(f'World log byte limit exceeded: max_bytes={self.max_bytes}; '
@@ -408,11 +410,18 @@ class WorldLogGate:
         if self.retention == 'rolling':
             tails = (None if self._writer.is_alive() else
                      {name: stream.receipt() for name, stream in self._rolling_logs.items()})
+            if tails:
+                # Once a chunk fails to enter the writer queue, stored-file positions
+                # on this stream can no longer identify the original pipe offsets.
+                for name, offset in self._first_queue_gap.copy().items():
+                    if name in tails:
+                        tails[name].update(start_offset=None, end_offset=None,
+                                           first_queue_gap_offset=offset)
             retention['retained_ranges'] = tails
             retention['full_raw_history_available'] = (
-                self.stream_integrity_complete and not self._reader.is_alive()
-                and not self._writer.is_alive() and self.observed == self.stored
-                and len(tails) == 2 and all(tail['start_offset'] == 0 for tail in tails.values())
+                tails is not None and len(tails) == 2 and self.stream_integrity_complete
+                and not self._reader.is_alive() and self.observed == self.stored
+                and all(tail['start_offset'] == 0 for tail in tails.values())
             )
         return {**retention, 'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
                 'elapsed_s': elapsed, 'observed_bytes_per_s': (sum(self.observed.values()) / elapsed if elapsed else None),

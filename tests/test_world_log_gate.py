@@ -1760,3 +1760,49 @@ def test_rolling_rotation_io_error_fails_closed(tmp_path, monkeypatch):
     assert not receipt['stream_integrity_complete']
     assert not receipt['full_raw_history_available']
     assert receipt['retained_ranges']['stdout']['end_offset'] == 4096
+
+
+def test_rolling_queue_gap_invalidates_only_affected_source_offsets(tmp_path, monkeypatch):
+    import threading
+    import robodojo_runtime.world_log_gate as module
+
+    blocked, resume = threading.Event(), threading.Event()
+    original_write = module._RollingStream.write
+
+    def delayed_write(stream, data):
+        if stream.path.name == 'stdout.tail.current' and not blocked.is_set():
+            blocked.set()
+            assert resume.wait(5)
+        return original_write(stream, data)
+
+    monkeypatch.setattr(module, '_QUEUE_CHUNKS', 2)
+    monkeypatch.setattr(module._RollingStream, 'write', delayed_write)
+    gate = module.WorldLogGate(str(tmp_path), max_bytes=16384, retention='rolling')
+    try:
+        os.write(gate._pipes['stdout'][1], b'begin\n')
+        assert blocked.wait(2)
+        # Pipe capacity and read size vary by kernel. Fill each queue slot
+        # separately while the writer remains blocked, then inject the gap.
+        for count in (1, 2):
+            os.write(gate._pipes['stdout'][1], b'record\n')
+            deadline = time.monotonic() + 2
+            while gate._events.qsize() != count and time.monotonic() < deadline:
+                time.sleep(.005)
+            assert gate._events.qsize() == count
+        os.write(gate._pipes['stdout'][1], b'dropped\n')
+        deadline = time.monotonic() + 2
+        while not gate.failure and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert 'queue overflow' in gate.failure
+        resume.set()
+    finally:
+        resume.set()
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert 'queue overflow' in gate.finish(None)
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert not receipt['full_raw_history_available']
+    missing = receipt['retained_ranges']['stdout']
+    assert missing['start_offset'] is None and missing['end_offset'] is None
+    assert 0 < missing['first_queue_gap_offset'] < receipt['observed']['stdout']
+    assert receipt['retained_ranges']['stderr']['start_offset'] == 0

@@ -123,7 +123,9 @@ startup. `start_offset` counts bytes deliberately evicted. `observed`,
 rejected at ingestion. `stream_integrity_complete` concerns ingestion and
 write integrity. Consult `full_raw_history_available` separately before
 claiming complete raw evidence. A receipt produced before the writer stops
-has unavailable ranges. The renderer labels its output as a tail and
+has unavailable ranges. A stream with a writer queue gap reports null offsets
+and the first rejected byte's original position. Later stored bytes can follow
+a hole. The renderer labels its output as a tail and
 reports both offsets. The first retained byte can be in the middle of an
 application line or diagnostic fence. Lifetime severity totals still cover
 recognized records, including evicted ones, when their completeness flag is
