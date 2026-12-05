@@ -323,8 +323,10 @@ def test_two_worlds_isolated_error_warning_and_clean_close(tmp_path):
 def test_early_stream_close_fails_closed(tmp_path):
     worker = SharedWorker(log_worker, cfg(tmp_path, 'early_eof'), 2)
     try:
-        with pytest.raises(KitLogGateError, match='stream closed'):
+        with pytest.raises(KitLogGateError, match='stream closed') as caught:
             worker.call('early_eof')
+        assert caught.value.robodojo_failure['recognized_kit_severity_counts']['complete'] is False
+        assert 'stream_integrity_failure' in caught.value.robodojo_failure['recognized_kit_severity_counts']['incomplete_reasons']
     finally:
         worker.close(False)
     receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
@@ -806,6 +808,36 @@ def test_reader_exception_fails_closed(tmp_path, monkeypatch):
             try: os.close(writefd)
             except OSError: pass
         assert gate.finish(None) is not None
+    summary = gate.severity_summary()
+    assert summary['complete'] is False
+    assert 'stream_integrity_failure' in summary['incomplete_reasons']
+
+
+def test_group_retains_peer_incomplete_severity_summary():
+    import threading
+    from concurrent.futures import Future
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    from robodojo_runtime.failure import record_failure
+    primary = record_failure(RuntimeError('primary'), phase='step', category='worker_error',
+                             state_invalid=True, cleanup_status='completed')
+    peer = record_failure(KitLogGateError('peer'), phase='step', category='kit_log_gate',
+                          state_invalid=True, cleanup_status='completed', kit_severity='error')
+    peer.robodojo_failure['recognized_kit_severity_counts'] = {
+        'error': 1, 'fatal': 0, 'complete': False,
+        'incomplete_reasons': ['stream_integrity_failure']}
+    f0, f1 = Future(), Future()
+    f0.set_exception(primary); f1.set_exception(peer)
+    _SharedWorldGroup._collect_parallel_kit_events(primary, 0, [(0, f0), (1, f1)])
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = []
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    group._record_group_failure(primary, 'step')
+    summary = primary.robodojo_failure['world_kit_severity_summaries'][0]
+    assert summary['world_index'] == 1
+    assert summary['error'] == 1 and summary['fatal'] == 0
+    assert summary['complete'] is False
+    assert summary['incomplete_reasons'] == ['stream_integrity_failure']
 
 
 def test_concurrent_close_during_log_error_is_bounded(tmp_path):

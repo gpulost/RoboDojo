@@ -734,8 +734,12 @@ class SharedWorker:
             return
         counts = {name: value if type(value := summary.get(name)) is int and value >= 0 else 0
                   for name in ('error', 'fatal')}
+        allowed_reasons = {'reader_active', 'writer_active', 'line_classification_truncated',
+                           'stream_integrity_failure', 'storage_mismatch', 'bytes_discarded'}
+        reasons = [reason for reason in summary.get('incomplete_reasons', ()) if reason in allowed_reasons]
         error.robodojo_failure['recognized_kit_severity_counts'] = {
-            **counts, 'complete': summary.get('complete') is True,
+            **counts, 'complete': summary.get('complete') is True and not reasons,
+            'incomplete_reasons': reasons,
             'scope': 'recognized inherited streams only; counts include first gate event'}
         primary = _gate_severity(self._log_failure)
         events = error.robodojo_failure.setdefault('secondary_kit_events', [])

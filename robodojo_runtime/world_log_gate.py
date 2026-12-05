@@ -139,6 +139,7 @@ class WorldLogGate:
         self.unterminated_lines = {'stdout': 0, 'stderr': 0}
         self.severity_counts = {'Verbose': 0, 'Info': 0, 'Warning': 0, 'Error': 0, 'Fatal': 0}
         self.line_classification_complete = True
+        self.stream_integrity_complete = True
         self._pipes = {name: os.pipe() for name in ('stdout', 'stderr')}
         self._reader = threading.Thread(target=self._read, daemon=True, name='world-log-reader')
         self._writer = threading.Thread(target=self._write, daemon=True, name='world-log-writer')
@@ -166,11 +167,19 @@ class WorldLogGate:
         with suppress(BlockingIOError, OSError):
             self._fault_out.send(b'!')
 
-    def _fail(self, detail):
+    def _set_failure(self, detail, *, integrity_failure):
         with self._lock:
+            if integrity_failure:
+                self.stream_integrity_complete = False
             if self.failure is None:
                 self.failure = detail
         self._notify()
+
+    def _fail(self, detail):
+        self._set_failure(detail, integrity_failure=True)
+
+    def _kit_fail(self, detail):
+        self._set_failure(detail, integrity_failure=False)
 
     def _record_line(self, name, line):
         # Count each recognizable severity prefix without retaining message
@@ -184,7 +193,7 @@ class WorldLogGate:
             self.severity_counts[level] += 1
             if excerpt is None:
                 excerpt = line[:2048].decode('utf-8', errors='replace').strip()[:512]
-            self._fail(f'Kit {level} on {name}: {excerpt}')
+            self._kit_fail(f'Kit {level} on {name}: {excerpt}')
         for match in _KIT_RECORD.finditer(line):
             level = match.group(1).decode('ascii')
             if level not in ('Error', 'Fatal'):
@@ -254,8 +263,8 @@ class WorldLogGate:
                             pending_line = bytes(buf[fence_scan_start[name]:marker])
                             pending_level = kit_severity(pending_line)
                             if pending_level in ('Error', 'Fatal'):
-                                self._fail(f'Kit {pending_level} on {name}: '
-                                           f'{pending_line.decode("utf-8", errors="replace").strip()[:512]}')
+                                self._kit_fail(f'Kit {pending_level} on {name}: '
+                                               f'{pending_line.decode("utf-8", errors="replace").strip()[:512]}')
                             raw = bytes(buf[marker + len(self._fence_prefix):marker + self._fence_length - 1])
                             if buf[marker + self._fence_length - 1] != 0:
                                 self._fail('malformed log fence marker')
@@ -350,6 +359,7 @@ class WorldLogGate:
                 'unterminated_lines': dict(self.unterminated_lines),
                 'severity_counts': dict(self.severity_counts), 'failure': self.failure,
                 'line_classification_complete': self.line_classification_complete,
+                'stream_integrity_complete': self.stream_integrity_complete,
                 'supervisor_cleanup_failure': self.supervisor_cleanup_failure,
                 'graceful_teardown': dict(self.graceful_teardown),
                 'closed_streams': sorted(self.closed_streams),
@@ -359,10 +369,15 @@ class WorldLogGate:
 
     def severity_summary(self):
         """Bounded recognized totals, including the first/primary Kit event."""
+        reasons = []
+        if self._reader.is_alive(): reasons.append('reader_active')
+        if self._writer.is_alive(): reasons.append('writer_active')
+        if not self.line_classification_complete: reasons.append('line_classification_truncated')
+        if not self.stream_integrity_complete: reasons.append('stream_integrity_failure')
+        if self.counts != self.stored: reasons.append('storage_mismatch')
+        if any(self.discarded.values()): reasons.append('bytes_discarded')
         return {'error': self.severity_counts['Error'], 'fatal': self.severity_counts['Fatal'],
-                'complete': (not self._reader.is_alive() and not self._writer.is_alive()
-                             and self.line_classification_complete and self.counts == self.stored
-                             and not any(self.discarded.values())),
+                'complete': not reasons, 'incomplete_reasons': reasons,
                 'scope': 'recognized inherited stdout/stderr records only; includes primary'}
 
     def _persist_receipt(self):

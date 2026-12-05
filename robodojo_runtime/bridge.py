@@ -720,6 +720,21 @@ class _RemoteEnv:
             self.process.join()
 
 
+def _world_severity_summary(info, index):
+    counts = info.get('recognized_kit_severity_counts')
+    if not isinstance(counts, dict):
+        return None
+    allowed = {'reader_active', 'writer_active', 'line_classification_truncated',
+               'stream_integrity_failure', 'storage_mismatch', 'bytes_discarded'}
+    raw_reasons = counts.get('incomplete_reasons', ())
+    reasons = [x for x in raw_reasons if isinstance(x, str) and x in allowed] if isinstance(raw_reasons, (list, tuple)) else []
+    values = {name: value if type(value := counts.get(name)) is int and value >= 0 else 0
+              for name in ('error', 'fatal')}
+    return {'world_index': index, **values, 'complete': counts.get('complete') is True and not reasons,
+            'incomplete_reasons': reasons,
+            'scope': 'recognized inherited streams only; counts include first gate event'}
+
+
 class _SharedWorldGroup:
     """Dispatch a stage batch to its independent simulator processes in slot order."""
 
@@ -764,8 +779,9 @@ class _SharedWorldGroup:
                     for event in prior["secondary_kit_events"]
                 ]
             if isinstance(prior.get("recognized_kit_severity_counts"), dict):
-                error.robodojo_failure["recognized_kit_severity_counts"] = {
-                    **prior["recognized_kit_severity_counts"], "world_index": index}
+                summary = _world_severity_summary(prior, index)
+                error.robodojo_failure["recognized_kit_severity_counts"] = summary
+                error.robodojo_failure['world_kit_severity_summaries'] = [summary]
             self._attach_close_events(error)
             raise
 
@@ -856,7 +872,10 @@ class _SharedWorldGroup:
     @staticmethod
     def _collect_parallel_kit_events(primary, primary_index, submitted):
         prior = getattr(primary, "robodojo_failure", {})
-        events, failures = [], []
+        events, failures, summaries = [], [], []
+        primary_summary = _world_severity_summary(prior, primary_index)
+        if primary_summary is not None:
+            summaries.append(primary_summary)
         for event in prior.get("secondary_kit_events", ()):
             events.append({**event, "world_index": primary_index if event.get("world_index") is None else event["world_index"]})
         for failure in prior.get("secondary_failures", ()):
@@ -870,6 +889,9 @@ class _SharedWorldGroup:
                 continue
             other = future.exception()
             info = getattr(other, "robodojo_failure", {}) if other is not None else {}
+            peer_summary = _world_severity_summary(info, index)
+            if peer_summary is not None:
+                summaries.append(peer_summary)
             if info.get("category") == "kit_log_gate":
                 events.append({"category": "kit_log_gate", "world_index": index,
                                "phase": info.get("phase", "unknown"),
@@ -886,6 +908,7 @@ class _SharedWorldGroup:
         primary._robodojo_parallel_kit_events = events
         primary._robodojo_unobserved_peer_worlds = unobserved
         primary._robodojo_primary_world_index = primary_index
+        primary._robodojo_parallel_kit_summaries = summaries
 
     def _record_group_failure(self, error, method):
         self._close_after_failure()
@@ -906,18 +929,24 @@ class _SharedWorldGroup:
             error.robodojo_failure["unobserved_peer_worlds"] = list(unobserved)
         counts = prior.get("recognized_kit_severity_counts")
         if isinstance(counts, dict):
-            error.robodojo_failure["recognized_kit_severity_counts"] = {
-                **counts, "world_index": getattr(error, "_robodojo_primary_world_index", None)}
+            error.robodojo_failure["recognized_kit_severity_counts"] = _world_severity_summary(
+                prior, getattr(error, "_robodojo_primary_world_index", None))
+        summaries = getattr(error, "_robodojo_parallel_kit_summaries", ())
+        if summaries:
+            error.robodojo_failure['world_kit_severity_summaries'] = list(summaries)
         self._attach_close_events(error)
 
     def _attach_close_events(self, primary):
         # A peer can emit its own Kit event while the primary error is being
         # handled. Expose structured, non-sensitive fields to the caller/Ray
         # without replacing the original exception or conflating cleanup state.
-        events = []
+        events, summaries = [], []
         for index, error, info in getattr(self, "_close_error_metadata", ()):
             if error is primary or info.get("category") != "kit_log_gate":
                 continue
+            summary = _world_severity_summary(info, index)
+            if summary is not None:
+                summaries.append(summary)
             events.append({
                 "category": "kit_log_gate",
                 "world_index": index,
@@ -928,7 +957,7 @@ class _SharedWorldGroup:
                 "cleanup_status": info.get("cleanup_status") if info.get("cleanup_status") in
                                   ("completed", "failed", "unknown") else "unknown",
             })
-        if events:
+        if events or summaries:
             if not isinstance(getattr(primary, "robodojo_failure", None), dict):
                 record_failure(primary, phase="close", category=failure_category(primary),
                                state_invalid=True, cleanup_status="failed", kit_severity="unknown")
@@ -936,6 +965,16 @@ class _SharedWorldGroup:
             for event in events:
                 if event not in existing:
                     existing.append(event)
+            world_summaries = primary.robodojo_failure.setdefault('world_kit_severity_summaries', [])
+            for summary in summaries:
+                old = next((x for x in world_summaries if x['world_index'] == summary['world_index']), None)
+                if old is None:
+                    world_summaries.append(summary)
+                else:
+                    for severity in ('error', 'fatal'):
+                        old[severity] = max(old[severity], summary[severity])
+                    old['complete'] = old['complete'] and summary['complete']
+                    old['incomplete_reasons'] = sorted(set(old['incomplete_reasons'] + summary['incomplete_reasons']))
 
     def _close_worlds(self, clear_cache):
         worlds, self.worlds = self.worlds, []
