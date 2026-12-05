@@ -747,7 +747,8 @@ class _SharedWorldGroup:
             cleanup = ("failed" if self._failure_cleanup_error or prior_cleanup == "failed" else
                        "completed" if prior_cleanup == "completed" else "unknown")
             record_failure(error, phase="startup", category=prior.get("category", failure_category(error)),
-                           state_invalid=True, cleanup_status=cleanup)
+                           state_invalid=True, cleanup_status=cleanup,
+                           kit_severity=prior.get("kit_severity", "unknown"))
             raise
 
     def call(self, method, *args):
@@ -818,7 +819,8 @@ class _SharedWorldGroup:
         phase = prior.get("phase", method)
         record_failure(error, phase=phase, category=prior.get("category", failure_category(error)),
                        state_invalid=True,
-                       cleanup_status="failed" if self._failure_cleanup_error or prior.get("cleanup_status") == "failed" else "completed")
+                       cleanup_status="failed" if self._failure_cleanup_error or prior.get("cleanup_status") == "failed" else "completed",
+                       kit_severity=prior.get("kit_severity", "unknown"))
 
     def _close_worlds(self, clear_cache):
         worlds, self.worlds = self.worlds, []

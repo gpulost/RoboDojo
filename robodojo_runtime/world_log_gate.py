@@ -1,0 +1,308 @@
+# Copyright 2026 The RPent Authors.
+# Licensed under the Apache License, Version 2.0.
+"""Opt-in per-World inherited stream monitor. Other Kit log sinks are out of scope."""
+
+import datetime
+import json
+import os
+from pathlib import Path
+import queue
+import selectors
+import secrets
+import struct
+import socket
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager, suppress
+
+_CHUNK = 65536
+_MAX_LINE = 1048576
+_QUEUE_CHUNKS = 256
+
+
+def kit_severity(line):
+    """Recognize only the Kit timestamp/elapsed/severity/channel format tested on Isaac 5.1."""
+    fields = line.decode('utf-8', errors='replace').rstrip('\r\n').split(' ', 4)
+    if len(fields) != 5:
+        return None
+    stamp, elapsed, severity, channel, _ = fields
+    if not (len(stamp) >= 20 and stamp[4:5] == '-' and stamp[10:11] == 'T' and stamp.endswith('Z')):
+        return None
+    if not (elapsed.startswith('[') and elapsed.endswith('ms]') and
+            elapsed[1:-3].replace(',', '').isdigit()):
+        return None
+    if severity not in ('[Verbose]', '[Info]', '[Warning]', '[Error]', '[Fatal]'):
+        return None
+    if not (channel.startswith('[') and channel.endswith(']') and len(channel) > 2):
+        return None
+    return severity[1:-1]
+
+
+def log_gate_config(config):
+    value = config.get('shared_world_log_monitor', False)
+    if value is False:
+        return None
+    if not isinstance(value, dict) or set(value) - {'directory', 'fence_timeout_s'} or 'directory' not in value:
+        raise ValueError('shared_world_log_monitor must be false or a mapping with directory and optional fence_timeout_s')
+    path = value['directory']
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        raise ValueError('shared_world_log_monitor.directory must be an absolute directory')
+    timeout = value.get('fence_timeout_s', 5.0)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 300:
+        raise ValueError('shared_world_log_monitor.fence_timeout_s must be in (0, 300]')
+    return {'directory': path, 'fence_timeout_s': float(timeout),
+            'world_save_dir': str(config.get('save_dir', ''))}
+
+
+def _write_all(f, data):
+    view = memoryview(data)
+    while view:
+        written = f.write(view)
+        if not written:
+            raise OSError('zero-length log write')
+        view = view[written:]
+
+
+class WorldLogGate:
+    """One supervisor only: nonblocking readers + bounded asynchronous disk writer."""
+
+    def __init__(self, directory, world_save_dir=""):
+        # Filesystem operations must not stall the supervisor indefinitely.
+        created, errors = [], []
+        def create_directory():
+            try:
+                created.append(Path(tempfile.mkdtemp(prefix='world-', dir=directory)))
+            except BaseException as exc:
+                errors.append(exc)
+        directory_thread = threading.Thread(target=create_directory, daemon=True)
+        directory_thread.start()
+        directory_thread.join(timeout=5)
+        if directory_thread.is_alive():
+            raise TimeoutError('World log directory creation timed out')
+        if errors:
+            raise OSError(f'World log directory creation failed: {errors[0]}')
+        self.directory = created[0]
+        self._events = queue.Queue(maxsize=_QUEUE_CHUNKS)
+        self._fault_in, self._fault_out = socket.socketpair()
+        self._fence_parent, self.fence_child = socket.socketpair()
+        self.fence_token = secrets.token_hex(16).encode('ascii')
+        self._fence_prefix = b'\x00RLG:' + self.fence_token + b':'
+        self._fence_length = len(self._fence_prefix) + 16 + 1
+        self._fences = {}
+        self._fault_out.setblocking(False)
+        self._lock = threading.Lock()
+        self.failure = None
+        self.closed_streams = set()
+        self.counts = {'stdout': 0, 'stderr': 0}
+        self.stored = {'stdout': 0, 'stderr': 0}
+        self.live_pid = None
+        self.live_start_ticks = None
+        self.world_save_dir = world_save_dir
+        self.unknown_lines = {'stdout': 0, 'stderr': 0}
+        self.unterminated_lines = {'stdout': 0, 'stderr': 0}
+        self.severity_counts = {'Verbose': 0, 'Info': 0, 'Warning': 0, 'Error': 0, 'Fatal': 0}
+        self._pipes = {name: os.pipe() for name in ('stdout', 'stderr')}
+        self._reader = threading.Thread(target=self._read, daemon=True, name='world-log-reader')
+        self._writer = threading.Thread(target=self._write, daemon=True, name='world-log-writer')
+        self._writer.start()
+        self._reader.start()
+
+    @property
+    def signal(self):
+        return self._fault_in
+
+    @property
+    def fence_signal(self):
+        return self._fence_parent
+
+    def close_child_fence(self):
+        self.fence_child.close()
+
+    def consume_fence_failure(self):
+        with suppress(BlockingIOError, OSError):
+            self._fence_parent.setblocking(False)
+            return self._fence_parent.recv(128)
+        return b''
+
+    def _notify(self):
+        with suppress(BlockingIOError, OSError):
+            self._fault_out.send(b'!')
+
+    def _fail(self, detail):
+        with self._lock:
+            if self.failure is None:
+                self.failure = detail
+        self._notify()
+
+    def _read(self):
+        selector = selectors.DefaultSelector()
+        buffers = {}
+        try:
+            for name, (readfd, _) in self._pipes.items():
+                os.set_blocking(readfd, False)
+                selector.register(readfd, selectors.EVENT_READ, name)
+                buffers[name] = bytearray()
+            while selector.get_map():
+                for key, _ in selector.select(.1):
+                    name = key.data
+                    try:
+                        data = os.read(key.fd, _CHUNK)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        self._fail(f'{name} stream read failed: {exc}')
+                        data = b''
+                    if not data:
+                        if buffers[name]:
+                            self.unterminated_lines[name] += 1
+                            line = bytes(buffers[name])
+                            level = kit_severity(line)
+                            if level is None:
+                                self.unknown_lines[name] += 1
+                            else:
+                                self.severity_counts[level] += 1
+                                if level in ('Error', 'Fatal'):
+                                    self._fail(f'Kit {level} on {name}: {line.decode("utf-8", errors="replace").strip()[:512]}')
+                        selector.unregister(key.fd)
+                        os.close(key.fd)
+                        with self._lock:
+                            self.closed_streams.add(name)
+                        self._notify()
+                        continue
+                    self.counts[name] += len(data)
+                    try:
+                        self._events.put_nowait((name, data))
+                    except queue.Full:
+                        self._fail('log writer queue overflow; stream evidence incomplete')
+                    buf = buffers[name]
+                    buf.extend(data)
+                    while True:
+                        marker = buf.find(self._fence_prefix)
+                        newline = buf.find(b'\n')
+                        if marker >= 0 and (newline < 0 or marker < newline):
+                            if len(buf) < marker + self._fence_length:
+                                break
+                            raw = bytes(buf[marker + len(self._fence_prefix):marker + self._fence_length - 1])
+                            if buf[marker + self._fence_length - 1] != 0:
+                                self._fail('malformed log fence marker')
+                                break
+                            try:
+                                sequence = int(raw, 16)
+                            except ValueError:
+                                self._fail('malformed log fence sequence')
+                                break
+                            del buf[marker:marker + self._fence_length]
+                            seen = self._fences.setdefault(sequence, set())
+                            if name in seen:
+                                self._fail('duplicate log fence marker')
+                            seen.add(name)
+                            if len(seen) == 2:
+                                try:
+                                    self._events.put_nowait(('fence', sequence))
+                                except queue.Full:
+                                    self._fail('log writer queue overflow while fencing')
+                                del self._fences[sequence]
+                            continue
+                        if newline < 0:
+                            break
+                        line = bytes(buf[:newline + 1])
+                        del buf[:newline + 1]
+                        level = kit_severity(line)
+                        if level is None:
+                            self.unknown_lines[name] += 1
+                        else:
+                            self.severity_counts[level] += 1
+                        if level in ('Error', 'Fatal'):
+                            self._fail(f'Kit {level} on {name}: {line.decode("utf-8", errors="replace").strip()[:512]}')
+                    if len(buf) > _MAX_LINE:
+                        self._fail(f'{name} log line exceeded {_MAX_LINE} bytes')
+                        buf.clear()
+        except BaseException as exc:
+            self._fail(f'log reader failed: {type(exc).__name__}: {exc}')
+        finally:
+            selector.close()
+
+    def _write(self):
+        files = {}
+        try:
+            for name in ('stdout', 'stderr'):
+                files[name] = (self.directory / f'{name}.log').open('xb', buffering=0)
+            while True:
+                item = self._events.get()
+                if item is None:
+                    break
+                name, data = item
+                if name == 'fence':
+                    if self.failure is None:
+                        self._fence_parent.sendall(struct.pack('!Q', data))
+                    continue
+                _write_all(files[name], data)
+                self.stored[name] += len(data)
+        except BaseException as exc:
+            self._fail(f'log writer failed: {type(exc).__name__}: {exc}')
+        finally:
+            for f in files.values():
+                try:
+                    f.close()
+                except OSError as exc:
+                    self._fail(f'log file close failed: {exc}')
+            for stream, count in self.counts.items():
+                if self.stored[stream] != count:
+                    self._fail(f'{stream} log byte count mismatch')
+            receipt = {'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
+                       'supervisor_pid': os.getpid(), 'world_save_dir': self.world_save_dir, 'counts': self.counts,
+                       'stored': self.stored, 'unknown_lines': self.unknown_lines,
+                       'unterminated_lines': self.unterminated_lines,
+                       'severity_counts': self.severity_counts, 'failure': self.failure,
+                       'time_utc8': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
+                       'scope': 'inherited stdout/stderr only; unrecognized formats and other sinks are not covered'}
+            try:
+                (self.directory / 'monitor.json').write_text(json.dumps(receipt, indent=2) + '\n')
+            except OSError as exc:
+                self._fail(f'log receipt write failed: {exc}')
+
+    @contextmanager
+    def redirect_spawn(self):
+        """Called only in the dedicated supervisor, before starting any live worker."""
+        saved = []
+        try:
+            for stream, fd in (('stdout', 1), ('stderr', 2)):
+                saved.append((fd, os.dup(fd)))
+                os.dup2(self._pipes[stream][1], fd)
+                os.close(self._pipes[stream][1])
+            yield
+        finally:
+            for fd, original in saved:
+                os.dup2(original, fd)
+                os.close(original)
+
+    def consume_signal(self):
+        with suppress(BlockingIOError, OSError):
+            self._fault_in.setblocking(False)
+            while self._fault_in.recv(4096):
+                pass
+
+    def finish(self, live_pid, live_start_ticks=None):
+        """Called after reaping live World. Do not block indefinitely on disk or EOF."""
+        self._reader.join(timeout=1)
+        if self._reader.is_alive():
+            self._fail('log streams did not reach EOF after World exit')
+        self.live_pid = live_pid
+        self.live_start_ticks = live_start_ticks
+        try:
+            self._events.put(None, timeout=.2)
+        except queue.Full:
+            self._fail('log writer queue did not drain')
+        self._writer.join(timeout=1)
+        if self._writer.is_alive():
+            self._fail('log writer did not stop')
+        for stream, count in self.counts.items():
+            if self.stored[stream] != count:
+                self._fail(f'{stream} log byte count mismatch')
+        self._fault_in.close()
+        self._fault_out.close()
+        self._fence_parent.close()
+        self.fence_child.close()
+        return self.failure

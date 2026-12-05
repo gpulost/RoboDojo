@@ -1,8 +1,7 @@
 """Failure metadata without replacing the exception types exposed by the bridge.
 
-This metadata never asserts that a Kit message was absent: Kit's structured
-severity stream is not connected to the supervisor.  Exception tracebacks stay
-on the existing error path and are not copied into this metadata.
+Unknown severity never asserts that a Kit message was absent.  Exception
+tracebacks stay on the existing error path and are not copied into metadata.
 """
 
 import logging
@@ -10,18 +9,18 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def record_failure(error, *, phase, category, state_invalid, cleanup_status):
+def record_failure(error, *, phase, category, state_invalid, cleanup_status, kit_severity="unknown"):
     """Attach bounded, non-sensitive fields while preserving the original error."""
     info = {
         "phase": phase,
         "category": category,
         "state_invalid": state_invalid,
         "cleanup_status": cleanup_status,
-        "kit_severity": "unknown",
+        "kit_severity": kit_severity,
     }
     error.robodojo_failure = info
-    logger.error("RoboDojo operation failed: phase=%s category=%s state_invalid=%s cleanup=%s kit_severity=unknown",
-                 phase, category, state_invalid, cleanup_status)
+    logger.error("RoboDojo operation failed: phase=%s category=%s state_invalid=%s cleanup=%s kit_severity=%s",
+                 phase, category, state_invalid, cleanup_status, kit_severity)
     return error
 
 

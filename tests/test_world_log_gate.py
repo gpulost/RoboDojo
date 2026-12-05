@@ -1,0 +1,503 @@
+"""CPU fault tests for the optional per-World stream gate."""
+import json
+import os
+from pathlib import Path
+import time
+
+import pytest
+
+from robodojo_runtime.worker_lifecycle import KitLogGateError, SharedWorker
+from robodojo_runtime.world_log_gate import kit_severity, log_gate_config
+
+
+def log_worker(channel, config, n_envs):
+    mode = config.get('test_mode')
+    if mode == 'ignore_term':
+        import signal
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if mode == 'startup_error':
+        os.write(2, b'2026-12-05T00:00:00Z [2ms] [Error] [omni.start] boot failure\n')
+        time.sleep(5)
+    channel.send((True, None))
+    while True:
+        request = channel.recv()
+        method = request[0]
+        if method == 'step' and mode in ('step_error', 'ignore_term'):
+            os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] injected step error\n')
+            time.sleep(5)
+        if method == 'step' and mode == 'step_error_immediate':
+            os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] immediate error\n')
+        if method == 'arm_async_error':
+            import threading
+            def emit_later():
+                time.sleep(.1)
+                os.write(2, b'2026-12-05T00:00:00Z [4ms] [Error] [omni.test] later error\n')
+            threading.Thread(target=emit_later, daemon=True).start()
+        if method == 'warning':
+            os.write(1, b'2026-12-05T00:00:00Z [4ms] [Warning] [omni.physx] example warning\n')
+        if method == 'early_eof':
+            os.close(1)
+            time.sleep(5)
+        channel.send((True, method))
+        if method == 'close':
+            return
+
+
+def cfg(root, mode=None):
+    return {'shared_world_log_monitor': {'directory': str(root)}, 'test_mode': mode,
+            'shared_world_timeouts': {'startup': 10, 'call': 10, 'close': 3}}
+
+
+def test_config_rejects_unknown_and_bad_directory(tmp_path):
+    assert log_gate_config({}) is None
+    assert log_gate_config({'shared_world_log_monitor': {'directory': str(tmp_path)}})
+    for value in (True, {}, {'directory': 'relative'}, {'directory': str(tmp_path), 'extra': 1}):
+        with pytest.raises(ValueError):
+            log_gate_config({'shared_world_log_monitor': value})
+
+
+def test_startup_error_reaches_owner_and_world_is_reaped(tmp_path):
+    start = time.monotonic()
+    with pytest.raises(KitLogGateError, match='boot failure') as info:
+        SharedWorker(log_worker, cfg(tmp_path, 'startup_error'), 2)
+    assert time.monotonic() - start < 6
+    assert info.value.robodojo_failure['category'] == 'kit_log_gate'
+    assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+    logs = list(tmp_path.glob('world-*/stderr.log'))
+    assert len(logs) == 1 and 'boot failure' in logs[0].read_text()
+
+
+def test_two_worlds_isolated_error_warning_and_clean_close(tmp_path):
+    normal = SharedWorker(log_worker, cfg(tmp_path), 2)
+    bad = SharedWorker(log_worker, cfg(tmp_path, 'step_error'), 2)
+    try:
+        assert normal.call('warning') == 'warning'
+        with pytest.raises(KitLogGateError, match='injected step error') as info:
+            bad.call('step')
+        assert info.value.robodojo_failure['category'] == 'kit_log_gate'
+        assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+        assert info.value.robodojo_failure['kit_severity'] == 'error'
+        assert normal.call('step') == 'step'
+        with pytest.raises(RuntimeError, match='closed or needs'):
+            bad.call('step')
+    finally:
+        bad.close(False)
+        normal.close(False)
+    dirs = list(tmp_path.glob('world-*'))
+    assert len(dirs) == 2
+    receipts = [json.loads((p / 'monitor.json').read_text()) for p in dirs]
+    assert len({r['live_pid'] for r in receipts}) == 2
+    assert all(r['counts'] == r['stored'] for r in receipts)
+    assert sum('example warning' in (p / 'stdout.log').read_text() for p in dirs) == 1
+    assert sum('injected step error' in (p / 'stderr.log').read_text() for p in dirs) == 1
+
+
+def test_early_stream_close_fails_closed(tmp_path):
+    worker = SharedWorker(log_worker, cfg(tmp_path, 'early_eof'), 2)
+    try:
+        with pytest.raises(KitLogGateError, match='stream closed'):
+            worker.call('early_eof')
+    finally:
+        worker.close(False)
+
+
+def test_kit_severity_accepts_only_verified_shape():
+    assert kit_severity(b'2026-12-05T00:00:00Z [1,000ms] [Error] [omni] failure\n') == 'Error'
+    assert kit_severity(b'2026-12-05T10:16:44Z [420,698ms] [Error] [robodojo_runtime.bridge] KIT_DIAG_INJECTED_ERROR_AT_WORLD_STEP\n') == 'Error'
+    assert kit_severity(b'plain [Error] text\n') is None
+    assert kit_severity(b'2026-12-05T00:00:00Z [1ms] [Warning] [physx] warning\n') == 'Warning'
+
+
+def test_spawn_pre_target_import_error_is_captured(tmp_path):
+    import subprocess
+    import sys
+    fixture = Path(__file__).parent / 'fixtures' / 'log_spawn_startup.py'
+    result = subprocess.run([sys.executable, str(fixture), str(tmp_path)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'EARLY_EVENT_CAUGHT' in result.stdout
+    assert 'earliest spawn import' in next(tmp_path.glob('world-*/stderr.log')).read_text()
+
+
+def test_bounded_writer_overflow_marks_monitor_unreliable(tmp_path, monkeypatch):
+    import threading
+    import robodojo_runtime.world_log_gate as module
+
+    gate_open = threading.Event()
+    def slow_write(file, data):
+        gate_open.wait(timeout=3)
+        return module._write_all_original(file, data)
+
+    monkeypatch.setattr(module, '_QUEUE_CHUNKS', 1)
+    monkeypatch.setattr(module, '_write_all_original', module._write_all, raising=False)
+    monkeypatch.setattr(module, '_write_all', slow_write)
+    gate = module.WorldLogGate(str(tmp_path))
+    try:
+        fd = gate._pipes['stdout'][1]
+        for _ in range(64):
+            os.write(fd, b'x' * 32768)
+        deadline = time.monotonic() + 3
+        while gate.failure is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'queue overflow' in gate.failure
+    finally:
+        gate_open.set()
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_group_error_invalidates_peers_but_independent_owner_survives(tmp_path):
+    import threading
+    from robodojo_runtime.bridge import _SharedWorldGroup
+
+    class Remote:
+        def __init__(self, mode=None):
+            self.worker = SharedWorker(log_worker, cfg(tmp_path, mode), 2)
+        def call(self, method, *args):
+            return self.worker.call(method, *args)
+        def close(self, clear_cache):
+            return self.worker.close(clear_cache)
+
+    independent = Remote()
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.lanes_per_world = 2
+    group.reset_concurrency = 2
+    group._zero_delay_cold_capture_pending = False
+    group.worlds = [Remote('step_error'), Remote()]
+    group._lock = threading.Lock()
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    try:
+        with pytest.raises(KitLogGateError, match='injected step error') as caught:
+            group.call('step', [0, 0, 0, 0])
+        assert caught.value.robodojo_failure['kit_severity'] == 'error'
+        assert group.worlds == []
+        with pytest.raises(RuntimeError, match='group is closed'):
+            group.call('step', [0, 0, 0, 0])
+        assert independent.call('step') == 'step'
+    finally:
+        group.close(False)
+        independent.close(False)
+
+
+def test_error_cannot_race_successful_rpc_reply(tmp_path):
+    worker = SharedWorker(log_worker, cfg(tmp_path, 'step_error_immediate'), 2)
+    try:
+        with pytest.raises(KitLogGateError, match='immediate error'):
+            worker.call('step')
+    finally:
+        worker.close(False)
+
+
+def _marker(gate, sequence):
+    return b'\x00RLG:' + gate.fence_token + b':' + f'{sequence:016x}'.encode() + b'\x00'
+
+
+def test_fragmented_fence_both_fds_and_unknown_binary(tmp_path):
+    import socket
+    import struct
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        marker = _marker(gate, 1)
+        # An unrelated token is ordinary unknown data, not a fence.
+        os.write(out, b'\x00RLG:wrong-token:0000000000000001\x00\n')
+        os.write(out, b'\xffordinary text\n')
+        for i in range(0, len(marker), 3):
+            os.write(out, marker[i:i + 3])
+        gate.fence_child.settimeout(.15)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        # Opposite fd's marker is also split; ACK cannot precede both.
+        for i in range(0, len(marker), 2):
+            os.write(err, marker[i:i + 2])
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        assert gate.failure is None
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is None
+    assert (gate.directory / 'stdout.log').read_bytes().endswith(marker)
+    assert (gate.directory / 'stderr.log').read_bytes().endswith(marker)
+    assert gate.unknown_lines['stdout'] >= 2
+
+
+def test_partial_line_crosses_fence_and_later_error_invalidates(tmp_path):
+    import struct
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        marker = _marker(gate, 1)
+        # A later-completed line is outside the fence's claim, not a false alarm.
+        os.write(err, b'2026-12-05T00:00:00Z [3ms] [Err')
+        os.write(out, marker)
+        os.write(err, marker)
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        assert gate.failure is None
+        os.write(err, b'or] [omni.test] late completed line\n')
+        deadline = time.monotonic() + 2
+        while gate.failure is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'late completed line' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_overlong_unterminated_line_fails_closed(tmp_path):
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        fd = gate._pipes['stdout'][1]
+        for _ in range(40):
+            os.write(fd, b'x' * 32768)
+        deadline = time.monotonic() + 2
+        while gate.failure is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'exceeded' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_short_writes_are_retried_and_zero_write_rejected():
+    from robodojo_runtime.world_log_gate import _write_all
+
+    class Partial:
+        def __init__(self): self.data = bytearray()
+        def write(self, view):
+            n = min(3, len(view))
+            self.data.extend(view[:n])
+            return n
+    sink = Partial()
+    _write_all(sink, b'abcdefghij')
+    assert sink.data == b'abcdefghij'
+
+    class Broken:
+        def write(self, view): return 0
+    with pytest.raises(OSError):
+        _write_all(Broken(), b'x')
+
+
+def test_concurrent_child_writes_are_drained_before_fence(tmp_path):
+    import struct
+    import threading
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        def write_lines(fd, prefix):
+            for i in range(50):
+                os.write(fd, f'{prefix}-{i}\n'.encode())
+        threads = [threading.Thread(target=write_lines, args=(out, 'stdout')),
+                   threading.Thread(target=write_lines, args=(err, 'stderr'))]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        marker = _marker(gate, 1)
+        os.write(out, marker)
+        os.write(err, marker)
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        # Fence ACK is produced by the disk writer only after earlier pipe bytes.
+        assert gate.stored == gate.counts
+        assert gate.failure is None
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is None
+    assert (gate.directory / 'stdout.log').read_bytes().count(b'\n') == 50
+    assert (gate.directory / 'stderr.log').read_bytes().count(b'\n') == 50
+
+
+def test_detected_error_before_fence_cannot_ack(tmp_path):
+    import socket
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        marker = _marker(gate, 1)
+        os.write(out, marker)
+        os.write(err, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] pre-fence\n')
+        os.write(err, marker)
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert 'pre-fence' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_concurrent_descendant_pipe_output_precedes_fence(tmp_path):
+    import struct
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        import subprocess
+        import sys
+        code = "import os; [os.write(1, f'child-{i}\\n'.encode()) for i in range(50)]"
+        subprocess.run([sys.executable, '-c', code], stdout=out, check=True, timeout=3)
+        marker = _marker(gate, 1)
+        os.write(out, marker)
+        os.write(err, marker)
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        raw = (gate.directory / 'stdout.log').read_bytes()
+        assert raw.index(b'child-49\n') < raw.index(marker)
+        assert gate.failure is None
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is None
+
+
+def test_writer_failure_fails_closed_without_blocking_reader(tmp_path, monkeypatch):
+    import robodojo_runtime.world_log_gate as module
+
+    def fail_write(file, data):
+        raise OSError('injected disk failure')
+    monkeypatch.setattr(module, '_write_all', fail_write)
+    gate = module.WorldLogGate(str(tmp_path))
+    try:
+        os.write(gate._pipes['stdout'][1], b'data\n')
+        deadline = time.monotonic() + 2
+        while gate.failure is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'injected disk failure' in gate.failure
+        # Reader remains usable while the writer is unavailable.
+        for _ in range(16):
+            os.write(gate._pipes['stdout'][1], b'x' * 32768)
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_reader_exception_fails_closed(tmp_path, monkeypatch):
+    import robodojo_runtime.world_log_gate as module
+
+    gate = module.WorldLogGate(str(tmp_path))
+    fd = gate._pipes['stdout'][0]
+    real_read = os.read
+    def fail_read(which, count):
+        if which == fd:
+            raise OSError('injected reader failure')
+        return real_read(which, count)
+    monkeypatch.setattr(module.os, 'read', fail_read)
+    try:
+        os.write(gate._pipes['stdout'][1], b'data\n')
+        deadline = time.monotonic() + 2
+        while gate.failure is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'stream read failed' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            try: os.close(writefd)
+            except OSError: pass
+        assert gate.finish(None) is not None
+
+
+def test_concurrent_close_during_log_error_is_bounded(tmp_path):
+    import threading
+
+    worker = SharedWorker(log_worker, cfg(tmp_path, 'step_error'), 2)
+    seen = []
+    def call():
+        try:
+            worker.call('step')
+        except BaseException as error:
+            seen.append(error)
+    t = threading.Thread(target=call)
+    t.start()
+    time.sleep(.02)
+    try:
+        worker.close(False)
+    except (RuntimeError, TimeoutError) as error:
+        seen.append(error)
+    t.join(timeout=12)
+    assert not t.is_alive()
+    assert seen  # close/error race may change which error is observed, never success
+
+
+def test_unterminated_unknown_line_is_preserved_without_false_alarm(tmp_path):
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path))
+    os.write(gate._pipes['stdout'][1], b'ordinary output without newline')
+    for _, writefd in gate._pipes.values():
+        os.close(writefd)
+    assert gate.finish(None) is None
+    assert gate.unterminated_lines['stdout'] == 1
+    assert gate.unknown_lines['stdout'] == 1
+    assert (gate.directory / 'stdout.log').read_bytes() == b'ordinary output without newline'
+
+
+def test_complete_kit_error_without_newline_is_detected_at_eof(tmp_path):
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path))
+    os.write(gate._pipes['stderr'][1], b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] no newline')
+    for _, writefd in gate._pipes.values():
+        os.close(writefd)
+    assert 'no newline' in gate.finish(None)
+
+
+def test_later_async_error_invalidates_next_operation(tmp_path):
+    worker = SharedWorker(log_worker, cfg(tmp_path), 2)
+    assert worker.call('arm_async_error') == 'arm_async_error'
+    time.sleep(.5)
+    with pytest.raises(KitLogGateError, match='later error') as info:
+        worker.call('step')
+    assert info.value.robodojo_failure['state_invalid'] is True
+    assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+    worker.close(False)
+
+
+def test_later_async_error_is_reported_by_close(tmp_path):
+    worker = SharedWorker(log_worker, cfg(tmp_path), 2)
+    assert worker.call('arm_async_error') == 'arm_async_error'
+    time.sleep(.5)
+    with pytest.raises(KitLogGateError, match='later error'):
+        worker.close(False)
+
+
+def test_unresponsive_world_is_killed_and_reaped_without_deadlock(tmp_path):
+    worker = SharedWorker(log_worker, cfg(tmp_path, 'ignore_term'), 2)
+    start = time.monotonic()
+    with pytest.raises(KitLogGateError, match='injected step error') as info:
+        worker.call('step')
+    assert time.monotonic() - start < 9
+    assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+    worker.close(False)
+
+
+def test_log_gate_error_metadata_survives_exception_pickle():
+    import pickle
+    from robodojo_runtime.failure import record_failure
+    error = KitLogGateError('test')
+    record_failure(error, phase='step', category='kit_log_gate', state_invalid=True,
+                   cleanup_status='completed', kit_severity='error')
+    restored = pickle.loads(pickle.dumps(error))
+    assert isinstance(restored, KitLogGateError)
+    assert restored.robodojo_failure['kit_severity'] == 'error'
+
+
+def test_nonexistent_log_directory_fails_in_supervisor_without_worker(tmp_path):
+    missing = tmp_path / 'missing'
+    with pytest.raises(KitLogGateError, match='directory creation failed') as info:
+        SharedWorker(log_worker, cfg(missing), 2)
+    assert info.value.robodojo_failure['category'] == 'kit_log_gate'
+    assert info.value.robodojo_failure['kit_severity'] == 'unknown'
+    assert info.value.robodojo_failure['cleanup_status'] == 'completed'

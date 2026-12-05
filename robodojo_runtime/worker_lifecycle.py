@@ -23,6 +23,7 @@ import platform
 import signal
 import socket
 import struct
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -32,6 +33,7 @@ from multiprocessing.reduction import ForkingPickler
 from multiprocessing.util import Finalize
 
 from robodojo_runtime.failure import failure_category, record_failure
+from robodojo_runtime.world_log_gate import WorldLogGate, log_gate_config
 
 _DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "candidate_close": 30, "close": 15}
 _TERMINATE_GRACE = 2
@@ -40,6 +42,18 @@ _SUPERVISOR_GRACE = _TERMINATE_GRACE + _KILL_GRACE + 2
 _FRAME_SIZE = struct.Struct("!Q")
 _COLD_CAPTURE_DEADLINE = "cold_capture_deadline"
 logger = logging.getLogger(__name__)
+
+
+class KitLogGateError(RuntimeError):
+    """Inherited World log stream reported an error or became unreliable."""
+
+
+def _gate_severity(detail):
+    if detail and detail.startswith('RoboDojo log gate: Kit Error on '):
+        return 'error'
+    if detail and detail.startswith('RoboDojo log gate: Kit Fatal on '):
+        return 'fatal'
+    return 'unknown'
 
 
 class _ColdCaptureTimeout(TimeoutError):
@@ -150,6 +164,55 @@ class FramedSocket:
         self.socket.close()
 
 
+class _FencedFramedSocket(FramedSocket):
+    """Fence bytes already written to both inherited pipes before an RPC reply.
+
+    Native stdio and asynchronous Kit logs not yet written to those pipes are
+    outside this fence; a later detected error still invalidates the World.
+    """
+    def __init__(self, sock, fence_sock, token, timeout):
+        super().__init__(sock)
+        self._fence_sock = fence_sock
+        self._token = token
+        self._timeout = timeout
+        self._sequence = 0
+        self._broken = False
+
+    def send(self, value, deadline=None):
+        if isinstance(value, tuple) and len(value) >= 2 and isinstance(value[0], bool):
+            if self._broken:
+                raise EOFError('World log fence is broken')
+            try:
+                self._sequence += 1
+                marker = b'\x00RLG:' + self._token + b':' + f'{self._sequence:016x}'.encode() + b'\x00'
+                sys.stdout.flush()
+                sys.stderr.flush()
+                for fd in (1, 2):
+                    if os.write(fd, marker) != len(marker):
+                        raise OSError('short World log fence write')
+                self._fence_sock.settimeout(self._timeout)
+                ack = bytearray()
+                while len(ack) < 8:
+                    chunk = self._fence_sock.recv(8 - len(ack))
+                    if not chunk:
+                        raise EOFError('World log fence acknowledgement closed')
+                    ack.extend(chunk)
+                if struct.unpack('!Q', ack)[0] != self._sequence:
+                    raise ValueError('World log fence sequence mismatch')
+            except BaseException:
+                self._broken = True
+                with suppress(OSError):
+                    self._fence_sock.send(b'!')
+                raise
+        return super().send(value, deadline)
+
+    def close(self):
+        try:
+            self._fence_sock.close()
+        finally:
+            super().close()
+
+
 def _set_subreaper():
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -200,7 +263,7 @@ def _signal_pidfd(pidfd, sig):
             _pidfd_syscall(424, pidfd, sig, None, 0)
 
 
-def _start_live(gate, sock, worker, n_envs, parent_pid):
+def _start_live(gate, sock, worker, n_envs, parent_pid, fence_sock=None, fence_token=None, fence_timeout=None):
     with gate, sock:
         _guard_parent_death(parent_pid)
         os.setsid()
@@ -210,7 +273,8 @@ def _start_live(gate, sock, worker, n_envs, parent_pid):
         if gate.recv(1) != b"S":
             return
         gate.close()
-        channel = FramedSocket(sock)
+        channel = (_FencedFramedSocket(sock, fence_sock, fence_token, fence_timeout)
+                   if fence_sock is not None else FramedSocket(sock))
         try:
             config = channel.recv()
         except EOFError:
@@ -269,11 +333,11 @@ def _reap_live_tree(process, pidfd, owns_group, abort):
             time.sleep(min(0.01, remaining))
 
 
-def _supervise(control, sock, worker, n_envs):
-    process = pidfd = owner_pidfd = None
+def _supervise(control, sock, worker, n_envs, log_config=None):
+    process = pidfd = owner_pidfd = log_gate = None
     owns_group = False
     abort = True
-    exitcode = error = None
+    exitcode = error = live_pid = live_start_ticks = None
     with control, sock:
         try:
             owner_pid = multiprocessing.parent_process().pid
@@ -290,23 +354,79 @@ def _supervise(control, sock, worker, n_envs):
             context = multiprocessing.get_context("spawn")
             gate, child_gate = socket.socketpair()
             with gate, child_gate:
+                if log_config is not None:
+                    log_gate = WorldLogGate(log_config['directory'], log_config['world_save_dir'])
                 live = context.Process(
-                    target=_start_live, args=(child_gate, sock, worker, n_envs, os.getpid())
+                    target=_start_live,
+                    args=(child_gate, sock, worker, n_envs, os.getpid(),
+                          log_gate.fence_child if log_gate else None,
+                          log_gate.fence_token if log_gate else None,
+                          log_config['fence_timeout_s'] if log_gate else None),
                 )
-                live.start()
+                if log_config is None:
+                    live.start()
+                else:
+                    # This is a dedicated spawn supervisor, not the trainer. Redirect
+                    # before starting the child so Python spawn output is captured too.
+                    previous = os.environ.get('PYTHONUNBUFFERED')
+                    try:
+                        os.environ['PYTHONUNBUFFERED'] = '1'
+                        with log_gate.redirect_spawn():
+                            live.start()
+                    finally:
+                        if previous is None:
+                            os.environ.pop('PYTHONUNBUFFERED', None)
+                        else:
+                            os.environ['PYTHONUNBUFFERED'] = previous
                 process = live
+                live_pid = process.pid
+                if log_gate is not None:
+                    with open(f'/proc/{live_pid}/stat', encoding='utf-8') as stat:
+                        live_start_ticks = int(stat.read().rsplit(')', 1)[1].split()[19])
+                    log_gate.close_child_fence()
                 child_gate.close()
                 sock.close()
                 pidfd = open_pidfd(process.pid)
                 cancellation = {control, owner_pidfd}
                 watch = [*cancellation, pidfd]
+                if log_gate is not None:
+                    watch.extend((log_gate.signal, log_gate.fence_signal))
                 ready = wait([*watch, gate])
-                if ready == [gate] and gate.recv(1) == b"R":
+                if gate in ready and cancellation.isdisjoint(ready) and (log_gate is None or not log_gate.failure) and gate.recv(1) == b"R":
                     owns_group = True
                     gate.sendall(b"S")
-                    abort = not cancellation.isdisjoint(wait(watch))
+                    while True:
+                        ready = wait(watch)
+                        if log_gate is not None and log_gate.fence_signal in ready:
+                            if log_gate.consume_fence_failure():
+                                error = (f"RoboDojo log gate: {log_gate.failure}" if log_gate.failure else
+                                         "RoboDojo log gate: log fence acknowledgement failed or timed out")
+                                abort = True
+                                break
+                            # A clean worker closes this channel before its pidfd is
+                            # readable. Stop watching EOF; wait for actual exit.
+                            watch.remove(log_gate.fence_signal)
+                            if not set(ready).intersection(cancellation | {pidfd, log_gate.signal}):
+                                continue
+                        if log_gate is not None and log_gate.signal in ready:
+                            log_gate.consume_signal()
+                            if log_gate.failure:
+                                error = f"RoboDojo log gate: {log_gate.failure}"
+                                abort = True
+                                break
+                            if log_gate.closed_streams and not wait([pidfd], timeout=.25):
+                                error = "RoboDojo log gate: inherited log stream closed while World is alive"
+                                abort = True
+                                break
+                            if not set(ready).intersection(cancellation | {pidfd}):
+                                continue
+                        abort = not cancellation.isdisjoint(ready)
+                        break
+                elif log_gate is not None and log_gate.failure:
+                    error = f"RoboDojo log gate: {log_gate.failure}"
         except Exception as failure:
-            error = f"RoboDojo shared worker supervisor failed: {failure}"
+            error = (f"RoboDojo log gate: setup failed: {failure}" if log_config is not None and process is None
+                     else f"RoboDojo shared worker supervisor failed: {failure}")
         finally:
             sock.close()
             if owner_pidfd is not None:
@@ -323,6 +443,14 @@ def _supervise(control, sock, worker, n_envs):
                 finally:
                     if pidfd is not None:
                         os.close(pidfd)
+            if log_gate is not None:
+                try:
+                    gate_error = log_gate.finish(live_pid, live_start_ticks)
+                    if gate_error and error is None:
+                        error = f"RoboDojo log gate: {gate_error}"
+                except Exception as failure:
+                    if error is None:
+                        error = f"RoboDojo log gate: monitor cleanup failed: {failure}"
             try:
                 FramedSocket(control).send((exitcode, error), time.monotonic() + 1)
             except (EOFError, OSError):
@@ -368,6 +496,8 @@ class SharedWorker:
 
     def __init__(self, worker, config, n_envs):
         self._timeouts = shared_timeouts(config)
+        self._log_config = log_gate_config(config)
+        self._log_failure = None
         self._pass_deadline = "shared_world_camera_timeout_s" in config
         self._camera_timeout = camera_timeout(config) if self._pass_deadline else None
         self._state = threading.Lock()
@@ -380,7 +510,7 @@ class SharedWorker:
         self._rpc = FramedSocket(caller)
         self._control = control
         self._process = multiprocessing.get_context("spawn").Process(
-            target=_supervise, args=(supervisor, live, worker, n_envs)
+            target=_supervise, args=(supervisor, live, worker, n_envs, self._log_config)
         )
         deadline = self._deadline("startup")
         with live, supervisor:
@@ -398,14 +528,17 @@ class SharedWorker:
                 raise RuntimeError(result)
         except BaseException as error:
             cleaned = self._abort(error)
-            if isinstance(error, TimeoutError):
+            if self._log_failure:
+                result = KitLogGateError(self._log_failure)
+            elif isinstance(error, TimeoutError):
                 result = TimeoutError("Timed out starting the RoboDojo shared world")
             elif isinstance(error, (EOFError, OSError)):
                 result = RuntimeError("RoboDojo shared worker exited during startup")
             else:
                 result = error
-            record_failure(result, phase="startup", category=failure_category(error),
-                           state_invalid=True, cleanup_status="completed" if cleaned else "failed")
+            record_failure(result, phase="startup", category="kit_log_gate" if self._log_failure else failure_category(error),
+                           state_invalid=True, cleanup_status="completed" if cleaned else "failed",
+                           kit_severity=_gate_severity(self._log_failure))
             if result is not error:
                 raise result from error
             raise
@@ -450,6 +583,12 @@ class SharedWorker:
             cleaned = self._abort(error) if not closing else False
             if closing:
                 raise RuntimeError("RoboDojo shared world was closed during the call") from error
+            if self._log_failure:
+                result = KitLogGateError(self._log_failure)
+                record_failure(result, phase=phase, category="kit_log_gate", state_invalid=True,
+                               cleanup_status="completed" if cleaned else "failed",
+                               kit_severity=_gate_severity(self._log_failure))
+                raise result from error
             if isinstance(error, _ColdCaptureTimeout):
                 record_failure(error, phase=phase, category="cold_capture_timeout", state_invalid=True,
                                cleanup_status="completed" if cleaned else "failed")
@@ -514,7 +653,13 @@ class SharedWorker:
             if not _wait_supervisor_exit(self._process, self._timeouts["close"]):
                 raise TimeoutError("RoboDojo shared worker did not exit after close acknowledgement")
         except BaseException as error:
-            self._abort(error)
+            cleaned = self._abort(error)
+            if self._log_failure:
+                result = KitLogGateError(self._log_failure)
+                record_failure(result, phase="close", category="kit_log_gate", state_invalid=True,
+                               cleanup_status="completed" if cleaned else "failed",
+                               kit_severity=_gate_severity(self._log_failure))
+                raise result from error
             if isinstance(error, TimeoutError):
                 raise TimeoutError("Timed out closing the RoboDojo shared world") from error
             if isinstance(error, (EOFError, OSError)):
@@ -540,7 +685,8 @@ class SharedWorker:
                         self._control.shutdown(socket.SHUT_WR)
                     with suppress(OSError):
                         self._rpc.socket.shutdown(socket.SHUT_RDWR)
-                if force and not _wait_supervisor_exit(self._process, _SUPERVISOR_GRACE):
+                grace = _SUPERVISOR_GRACE + (3 if getattr(self, '_log_config', None) is not None else 0)
+                if force and not _wait_supervisor_exit(self._process, grace):
                     raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
                 self._process.join(0)
                 if self._process.exitcode is None:
@@ -551,7 +697,11 @@ class SharedWorker:
                     raise RuntimeError(f"RoboDojo shared worker supervisor exited with code {supervisor_exit}")
                 status = FramedSocket(self._control)
                 exitcode, error = status.recv(time.monotonic() + 1)
-                if error:
+                if error and error.startswith("RoboDojo log gate:"):
+                    self._log_failure = error
+                    if not force:
+                        raise KitLogGateError(error)
+                elif error:
                     raise RuntimeError(error)
                 if not force and exitcode:
                     raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
