@@ -107,6 +107,9 @@ def graceful_gate_worker(channel, config, n_envs):
     except (EOFError, OSError):
         pass
     finally:
+        if config.get('cleanup_fatal'):
+            os.write(2, b'2026-12-05T00:00:00Z [4ms] [Error] [test] later '
+                        b'2026-12-05T00:00:00Z [5ms] [Fatal] [test] cleanup\n')
         Path(config['cleanup_marker']).write_text('cleanup ran')
 
 
@@ -126,6 +129,56 @@ def test_gate_fault_allows_bounded_cooperative_cleanup(tmp_path):
     worker.close(False)
 
 
+def test_gate_error_then_cleanup_error_and_fatal_reach_owner(tmp_path):
+    config = cfg(tmp_path)
+    config.update(cleanup_marker=str(tmp_path / 'cleanup'), cleanup_fatal=True)
+    config['shared_world_log_monitor']['graceful_teardown_s'] = 2
+    worker = SharedWorker(graceful_gate_worker, config, 1)
+    with pytest.raises(KitLogGateError, match='graceful fault') as caught:
+        worker.call('step')
+    info = caught.value.robodojo_failure
+    assert info['kit_severity'] == 'error'
+    assert info['recognized_kit_severity_counts']['error'] == 2
+    assert info['recognized_kit_severity_counts']['fatal'] == 1
+    assert info['recognized_kit_severity_counts']['complete'] is True
+    assert [(event['kit_severity'], event['count']) for event in info['secondary_kit_events']] == [
+        ('error', 1), ('fatal', 1)]
+    assert all(event['world_index'] is None for event in info['secondary_kit_events'])
+    receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
+    assert receipt['severity_counts']['Error'] == 2
+    assert receipt['severity_counts']['Fatal'] == 1
+    worker.close(False)
+    try:
+        import ray.cloudpickle as cloudpickle
+    except ImportError:
+        return  # The 3.11 CPU environment does not have Ray installed.
+    assert cloudpickle.loads(cloudpickle.dumps(caught.value)).robodojo_failure == info
+
+
+def test_group_attributes_same_world_secondary_severity_counts():
+    import threading
+    from concurrent.futures import Future
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    from robodojo_runtime.failure import record_failure
+    primary = record_failure(KitLogGateError('primary'), phase='step', category='kit_log_gate',
+                             state_invalid=True, cleanup_status='completed', kit_severity='error')
+    primary.robodojo_failure['recognized_kit_severity_counts'] = {
+        'error': 1, 'fatal': 1, 'complete': True, 'scope': 'recognized only'}
+    primary.robodojo_failure['secondary_kit_events'] = [
+        {'category': 'kit_log_gate', 'world_index': None, 'phase': 'cleanup',
+         'kit_severity': 'fatal', 'count': 1, 'cleanup_status': 'completed'}]
+    future = Future()
+    future.set_exception(primary)
+    _SharedWorldGroup._collect_parallel_kit_events(primary, 2, [(2, future)])
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = []
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    group._record_group_failure(primary, 'step')
+    assert primary.robodojo_failure['recognized_kit_severity_counts']['world_index'] == 2
+    assert primary.robodojo_failure['secondary_kit_events'][0]['world_index'] == 2
+
+
 def test_gate_fault_hung_worker_forces_cleanup_and_retains_primary(tmp_path):
     config = cfg(tmp_path)
     config.update(cleanup_marker=str(tmp_path / 'cleanup'), test_hang=True)
@@ -143,6 +196,34 @@ def test_gate_fault_hung_worker_forces_cleanup_and_retains_primary(tmp_path):
     assert 'timed out' in receipt['supervisor_cleanup_failure']
     with pytest.raises(RuntimeError, match='cleanup previously failed'):
         worker.close(False)
+
+
+def _supervisor_with_injected_tracker_failure(*args):
+    import robodojo_runtime.worker_lifecycle as lifecycle
+    def fail(_identity):
+        raise RuntimeError('injected tracker detach failure')
+    lifecycle._detach_owned_tracker = fail
+    lifecycle._supervise(*args)
+
+
+def test_gate_timeout_and_tracker_failure_both_reach_receipt_and_cause(tmp_path, monkeypatch):
+    import robodojo_runtime.worker_lifecycle as lifecycle
+    monkeypatch.setattr(lifecycle, '_supervise', _supervisor_with_injected_tracker_failure)
+    config = cfg(tmp_path)
+    config.update(cleanup_marker=str(tmp_path / 'cleanup'), test_hang=True)
+    config['shared_world_log_monitor']['graceful_teardown_s'] = .25
+    worker = SharedWorker(graceful_gate_worker, config, 1)
+    with pytest.raises(KitLogGateError, match='graceful fault') as caught:
+        worker.call('step')
+    assert caught.value.robodojo_failure['cleanup_status'] == 'failed'
+    receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
+    assert receipt['graceful_teardown']['outcome'] == 'timeout'
+    cleanup = receipt['supervisor_cleanup_failure']
+    assert 'gate graceful teardown: timed out' in cleanup
+    assert 'owned resource tracker detach failed: injected tracker detach failure' in cleanup
+    notes = getattr(caught.value.__cause__, '__notes__', ())
+    assert any('gate graceful teardown: timed out' in note and
+               'owned resource tracker detach failed' in note for note in notes)
 
 
 def test_gate_fault_while_idle_wakes_worker_for_cleanup(tmp_path):

@@ -138,6 +138,7 @@ class WorldLogGate:
         self.unknown_lines = {'stdout': 0, 'stderr': 0}
         self.unterminated_lines = {'stdout': 0, 'stderr': 0}
         self.severity_counts = {'Verbose': 0, 'Info': 0, 'Warning': 0, 'Error': 0, 'Fatal': 0}
+        self.line_classification_complete = True
         self._pipes = {name: os.pipe() for name in ('stdout', 'stderr')}
         self._reader = threading.Thread(target=self._read, daemon=True, name='world-log-reader')
         self._writer = threading.Thread(target=self._write, daemon=True, name='world-log-writer')
@@ -171,6 +172,27 @@ class WorldLogGate:
                 self.failure = detail
         self._notify()
 
+    def _record_line(self, name, line):
+        # Count each recognizable severity prefix without retaining message
+        # bodies or an unbounded event list. A line can contain multiple Kit
+        # records after an unterminated progress message.
+        found = False
+        excerpt = None
+        for match in _KIT_ERROR_PREFIX.finditer(line):
+            found = True
+            level = match.group(1).decode('ascii')
+            self.severity_counts[level] += 1
+            if excerpt is None:
+                excerpt = line[:2048].decode('utf-8', errors='replace').strip()[:512]
+            self._fail(f'Kit {level} on {name}: {excerpt}')
+        for match in _KIT_RECORD.finditer(line):
+            level = match.group(1).decode('ascii')
+            if level not in ('Error', 'Fatal'):
+                found = True
+                self.severity_counts[level] += 1
+        if not found:
+            self.unknown_lines[name] += 1
+
     def _read(self):
         selector = selectors.DefaultSelector()
         buffers = {}
@@ -195,13 +217,7 @@ class WorldLogGate:
                         if buffers[name]:
                             self.unterminated_lines[name] += 1
                             line = bytes(buffers[name])
-                            level = kit_severity(line)
-                            if level is None:
-                                self.unknown_lines[name] += 1
-                            else:
-                                self.severity_counts[level] += 1
-                                if level in ('Error', 'Fatal'):
-                                    self._fail(f'Kit {level} on {name}: {line.decode("utf-8", errors="replace").strip()[:512]}')
+                            self._record_line(name, line)
                         selector.unregister(key.fd)
                         os.close(key.fd)
                         with self._lock:
@@ -269,13 +285,7 @@ class WorldLogGate:
                         line = bytes(buf[:newline + 1])
                         del buf[:newline + 1]
                         fence_scan_start[name] = max(0, fence_scan_start[name] - newline - 1)
-                        level = kit_severity(line)
-                        if level is None:
-                            self.unknown_lines[name] += 1
-                        else:
-                            self.severity_counts[level] += 1
-                        if level in ('Error', 'Fatal'):
-                            self._fail(f'Kit {level} on {name}: {line.decode("utf-8", errors="replace").strip()[:512]}')
+                        self._record_line(name, line)
                     # An incomplete gate marker is not application line data.
                     partial_marker = buf.find(self._fence_prefix)
                     line_bytes = (partial_marker if partial_marker >= 0 and
@@ -288,6 +298,7 @@ class WorldLogGate:
                                 break
                     if line_bytes > _MAX_LINE:
                         self._fail(f'{name} log line exceeded {_MAX_LINE} bytes')
+                        self.line_classification_complete = False
                         buf.clear()
                         fence_scan_start[name] = 0
         except BaseException as exc:
@@ -338,12 +349,21 @@ class WorldLogGate:
                 'stored': dict(self.stored), 'unknown_lines': dict(self.unknown_lines),
                 'unterminated_lines': dict(self.unterminated_lines),
                 'severity_counts': dict(self.severity_counts), 'failure': self.failure,
+                'line_classification_complete': self.line_classification_complete,
                 'supervisor_cleanup_failure': self.supervisor_cleanup_failure,
                 'graceful_teardown': dict(self.graceful_teardown),
                 'closed_streams': sorted(self.closed_streams),
                 'reader_alive': self._reader.is_alive(), 'writer_alive': self._writer.is_alive(),
                 'time_utc8': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
                 'scope': 'bounded finalization snapshot; inherited stdout/stderr only; unknown formats and other sinks excluded'}
+
+    def severity_summary(self):
+        """Bounded recognized totals, including the first/primary Kit event."""
+        return {'error': self.severity_counts['Error'], 'fatal': self.severity_counts['Fatal'],
+                'complete': (not self._reader.is_alive() and not self._writer.is_alive()
+                             and self.line_classification_complete and self.counts == self.stored
+                             and not any(self.discarded.values())),
+                'scope': 'recognized inherited stdout/stderr records only; includes primary'}
 
     def _persist_receipt(self):
         # Called on a daemon thread: a stalled network filesystem must not

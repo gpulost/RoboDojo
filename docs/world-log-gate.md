@@ -35,9 +35,11 @@ writer stores bytes. Known Kit Error/Fatal, I/O failure, queue overflow,
 detected data loss, early stream close and a failed/timed-out fence invalidate the
 World and are reported in the owner's existing exception chain after the
 supervisor attempts to reap the process tree. Warnings are not generically fatal.
-Once the supervisor recognizes a gate failure, it shuts down the dedicated
-worker RPC and fence endpoints to reject in-flight results and wake a worker
-that is able to leave its current operation. It waits at most
+Once the supervisor processes a recognized gate failure, it shuts down the
+dedicated worker RPC and fence endpoints to prevent later replies and wake a
+worker that is able to leave its current operation. A record can be detected
+after a response fence ACK but before the supervisor acts; that response can
+still be delivered and cannot be revoked. It waits at most
 `graceful_teardown_s` for worker cleanup, then uses the existing bounded
 process-group termination path if the worker is stuck. A timeout is recorded
 as cleanup failure even when subsequent process reaping succeeds; the original
@@ -51,6 +53,13 @@ the worker exited or timed out. An `exited` outcome establishes neither
 error-free Kit graph teardown nor absence of Python tracebacks; inspect the raw
 streams and independent cleanup evidence. Other owners remain isolated, while
 a World failure still invalidates its entire shared vector group.
+After bounded stream finalization, the exception metadata includes bounded
+recognized Error/Fatal totals (including the first event) and same-World
+secondary severity counts when available; group dispatch supplies the World
+index. Counts cover only recognized inherited streams and can be marked
+incomplete. A failure detected after an exception has already been delivered
+cannot update that exception; the final raw logs and receipt remain the
+evidence for later events.
 An escaped descendant in a separate session can remain alive after the bounded
 cleanup reports failure; do not treat that result as proof that every
 descendant was reaped. Follow the Job owner's resource cleanup procedure.

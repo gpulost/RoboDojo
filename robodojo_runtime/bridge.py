@@ -763,6 +763,9 @@ class _SharedWorldGroup:
                     {**event, "world_index": index if event.get("world_index") is None else event["world_index"]}
                     for event in prior["secondary_kit_events"]
                 ]
+            if isinstance(prior.get("recognized_kit_severity_counts"), dict):
+                error.robodojo_failure["recognized_kit_severity_counts"] = {
+                    **prior["recognized_kit_severity_counts"], "world_index": index}
             self._attach_close_events(error)
             raise
 
@@ -882,6 +885,7 @@ class _SharedWorldGroup:
         primary._robodojo_parallel_secondary_failures = failures
         primary._robodojo_parallel_kit_events = events
         primary._robodojo_unobserved_peer_worlds = unobserved
+        primary._robodojo_primary_world_index = primary_index
 
     def _record_group_failure(self, error, method):
         self._close_after_failure()
@@ -900,6 +904,10 @@ class _SharedWorldGroup:
         unobserved = getattr(error, "_robodojo_unobserved_peer_worlds", ())
         if unobserved:
             error.robodojo_failure["unobserved_peer_worlds"] = list(unobserved)
+        counts = prior.get("recognized_kit_severity_counts")
+        if isinstance(counts, dict):
+            error.robodojo_failure["recognized_kit_severity_counts"] = {
+                **counts, "world_index": getattr(error, "_robodojo_primary_world_index", None)}
         self._attach_close_events(error)
 
     def _attach_close_events(self, primary):

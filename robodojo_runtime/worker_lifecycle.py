@@ -327,6 +327,12 @@ def _signal_group(pgid, sig):
         pass
 
 
+def _append_cleanup_error(current, stage, detail):
+    """Keep each bounded cleanup cause without replacing earlier failures."""
+    entry = f'{stage}: {str(detail)[:256]}'
+    return f'{current}; {entry}' if current else entry
+
+
 def _owned_tracker_identity():
     """Only identify a tracker actually created by this supervisor process."""
     from multiprocessing import resource_tracker
@@ -415,7 +421,7 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
     tracker_identity = tracker_pidfd = None
     owns_group = False
     abort = True
-    exitcode = error = live_pid = live_start_ticks = cleanup_error = None
+    exitcode = error = live_pid = live_start_ticks = cleanup_error = gate_severity_summary = None
     with control, sock:
         try:
             owner_pid = multiprocessing.parent_process().pid
@@ -542,9 +548,11 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                 os.close(owner_pidfd)
             if (log_gate is not None and log_gate.failure and fault_sock is not None
                     and process is not None and pidfd is not None and owns_group):
-                # Do not send a concurrent framed response. Closing the worker
-                # endpoint rejects in-flight results and wakes idle recv; a
-                # broken fence wakes send so _worker can enter native.close.
+                # Do not send a concurrent framed response. Once shutdown is
+                # applied it prevents later writes and wakes idle recv; a
+                # response already delivered, or sent after a prior fence ACK
+                # while the supervisor was not scheduled, cannot be revoked.
+                # A broken fence also wakes send so _worker can enter close.
                 with suppress(OSError):
                     fault_sock.shutdown(socket.SHUT_RDWR)
                 log_gate.interrupt_fence()
@@ -556,7 +564,8 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                     abort = False
                 else:
                     abort = True
-                    cleanup_error = cleanup_error or f'gate graceful teardown timed out after {budget}s'
+                    cleanup_error = _append_cleanup_error(cleanup_error, 'gate graceful teardown',
+                                                          f'timed out after {budget}s')
             if fault_sock is not None:
                 fault_sock.close()
             if log_gate is not None:
@@ -565,7 +574,7 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                     tracker_identity = _owned_tracker_identity()
                     tracker_pidfd = _detach_owned_tracker(tracker_identity)
                 except Exception as failure:
-                    cleanup_error = f'owned resource tracker detach failed: {failure}'
+                    cleanup_error = _append_cleanup_error(cleanup_error, 'owned resource tracker detach failed', failure)
             if process is not None:
                 try:
                     if pidfd is None:  # Native startup is still gated.
@@ -575,9 +584,10 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                         exitcode = _reap_live_tree(process, pidfd, owns_group, abort)
                     if (log_gate is not None and log_gate.graceful_teardown.get('outcome') == 'exited'
                             and exitcode):
-                        cleanup_error = cleanup_error or f'gate graceful teardown exited with code {exitcode}'
+                        cleanup_error = _append_cleanup_error(cleanup_error, 'gate graceful teardown',
+                                                              f'exited with code {exitcode}')
                 except Exception as failure:
-                    cleanup_error = cleanup_error or str(failure)
+                    cleanup_error = _append_cleanup_error(cleanup_error, 'worker process reap failed', failure)
                 finally:
                     if pidfd is not None:
                         os.close(pidfd)
@@ -585,17 +595,18 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                 try:
                     _finish_owned_tracker(tracker_identity, tracker_pidfd)
                 except Exception as failure:
-                    cleanup_error = cleanup_error or str(failure)
+                    cleanup_error = _append_cleanup_error(cleanup_error, 'owned resource tracker reap failed', failure)
             if log_gate is not None:
                 try:
                     gate_error = log_gate.finish(live_pid, live_start_ticks, cleanup_error)
+                    gate_severity_summary = log_gate.severity_summary()
                     if gate_error:
                         error = f"RoboDojo log gate: {gate_error}"
                 except Exception as failure:
-                    cleanup_error = cleanup_error or f"monitor cleanup failed: {failure}"
+                    cleanup_error = _append_cleanup_error(cleanup_error, 'monitor cleanup failed', failure)
                     error = error or f"RoboDojo log gate: monitor cleanup failed: {failure}"
             try:
-                FramedSocket(control).send((exitcode, error, cleanup_error), time.monotonic() + 1)
+                FramedSocket(control).send((exitcode, error, cleanup_error, gate_severity_summary), time.monotonic() + 1)
             except (EOFError, OSError):
                 pass  # The caller may have exited before the tree was reaped.
 
@@ -645,6 +656,7 @@ class SharedWorker:
         self._timeouts = shared_timeouts(config)
         self._log_config = log_gate_config(config)
         self._log_failure = None
+        self._gate_severity_summary = None
         self._pass_deadline = "shared_world_camera_timeout_s" in config
         self._camera_timeout = camera_timeout(config) if self._pass_deadline else None
         self._state = threading.Lock()
@@ -705,6 +717,8 @@ class SharedWorker:
                     "category": "kit_log_gate", "world_index": None, "phase": "startup",
                     "kit_severity": _gate_severity(self._log_failure), "cleanup_status": status,
                 }]
+            if self._log_failure:
+                self._attach_gate_severity_summary(result)
             if result is not error:
                 raise result from error
             raise
@@ -712,6 +726,27 @@ class SharedWorker:
 
     def _deadline(self, name):
         return time.monotonic() + self._timeouts[name]
+
+    def _attach_gate_severity_summary(self, error):
+        """Expose bounded recognized counts and later same-World severities."""
+        summary = getattr(self, '_gate_severity_summary', None)
+        if not isinstance(summary, dict) or not isinstance(getattr(error, 'robodojo_failure', None), dict):
+            return
+        counts = {name: value if type(value := summary.get(name)) is int and value >= 0 else 0
+                  for name in ('error', 'fatal')}
+        error.robodojo_failure['recognized_kit_severity_counts'] = {
+            **counts, 'complete': summary.get('complete') is True,
+            'scope': 'recognized inherited streams only; counts include first gate event'}
+        primary = _gate_severity(self._log_failure)
+        events = error.robodojo_failure.setdefault('secondary_kit_events', [])
+        for severity, count in counts.items():
+            later = max(0, count - (1 if severity == primary else 0))
+            if later:
+                events.append({'category': 'kit_log_gate', 'world_index': None, 'phase': 'cleanup',
+                               'kit_severity': severity, 'count': later,
+                               'cleanup_status': error.robodojo_failure.get('cleanup_status', 'unknown')})
+        if not events:
+            del error.robodojo_failure['secondary_kit_events']
 
     def _operation_deadline(self, name):
         phase_deadline = self._deadline(name)
@@ -791,6 +826,7 @@ class SharedWorker:
                 status = "completed" if cleaned else "failed"
                 record_failure(result, phase=phase, category="kit_log_gate", state_invalid=True,
                                cleanup_status=status, kit_severity=_gate_severity(self._log_failure))
+                self._attach_gate_severity_summary(result)
                 if isinstance(error, TimeoutError):
                     category = ("cold_capture_timeout" if isinstance(error, _ColdCaptureTimeout) else
                                 "initialization_timeout" if init_limited else "timeout")
@@ -865,6 +901,7 @@ class SharedWorker:
                         "category": "kit_log_gate", "world_index": None, "phase": "close",
                         "kit_severity": _gate_severity(self._log_failure), "cleanup_status": status,
                     }]
+                    self._attach_gate_severity_summary(error)
                 raise error
             return result
 
@@ -877,6 +914,7 @@ class SharedWorker:
                            cleanup_status=("unknown" if not done else
                                            "failed" if self._cleanup_failure else "completed"),
                            kit_severity=_gate_severity(self._log_failure))
+            self._attach_gate_severity_summary(result)
             raise result from cause
         raise RuntimeError("RoboDojo shared world was closed during the call") from cause
 
@@ -900,12 +938,14 @@ class SharedWorker:
                     error = KitLogGateError(self._log_failure)
                     record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
                                    cleanup_status="failed", kit_severity=_gate_severity(self._log_failure))
+                    self._attach_gate_severity_summary(error)
                     raise error from cause
                 raise
             if self._log_failure:
                 error = KitLogGateError(self._log_failure)
                 record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
                                cleanup_status="completed", kit_severity=_gate_severity(self._log_failure))
+                self._attach_gate_severity_summary(error)
                 raise error
             return
         try:
@@ -921,6 +961,7 @@ class SharedWorker:
                 record_failure(result, phase="close", category="kit_log_gate", state_invalid=True,
                                cleanup_status="completed" if cleaned else "failed",
                                kit_severity=_gate_severity(self._log_failure))
+                self._attach_gate_severity_summary(result)
                 raise result from error
             if isinstance(error, TimeoutError):
                 raise TimeoutError("Timed out closing the RoboDojo shared world") from error
@@ -934,12 +975,14 @@ class SharedWorker:
                 error = KitLogGateError(self._log_failure)
                 record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
                                cleanup_status="failed", kit_severity=_gate_severity(self._log_failure))
+                self._attach_gate_severity_summary(error)
                 raise error from cause
             raise
         if self._log_failure:
             error = KitLogGateError(self._log_failure)
             record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
                            cleanup_status="completed", kit_severity=_gate_severity(self._log_failure))
+            self._attach_gate_severity_summary(error)
             raise error
 
     def _abort(self, original_error):
@@ -1002,6 +1045,7 @@ class SharedWorker:
                 supervisor_status = status.recv(time.monotonic() + 1)
                 exitcode, error = supervisor_status[:2]
                 cleanup_error = supervisor_status[2] if len(supervisor_status) > 2 else None
+                self._gate_severity_summary = supervisor_status[3] if len(supervisor_status) > 3 else None
                 if error and error.startswith("RoboDojo log gate:"):
                     self._log_failure = error
                 elif error:
