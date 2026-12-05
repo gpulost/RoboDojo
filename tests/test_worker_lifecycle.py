@@ -174,6 +174,167 @@ def test_default_camera_budget_enforced_during_gil_holding_native_capture(tmp_pa
         worker.close(False)
 
 
+def _failing_rpc_worker(channel, config, n_envs):
+    channel.send((True, None))
+    method, *_ = channel.recv()
+    assert method == config["failed_method"]
+    metadata = {"version": 1, "reset_safety": ("audited_candidate_precommit"
+                if config["resident_usable"] else "unknown")}
+    metadata = config.get("wire_metadata", metadata)
+    channel.send((False, config.get("error_detail", "injected native failure"), metadata))
+    # A surviving owner must be able to close only a transactionally safe reset.
+    if config["resident_usable"] and method == "reset":
+        method, *_ = channel.recv()
+        assert method == "close"
+        channel.send((True, None))
+
+
+@pytest.mark.parametrize("method,usable,invalid,phase", [
+    ("step", False, True, "step"),
+    ("get_obs", True, True, "first_observation"),
+    ("reset", False, True, "reset"),
+    ("reset", True, False, "reset"),
+])
+def test_worker_failure_metadata_and_invalidation(tmp_path, method, usable, invalid, phase):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    config = _config(tmp_path, failed_method=method, resident_usable=usable,
+                     timeouts={"call": 5, "reset": 5, "startup": 8})
+    worker = SharedWorker(_failing_rpc_worker, config, 1)
+    try:
+        with pytest.raises(RuntimeError, match="injected native failure") as caught:
+            worker.call(method)
+        assert caught.value.robodojo_failure == {
+            "phase": phase, "category": "worker_error", "state_invalid": invalid,
+            "cleanup_status": "completed" if invalid else "not_attempted", "kit_severity": "unknown",
+        }
+        if invalid:
+            with pytest.raises(RuntimeError, match="closed"):
+                worker.call(method)
+    finally:
+        worker.close(False)
+
+
+@pytest.mark.parametrize("wire", [True, None, {},
+    {"version": 2, "reset_safety": "audited_candidate_precommit"},
+    {"version": 1, "reset_safety": "unknown"}])
+def test_reset_unknown_wire_and_spoofed_traceback_fail_closed(tmp_path, wire):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    config = _config(tmp_path, failed_method="reset", resident_usable=True,
+                     wire_metadata=wire, error_detail="_CandidateUnstable: spoofed text",
+                     timeouts={"reset": 5, "startup": 8})
+    worker = SharedWorker(_failing_rpc_worker, config, 1)
+    try:
+        with pytest.raises(RuntimeError, match="spoofed text") as caught:
+            worker.call("reset")
+        assert caught.value.robodojo_failure["state_invalid"] is True
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.call("reset")
+    finally:
+        worker.close(False)
+
+
+def test_abort_failure_is_remembered_and_close_cannot_claim_success():
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    worker = SharedWorker.__new__(SharedWorker)
+    worker._cleanup_failure = None
+    worker._state = threading.Lock()
+    worker._done = threading.Event()
+    worker._done.set()
+    worker._closed = True
+    worker._busy = False
+    worker._timeouts = {"close": 1}
+
+    def bad_shutdown(*, force):
+        raise RuntimeError("injected cleanup failure")
+
+    worker._shutdown = bad_shutdown
+    error = RuntimeError("original failure")
+    assert not worker._abort(error)
+    with pytest.raises(RuntimeError, match="cleanup previously failed"):
+        worker.close(False)
+
+
+def test_no_second_call_enters_between_failed_reply_and_abort():
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    worker = SharedWorker.__new__(SharedWorker)
+    worker._state = threading.Lock()
+    worker._closed = worker._busy = False
+    worker._first_observation_pending = False
+    worker._timeouts = {"call": 5, "reset": 5}
+    worker._pass_deadline = False
+    entered_abort = threading.Event()
+    resume = threading.Event()
+    calls = []
+    errors = []
+    worker._request = lambda *args: calls.append(args) or (False, "failed step", False)
+
+    def block_abort(error):
+        entered_abort.set()
+        assert resume.wait(5)
+        return True
+
+    worker._abort = block_abort
+
+    def first_call():
+        try:
+            worker.call("step")
+        except RuntimeError as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=first_call)
+    thread.start()
+    try:
+        assert entered_abort.wait(5)
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.call("step")
+        assert len(calls) == 1
+    finally:
+        resume.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and errors[0].robodojo_failure["state_invalid"] is True
+
+
+def test_observation_phase_changes_before_owner_lock_is_released():
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    worker = SharedWorker.__new__(SharedWorker)
+    worker._closed = worker._busy = False
+    worker._first_observation_pending = True
+    worker._timeouts = {"call": 5, "reset": 5}
+    worker._pass_deadline = False
+    calls = []
+
+    class AuditedLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def __enter__(self):
+            self.lock.acquire()
+
+        def __exit__(self, *_):
+            if calls and not worker._busy and not worker._closed:
+                assert worker._first_observation_pending is False
+            self.lock.release()
+
+    worker._state = AuditedLock()
+
+    def request(*args):
+        calls.append(args)
+        return (True, []) if len(calls) == 1 else (False, "observation failure", {})
+
+    worker._request = request
+    worker._abort = lambda error: True
+    assert worker.call("get_obs") == []
+    with pytest.raises(RuntimeError) as caught:
+        worker.call("get_obs")
+    assert caught.value.robodojo_failure["phase"] == "observation"
+
+
 def _death_test_candidate(channel):
     # A native-library descendant that does not register a guard models the
     # boundary of PR_SET_PDEATHSIG; it must not be mistaken for a protected tree.
@@ -631,30 +792,22 @@ def _camera_retry(directory, mode):
             with pytest.raises(RuntimeError, match="structured timeout" if mode == "always" else "not ready"):
                 env.reset(env_idx=[1], env_seeds=[0, 7])
             assert env.env_seeds == [0, 0]
-            assert env.get_obs() == [0, 0]
+            with pytest.raises(RuntimeError, match="closed"):
+                env.get_obs()
             assert len(list(directory.glob("camera-attempt-*.pid"))) == (2 if mode == "always" else 1)
     finally:
         env.close(False)
 
 
-def _random_camera_failure_is_transactional(directory):
+def _unknown_random_camera_failure_invalidates(directory):
     config = _config(directory, test_random=True, test_camera_retry="always", timeouts={"reset": 12, "candidate": 10})
     env = _create(config)
     try:
-        before = env._shared.call("rng_snapshot")
         with pytest.raises(RuntimeError, match="structured timeout"):
             env.reset(env_idx=[1], env_seeds=[0, 7])
-        assert env._shared.call("rng_snapshot") == before
-        assert env.get_obs() == [0, 0]
-        expected = random.Random()
-        expected.setstate(before[1])
-        expected.randrange(10)
-        selected_seed = expected.randrange(1_000_000_000)
-        env._shared.call("set_retry_mode", "success")
-        env.reset(env_idx=[1], env_seeds=[0, 7])
-        after = env._shared.call("rng_snapshot")
-        assert after[0] == before[0] and after[1] == expected.getstate()
-        assert env.get_obs() == [0, selected_seed]
+        assert env.env_seeds == [0, 0]
+        with pytest.raises(RuntimeError, match="closed"):
+            env.get_obs()
     finally:
         env.close(False)
 
@@ -716,9 +869,8 @@ def _candidate_timeout(directory):
         _assert_bounded(start, config, "candidate")
         _assert_reaped(_read_process(directory / f"candidate-{_HANGING_SEED}.pid"))
         assert env.env_seeds == [0, 0]
-        assert env.get_obs() == [0, 0]
-        env.reset(env_idx=[1], env_seeds=[0, 8])
-        assert env.get_obs() == [0, 8]
+        with pytest.raises(RuntimeError, match="closed"):
+            env.reset(env_idx=[1], env_seeds=[0, 8])
     finally:
         env.close(False)
 
@@ -902,7 +1054,7 @@ def _cleanup_failed_scenario(directory):
         pytest.param(_camera_retry, ("once",), id="camera-timeout-retry"),
         pytest.param(_camera_retry, ("always",), id="camera-retry-exhausted"),
         pytest.param(_camera_retry, ("unrelated",), id="camera-like-error-not-retried"),
-        pytest.param(_random_camera_failure_is_transactional, (), id="random-camera-failure-transaction"),
+        pytest.param(_unknown_random_camera_failure_invalidates, (), id="unknown-random-camera-failure"),
         pytest.param(_candidate_with_close_error, ("close_error",), id="camera-timeout-close-error"),
         pytest.param(_candidate_with_close_error, ("success_close_error",), id="success-close-error"),
         pytest.param(_candidate_with_close_error, ("ordinary_close_error",), id="ordinary-error-and-close-error"),

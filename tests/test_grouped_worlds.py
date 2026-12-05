@@ -150,13 +150,98 @@ def test_failed_world_invalidates_and_closes_all_workers(workers, method):
     assert all(len(worker.closed) == 1 for worker in created)
 
 
+def test_partial_step_failure_reports_failed_cleanup_and_never_replays(workers, monkeypatch):
+    created, failures = workers
+    env = grouped()
+    failures['step'] = 1
+    original = type(created[0]).close
+
+    def fail_close(worker, clear_cache=True):
+        original(worker, clear_cache)
+        if worker.index == 0:
+            raise RuntimeError('injected cleanup failure')
+
+    monkeypatch.setattr(type(created[0]), 'close', fail_close)
+    with pytest.raises(RuntimeError, match='step failed') as caught:
+        env.step(np.zeros((6, 1, 14)))
+    info = caught.value.robodojo_failure
+    assert info['phase'] == 'step'
+    assert info['state_invalid'] is True
+    assert info['cleanup_status'] == 'failed'
+    assert info['kit_severity'] == 'unknown'
+    assert all(sum(method == 'step' for method, _ in worker.calls) <= 1 for worker in created)
+    assert all(len(worker.closed) == 1 for worker in created)
+    with pytest.raises(RuntimeError, match='closed'):
+        env.step(np.zeros((6, 1, 14)))
+    with pytest.raises(RuntimeError):
+        env.get_obs()
+    with pytest.raises(RuntimeError, match='cleanup previously failed'):
+        env.close()
+    assert all(len(worker.closed) == 1 for worker in created)
+
+
+def test_peer_committed_step_is_not_replayed_or_returned_after_failure(workers, monkeypatch):
+    import threading
+
+    created, failures = workers
+    env = grouped()
+    committed = threading.Event()
+    original = type(created[0]).call
+
+    def ordered_call(worker, method, *args):
+        if method == 'step' and worker.index == 1:
+            assert committed.wait(5)
+            worker.calls.append((method, args))
+            raise RuntimeError('peer failed after commit')
+        result = original(worker, method, *args)
+        if method == 'step' and worker.index == 0:
+            committed.set()
+        return result
+
+    monkeypatch.setattr(type(created[0]), 'call', ordered_call)
+    with pytest.raises(RuntimeError, match='peer failed after commit') as caught:
+        env.step(np.zeros((6, 1, 14)))
+    assert caught.value.robodojo_failure['state_invalid'] is True
+    assert caught.value.robodojo_failure['cleanup_status'] == 'completed'
+    assert sum(method == 'step' for method, _ in created[0].calls) == 1
+    assert all(sum(method == 'step' for method, _ in worker.calls) <= 1 for worker in created)
+    assert all(worker.closed == [False] for worker in created)
+    with pytest.raises(RuntimeError, match='closed'):
+        env.step(np.zeros((6, 1, 14)))
+
+
 def test_partial_startup_failure_closes_already_started_worlds(workers):
     created, failures = workers
     failures['construct'] = 2
-    with pytest.raises(RuntimeError, match='startup failed'):
+    with pytest.raises(RuntimeError, match='startup failed') as caught:
         grouped()
+    assert caught.value.robodojo_failure['cleanup_status'] == 'unknown'
     assert len(created) == 2
     assert all(len(worker.closed) == 1 for worker in created)
+
+
+def test_check_seeds_failure_invalidates_all_grouped_worlds(workers):
+    created, failures = workers
+    env = grouped()
+    failures['check_seeds'] = 0
+    with pytest.raises(RuntimeError, match='check_seeds failed') as caught:
+        env.check_seeds([1, 2])
+    assert caught.value.robodojo_failure['phase'] == 'check_seeds'
+    assert caught.value.robodojo_failure['state_invalid'] is True
+    assert caught.value.robodojo_failure['cleanup_status'] == 'completed'
+    assert all(worker.closed == [False] for worker in created)
+    with pytest.raises(RuntimeError, match='closed'):
+        env.get_obs()
+
+
+def test_request_construction_failure_does_not_send_rpc_or_change_group(workers):
+    created, _ = workers
+    env = grouped()
+    with pytest.raises(TypeError):
+        env._shared.call('step', None)
+    assert all(worker.calls == [] for worker in created)
+    assert len(env.get_obs()) == 6
+    env.close()
 
 
 def test_single_world_backwards_compatible(workers):

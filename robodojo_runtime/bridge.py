@@ -37,6 +37,7 @@ from uuid import uuid4
 import numpy as np
 
 from robodojo_runtime import assets_root, source_root
+from robodojo_runtime.failure import failure_category, record_failure
 from robodojo_runtime.gpu_binding import GPUIdentity, bind_shared_gpu
 from robodojo_runtime import zero_delay
 
@@ -622,7 +623,9 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             native = NativeEnv(task_config)
         else:
             from robodojo_runtime.arena_exec_audit import verify_exec_allocator
-            from robodojo_runtime.shared_world import SharedWorld
+            from robodojo_runtime.shared_world import (
+                SharedWorld, _CandidateUnstable, RandomSceneUnstableExhausted,
+            )
 
             verify_exec_allocator("world")
             native = SharedWorld(task_config, n_envs, fast_shutdown=True)
@@ -644,8 +647,18 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
                     native._rpc_deadline = rpc_deadline
                 result = getattr(native, method)(*args)
                 connection.send((True, result))
-            except Exception:  # noqa: BLE001 - preserve native errors across the process boundary
-                connection.send((False, traceback.format_exc()))
+            except Exception as error:  # noqa: BLE001 - preserve native errors across the process boundary
+                detail = traceback.format_exc()
+                if n_envs is not None:
+                    # Only these exact candidate exceptions are audited to be
+                    # raised before resident commit. Never parse the traceback.
+                    safe = (method == "reset" and getattr(native, "_usable", False) is True
+                            and type(error) in (_CandidateUnstable, RandomSceneUnstableExhausted))
+                    metadata = {"version": 1, "reset_safety":
+                                "audited_candidate_precommit" if safe else "unknown"}
+                    connection.send((False, detail, metadata))
+                else:
+                    connection.send((False, detail))
             finally:
                 if n_envs is not None:
                     native._rpc_deadline = None
@@ -716,6 +729,7 @@ class _SharedWorldGroup:
         self.worlds = []
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
+        self._failure_cleanup_error = None
         output_root = Path(config.get("save_dir", os.getcwd())) / f"world_group_{uuid4().hex}"
         try:
             for index in range(n_envs // lanes_per_world):
@@ -724,8 +738,16 @@ class _SharedWorldGroup:
                 if world_config.get("layout_rng_seed") is not None:
                     world_config["layout_rng_lane_offset"] = config.get("layout_rng_lane_offset", 0) + index * lanes_per_world
                 self.worlds.append(_RemoteEnv(world_config, n_envs=lanes_per_world))
-        except BaseException:
+        except BaseException as error:
             self._close_after_failure()
+            prior = getattr(error, "robodojo_failure", {})
+            prior_cleanup = prior.get("cleanup_status")
+            # A constructor that raised without returning an owner cannot be
+            # declared reaped merely because the already-created peers closed.
+            cleanup = ("failed" if self._failure_cleanup_error or prior_cleanup == "failed" else
+                       "completed" if prior_cleanup == "completed" else "unknown")
+            record_failure(error, phase="startup", category=prior.get("category", failure_category(error)),
+                           state_invalid=True, cleanup_status=cleanup)
             raise
 
     def call(self, method, *args):
@@ -735,7 +757,11 @@ class _SharedWorldGroup:
                 raise RuntimeError("RoboDojo shared world group is closed")
             if method == "check_seeds":
                 # All worlds use the same layout inventory and seed validation.
-                return worlds[0].call(method, *args)
+                try:
+                    return worlds[0].call(method, *args)
+                except BaseException as error:
+                    self._record_group_failure(error, method)
+                    raise
             if method == "reset":
                 indices, seeds = args
                 requests = {}
@@ -780,11 +806,19 @@ class _SharedWorldGroup:
                     self._zero_delay_cold_capture_pending = False
                 if method != "reset":
                     return [item for world_result in results for item in world_result]
-            except BaseException:
+            except BaseException as error:
                 # A peer may have committed its step/reset before a world failed.
                 # Discard the whole vector to prevent a retry from double-stepping.
-                self._close_after_failure()
+                self._record_group_failure(error, method)
                 raise
+
+    def _record_group_failure(self, error, method):
+        self._close_after_failure()
+        prior = getattr(error, "robodojo_failure", {})
+        phase = prior.get("phase", method)
+        record_failure(error, phase=phase, category=prior.get("category", failure_category(error)),
+                       state_invalid=True,
+                       cleanup_status="failed" if self._failure_cleanup_error or prior.get("cleanup_status") == "failed" else "completed")
 
     def _close_worlds(self, clear_cache):
         worlds, self.worlds = self.worlds, []
@@ -800,14 +834,22 @@ class _SharedWorldGroup:
     def _close_after_failure(self):
         try:
             self.close(False)
-        except Exception:
+        except Exception as error:
+            if self._failure_cleanup_error is None:
+                self._failure_cleanup_error = error
             logger.exception("Failed to clean up a partial RoboDojo world group")
 
     def close(self, clear_cache):
         # SharedWorker.close can interrupt an outstanding RPC; allow a caller
         # to cancel even while the dispatch thread is waiting for a world.
         with self._close_lock:
-            self._close_worlds(clear_cache)
+            if self._failure_cleanup_error is not None:
+                raise RuntimeError("RoboDojo shared world group cleanup previously failed") from self._failure_cleanup_error
+            try:
+                self._close_worlds(clear_cache)
+            except Exception as error:
+                self._failure_cleanup_error = error
+                raise
 
 
 class VectorEnv:

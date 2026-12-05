@@ -31,6 +31,7 @@ from multiprocessing.connection import wait
 from multiprocessing.reduction import ForkingPickler
 from multiprocessing.util import Finalize
 
+from robodojo_runtime.failure import failure_category, record_failure
 
 _DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "candidate_close": 30, "close": 15}
 _TERMINATE_GRACE = 2
@@ -372,6 +373,8 @@ class SharedWorker:
         self._state = threading.Lock()
         self._done = threading.Event()
         self._busy = self._closed = False
+        self._cleanup_failure = None
+        self._first_observation_pending = True
         caller, live = socket.socketpair()
         control, supervisor = socket.socketpair()
         self._rpc = FramedSocket(caller)
@@ -394,11 +397,17 @@ class SharedWorker:
             if not ok:
                 raise RuntimeError(result)
         except BaseException as error:
-            self._abort(error)
+            cleaned = self._abort(error)
             if isinstance(error, TimeoutError):
-                raise TimeoutError("Timed out starting the RoboDojo shared world") from error
-            if isinstance(error, (EOFError, OSError)):
-                raise RuntimeError("RoboDojo shared worker exited during startup") from error
+                result = TimeoutError("Timed out starting the RoboDojo shared world")
+            elif isinstance(error, (EOFError, OSError)):
+                result = RuntimeError("RoboDojo shared worker exited during startup")
+            else:
+                result = error
+            record_failure(result, phase="startup", category=failure_category(error),
+                           state_invalid=True, cleanup_status="completed" if cleaned else "failed")
+            if result is not error:
+                raise result from error
             raise
 
     def _deadline(self, name):
@@ -424,37 +433,64 @@ class SharedWorker:
     def call(self, method, *args):
         with self._state:
             if self._closed:
-                raise RuntimeError("RoboDojo shared world is closed")
+                raise RuntimeError("RoboDojo shared world is closed or needs to be recreated")
             if self._busy:
                 raise RuntimeError("A RoboDojo shared world call is already in progress")
             self._busy = True
+        phase = ("first_observation" if method == "get_obs" and self._first_observation_pending else
+                 "observation" if method == "get_obs" else method)
         try:
             deadline = self._deadline("reset" if method == "reset" else "call")
-            ok, result = self._request(method, args, deadline)
+            reply = self._request(method, args, deadline)
+            ok, result = reply[:2]
         except BaseException as error:
             with self._state:
                 closing = self._closed
                 self._closed = True
-            if not closing:
-                self._abort(error)
+            cleaned = self._abort(error) if not closing else False
             if closing:
                 raise RuntimeError("RoboDojo shared world was closed during the call") from error
             if isinstance(error, _ColdCaptureTimeout):
+                record_failure(error, phase=phase, category="cold_capture_timeout", state_invalid=True,
+                               cleanup_status="completed" if cleaned else "failed")
                 raise
             if isinstance(error, TimeoutError):
                 detail = (f" (RPC budget {self._timeouts['reset' if method == 'reset' else 'call']}s; "
                           f"per-frame camera budget {self._camera_timeout}s)") if self._pass_deadline else ""
-                raise TimeoutError(f"Timed out in RoboDojo shared world {method}{detail}") from error
-            if isinstance(error, (EOFError, OSError)):
-                raise RuntimeError(f"RoboDojo shared worker exited during {method}") from error
+                result = TimeoutError(f"Timed out in RoboDojo shared world {method}{detail}")
+            elif isinstance(error, (EOFError, OSError)):
+                result = RuntimeError(f"RoboDojo shared worker exited during {method}")
+            else:
+                result = error
+            record_failure(result, phase=phase, category=failure_category(error), state_invalid=True,
+                           cleanup_status="completed" if cleaned else "failed")
+            if result is not error:
+                raise result from error
             raise
         else:
+            # Decide whether the owner is closed before allowing another caller
+            # to observe _busy=False.  No RPC may enter after a failed step.
+            safe_reset = (method == "reset" and len(reply) == 3 and
+                          reply[2] == {"version": 1, "reset_safety": "audited_candidate_precommit"})
+            invalid = not ok and not safe_reset
             with self._state:
                 if self._closed:
                     raise RuntimeError("RoboDojo shared world was closed during the call")
+                if invalid:
+                    self._closed = True
+                if ok and method in ("get_obs", "step"):
+                    self._first_observation_pending = False
                 self._busy = False
             if not ok:
-                raise RuntimeError(result)
+                error = RuntimeError(result)
+                if invalid:
+                    cleaned = self._abort(error)
+                    status = "completed" if cleaned else "failed"
+                else:
+                    status = "not_attempted"
+                record_failure(error, phase=phase, category="worker_error", state_invalid=invalid,
+                               cleanup_status=status)
+                raise error
             return result
 
     def close(self, clear_cache):
@@ -465,6 +501,8 @@ class SharedWorker:
         if closing:
             if not self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE):
                 raise TimeoutError("Timed out waiting for RoboDojo shared world cleanup")
+            if self._cleanup_failure is not None:
+                raise RuntimeError("RoboDojo shared world cleanup previously failed") from self._cleanup_failure
             return
         if busy:
             self._shutdown(force=True)
@@ -488,7 +526,10 @@ class SharedWorker:
         try:
             self._shutdown(force=True)
         except Exception as cleanup_error:
+            self._cleanup_failure = cleanup_error
             original_error.add_note(str(cleanup_error))
+            return False
+        return True
 
     def _shutdown(self, *, force):
         try:
@@ -514,7 +555,17 @@ class SharedWorker:
                     raise RuntimeError(error)
                 if not force and exitcode:
                     raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
+        except BaseException as error:
+            # Publish failure before signalling completion to concurrent close().
+            self._cleanup_failure = error
+            raise
         finally:
-            self._finalizer.cancel()
-            self._rpc.close()
-            self._done.set()
+            try:
+                self._finalizer.cancel()
+                self._rpc.close()
+            except BaseException as error:
+                if self._cleanup_failure is None:
+                    self._cleanup_failure = error
+                raise
+            finally:
+                self._done.set()
