@@ -635,7 +635,8 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
         while True:
             request = connection.recv()
             method, args = request[:2]
-            rpc_deadline = request[2] if len(request) == 3 else None
+            rpc_deadline = request[2] if len(request) >= 3 else None
+            init_limited = request[3] if len(request) == 4 else False
             if method == "close" and n_envs is not None:
                 # Kit exits the owned process during fast shutdown. Let the
                 # caller receive the acknowledgement and reap the worker.
@@ -645,6 +646,7 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             try:
                 if n_envs is not None:
                     native._rpc_deadline = rpc_deadline
+                    native._rpc_initialization_limited = init_limited
                 result = getattr(native, method)(*args)
                 connection.send((True, result))
             except Exception as error:  # noqa: BLE001 - preserve native errors across the process boundary
@@ -662,6 +664,7 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             finally:
                 if n_envs is not None:
                     native._rpc_deadline = None
+                    native._rpc_initialization_limited = False
             if method == "close":
                 break
     except EOFError:

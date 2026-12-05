@@ -956,7 +956,11 @@ class SharedWorld(NativeEnv):
         if config.get("shared_world_capture_mode") == "zero_delay":
             deadline = time.monotonic() + camera_timeout(config)
             if getattr(self, "_rpc_deadline", None) is not None:
-                deadline = min(deadline, self._rpc_deadline - 1.0)
+                # The initialization deadline is an absolute owner-enforced
+                # cutoff. Do not consume a second of a potentially short total
+                # budget merely to reserve time for the reply.
+                reserve = 0.0 if getattr(self, "_rpc_initialization_limited", False) else 1.0
+                deadline = min(deadline, self._rpc_deadline - reserve)
             guard = getattr(self, "_watch_cold_capture", nullcontext) if self._cold_tiled_capture_pending else nullcontext
             with guard(deadline):
                 raw = zero_delay.capture_once(
