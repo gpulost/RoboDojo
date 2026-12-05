@@ -130,7 +130,12 @@ reports both offsets. A tail can begin inside an application line or fence.
 At an uncertain start, bytes consistent with a partial private fence suffix
 are separated from the display stream and preserved verbatim as hex in
 `possible_leading_fence_suffix_hex`. Such bytes could also be application
-output. The tail view can contain other binary data. Lifetime severity totals still cover
+output. The tail view can contain other binary data. If creating a new segment
+fails after the previous segment has been renamed, the final stopped monitor
+may record a nonempty previous segment and a zero-byte absent current segment.
+The renderer verifies the retained segment length, labels this recovery
+`absent_zero_byte_current`, and carries the source failure and integrity
+status into `view.json`. Missing segments with recorded bytes fail validation. Lifetime severity totals still cover
 recognized records, including evicted ones, when their completeness flag is
 true. Use full retention for an independent audit of every raw line.
 Rolling bounds stored history and uses the same per-RPC fence. Its impact

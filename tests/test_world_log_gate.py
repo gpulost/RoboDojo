@@ -1852,3 +1852,57 @@ def test_rolling_view_preserves_ambiguous_bytes_at_every_fence_cut(tmp_path):
     full = tmp_path / 'known'
     render(current, full, token)
     assert full.read_bytes() == current.read_bytes()
+
+
+def test_rolling_view_recovers_confirmed_previous_after_current_creation_failure(tmp_path, monkeypatch):
+    import sys
+    from robodojo_runtime.render_log_view import main
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path), max_bytes=16384, retention='rolling')
+    opening = Path.open
+
+    def deny_new_segment(path, mode='r', *args, **kwargs):
+        if (path.name == 'stdout.tail.current' and mode == 'xb'
+                and (path.parent / 'stdout.tail.previous').exists()):
+            raise OSError('cannot create next segment')
+        return opening(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', deny_new_segment)
+    raw = b'line\n' * 1000
+    try:
+        os.write(gate._pipes['stdout'][1], raw)
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert 'cannot create next segment' in gate.finish(None)
+    metadata_path = gate.directory / 'monitor.json'
+    receipt = json.loads(metadata_path.read_text())
+    assert not receipt['full_raw_history_available'] and not receipt['stream_integrity_complete']
+    assert not (gate.directory / 'stdout.tail.current').exists()
+    assert (gate.directory / 'stdout.tail.previous').read_bytes() == raw[:4096]
+    output = tmp_path / 'view'
+    monkeypatch.setattr(sys, 'argv', ['render_log_view', str(gate.directory), str(output)])
+    main()
+    assert (output / 'stdout.log').read_bytes() == raw[:4096]
+    view = json.loads((output / 'view.json').read_text())
+    assert view['source_monitor_failed'] and not view['source_stream_integrity_complete']
+    assert not view['full_raw_history_available']
+    assert view['streams']['stdout']['source_range'] == [0, 4096]
+    assert view['streams']['stdout']['absent_zero_byte_current']
+    assert (gate.directory / 'stdout.tail.previous').read_bytes() == raw[:4096]
+
+    # The exemption applies only to an absent zero-byte segment.
+    receipt['retained_ranges']['stdout']['current_bytes'] = 1
+    metadata_path.write_text(json.dumps(receipt))
+    invalid = tmp_path / 'invalid'
+    monkeypatch.setattr(sys, 'argv', ['render_log_view', str(gate.directory), str(invalid)])
+    with pytest.raises(FileNotFoundError):
+        main()
+    assert not invalid.exists()
+
+    receipt['retained_ranges'] = None
+    metadata_path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match='lacks finalized ranges'):
+        main()
+    assert not invalid.exists()

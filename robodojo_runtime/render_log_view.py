@@ -1,4 +1,4 @@
-"""Create a separate marker-free view of a private per-World log, preserving raw evidence."""
+"""Render a private per-World log or retained tail, preserving the raw evidence."""
 import argparse
 import hashlib
 import json
@@ -98,23 +98,48 @@ def main():
     token = metadata['fence_token']
     if len(token) != 32 or any(c not in '0123456789abcdef' for c in token):
         raise ValueError('invalid fence token in monitor receipt')
-    args.output_dir.mkdir()  # never overwrite raw evidence or a previous view
-    result = {}
     rolling = metadata.get('retention') == 'rolling'
-    for name in ('stdout', 'stderr'):
-        source = args.world_dir / f'{name}.log'
-        previous = None
-        if rolling:
-            offsets = metadata['retained_ranges'][name]
-            source = args.world_dir / f'{name}.tail.current'
+    names = ('stdout', 'stderr')
+    paths = {name: [args.world_dir / f'{name}.log'] for name in names}
+    recovered = set()
+    if rolling:
+        ranges = metadata.get('retained_ranges')
+        if not isinstance(ranges, dict) or any(name not in ranges for name in names):
+            raise ValueError('rolling monitor receipt lacks finalized ranges for both streams')
+        for name in names:
+            offsets = ranges[name]
+            current = args.world_dir / f'{name}.tail.current'
+            previous = args.world_dir / f'{name}.tail.previous'
+            segments = []
             if offsets['previous_bytes']:
-                previous = args.world_dir / f'{name}.tail.previous'
-            if (source.stat().st_size != offsets['current_bytes']
-                    or (previous and previous.stat().st_size != offsets['previous_bytes'])):
-                raise ValueError(f'{name} tail sizes do not match final receipt')
-        result[name] = render(source, args.output_dir / f'{name}.log', token, previous=previous,
+                if previous.stat().st_size != offsets['previous_bytes']:
+                    raise ValueError(f'{name} previous tail size does not match final receipt')
+                segments.append(previous)
+            try:
+                length = current.stat().st_size
+            except FileNotFoundError:
+                if not (segments and offsets['current_bytes'] == 0
+                        and metadata.get('writer_alive') is False
+                        and metadata.get('reader_alive') is False
+                        and metadata.get('stream_integrity_complete') is False
+                        and metadata.get('failure')):
+                    raise
+                recovered.add(name)
+            else:
+                if length != offsets['current_bytes']:
+                    raise ValueError(f'{name} current tail size does not match final receipt')
+                segments.append(current)
+            paths[name] = segments
+    args.output_dir.mkdir()  # All requested rolling segments have been checked.
+    result = {}
+    for name, segments in paths.items():
+        offsets = metadata['retained_ranges'][name] if rolling else {}
+        result[name] = render(segments[-1], args.output_dir / f'{name}.log', token,
+                              previous=segments[0] if len(segments) == 2 else None,
                               truncated_start=rolling and offsets['start_offset'] != 0)
         if rolling:
+            if name in recovered:
+                result[name]['absent_zero_byte_current'] = True
             result[name]['source_range'] = (None if offsets['start_offset'] is None else
                                             [offsets['start_offset'], offsets['end_offset']])
             if 'first_queue_gap_offset' in offsets:
@@ -122,6 +147,9 @@ def main():
     (args.output_dir / 'view.json').write_text(json.dumps({
         'kind': 'derived_rolling_tail' if rolling else 'derived_marker_free_view',
         'streams': result,
+        **({'source_monitor_failed': metadata['failure'] is not None,
+            'source_stream_integrity_complete': metadata['stream_integrity_complete'],
+            'full_raw_history_available': metadata['full_raw_history_available']} if rolling else {}),
         'note': ('Complete matching fences removed. A truncated stream can start within a line. '
                  'Any possible leading fence suffix is preserved separately as hex and can also '
                  'be ordinary application bytes.' if rolling else
