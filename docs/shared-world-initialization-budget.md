@@ -62,3 +62,19 @@ will initialize within 500 seconds or another particular duration. Choose it
 from workload-specific measurements, including cold caches and contention.
 No scene validation, action, observation or rollout-quality equivalence is
 established by meeting the deadline.
+
+## Native Kit readiness
+
+A shared World can check the native Kit readiness flag before constructing its
+task scene. Set `task_config.shared_world_kit_ready_timeout_s` to a positive
+finite number of seconds. The default is `null`. A ready application does one
+`IApp.is_app_ready()` query. A pending application advances the Kit main loop
+on the owning thread until readiness or the local deadline. A query or update
+failure and a late return from an update all fail the startup. The external
+worker startup or candidate timeout bounds a blocked native update.
+
+The check runs for resident and candidate task scenes, including a prestarted
+candidate when it receives a scene request. It retains the configured rendering
+experience. A Kit application can report an Error and still become ready. The
+World log gate handles recognized Error and Fatal records on the captured
+worker streams throughout rollout.

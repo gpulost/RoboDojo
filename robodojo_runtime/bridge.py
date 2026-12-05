@@ -30,6 +30,7 @@ import sys
 import threading
 import traceback
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -40,7 +41,7 @@ from robodojo_runtime import assets_root, source_root
 from robodojo_runtime.managed_assets import validate_managed_asset_profiles
 from robodojo_runtime.failure import failure_category, record_failure
 from robodojo_runtime.gpu_binding import GPUIdentity, bind_shared_gpu
-from robodojo_runtime import zero_delay
+from robodojo_runtime import kit_readiness, zero_delay
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +358,7 @@ class NativeEnv:
         per_camera_render_products: bool = False,
         prestarted_app=None,
         state_only_candidate: bool = False,
+        readiness_cleanup=None,
     ):
         self._closed = False
         self.env = None
@@ -384,6 +386,7 @@ class NativeEnv:
         self._truncated = False
         self._last_obs = None
         shared = task_config.get("shared_world", False)
+        ready_timeout = kit_readiness.readiness_timeout(task_config)
         device = task_config.get("device", "cuda:0")
         cuda_device = task_config.get("cuda_device", 0)
         if shared:
@@ -420,6 +423,8 @@ class NativeEnv:
             args.kit_args += zero_delay.KIT_ARGS
         self.app = prestarted_app if prestarted_app is not None else AppLauncher(args).app
         try:
+            if ready_timeout is not None:
+                kit_readiness.wait_for_kit_ready(self.app, ready_timeout)
             from robodojo_runtime.isaac_mdl_cache import install_mdl_cache
             self._mdl_cache_aliases = install_mdl_cache()
             if sync_capture:
@@ -452,7 +457,12 @@ class NativeEnv:
                 raise ValueError("RoboDojo source does not support per-camera render products")
             if self.env.num_envs != n_envs:
                 raise ValueError(f"Task limits the scene to {self.env.num_envs} of {n_envs} lanes")
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, kit_readiness.KitReadinessError) and readiness_cleanup is not None:
+                # Kit fast shutdown may exit the process. Report the startup error to
+                # the owner before closing this partially constructed application.
+                readiness_cleanup.callback(self.close, False)
+                raise
             if per_camera_render_products and fast_shutdown:
                 logger.exception("Failed to start the RoboDojo per-camera scene")
             try:
@@ -626,6 +636,7 @@ class NativeEnv:
 def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
     """Serve one native scene on the worker's main thread."""
     native = None
+    readiness_cleanup = ExitStack()
     clear_cache = False
     try:
         if n_envs is None:
@@ -637,7 +648,8 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             )
 
             verify_exec_allocator("world")
-            native = SharedWorld(task_config, n_envs, fast_shutdown=True)
+            extra = {"readiness_cleanup": readiness_cleanup} if kit_readiness.readiness_timeout(task_config) is not None else {}
+            native = SharedWorld(task_config, n_envs, fast_shutdown=True, **extra)
             if task_config.get("shared_world_capture_mode") == "zero_delay":
                 native._watch_cold_capture = connection.watch_cold_capture
         connection.send((True, None))
@@ -683,7 +695,10 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
     finally:
         if native is not None:
             native.close(clear_cache)
-        connection.close()
+        try:
+            connection.close()
+        finally:
+            readiness_cleanup.close()
 
 
 class _RemoteEnv:

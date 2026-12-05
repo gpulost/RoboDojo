@@ -1,9 +1,9 @@
 """One Isaac scene with independent RoboDojo episode boundaries."""
 
 from .perf_trace import phase, traced, record_process_memory
-from . import zero_delay
+from . import kit_readiness, zero_delay
 from .layout_pool import SavedLayoutPool
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from copy import deepcopy
 import hashlib
@@ -184,6 +184,7 @@ def _export_state(env, lane):
 
 def _candidate_worker(connection, config, layouts, seeds, gpu, prestarted_app=None):
     native = None
+    readiness_cleanup = ExitStack()
     try:
         from robodojo_runtime.arena_exec_audit import verify_exec_allocator
         verify_exec_allocator("candidate")
@@ -191,6 +192,8 @@ def _candidate_worker(connection, config, layouts, seeds, gpu, prestarted_app=No
         # Kit's fast shutdown exits the process.
         with phase("candidate.native_init"):
             extra = {"prestarted_app": prestarted_app} if prestarted_app is not None else {}
+            if kit_readiness.readiness_timeout(config) is not None:
+                extra["readiness_cleanup"] = readiness_cleanup
             if config.get("shared_world_candidate_state_only", False):
                 extra["state_only_candidate"] = True
             native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu, **extra)
@@ -209,9 +212,12 @@ def _candidate_worker(connection, config, layouts, seeds, gpu, prestarted_app=No
     except Exception:
         connection.send(("error", traceback.format_exc()))
     finally:
-        connection.close()
-        if native is not None:
-            native.close(False)
+        try:
+            connection.close()
+            if native is not None:
+                native.close(False)
+        finally:
+            readiness_cleanup.close()
 
 
 def _start_candidate(sock, worker, parent_pid):
@@ -617,7 +623,7 @@ def _prepare_pickup_catalog(env, fixtures):
 class SharedWorld(NativeEnv):
     """Batch one control frame at a time and latch terminal lane observations."""
 
-    def __init__(self, config, n_envs, *, fast_shutdown=False):
+    def __init__(self, config, n_envs, *, fast_shutdown=False, readiness_cleanup=None):
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac shared world must run on the main thread")
         if not config.get("headless", True):
@@ -644,6 +650,7 @@ class SharedWorld(NativeEnv):
             n_envs=n_envs,
             fast_shutdown=fast_shutdown,
             per_camera_render_products=_shared_world_camera_mode(config) == "per_camera",
+            **({"readiness_cleanup": readiness_cleanup} if readiness_cleanup is not None else {}),
         )
         self._per_camera = _shared_world_camera_mode(config) == "per_camera"
         # RTX may report a ready image before cold-start materials finish rendering.
