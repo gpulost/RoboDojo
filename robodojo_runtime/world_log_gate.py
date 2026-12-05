@@ -66,8 +66,8 @@ def log_gate_config(config):
     value = config.get('shared_world_log_monitor', False)
     if value is False:
         return None
-    if not isinstance(value, dict) or set(value) - {'directory', 'fence_timeout_s', 'max_bytes'} or 'directory' not in value:
-        raise ValueError('shared_world_log_monitor must contain directory and optional fence_timeout_s/max_bytes')
+    if not isinstance(value, dict) or set(value) - {'directory', 'fence_timeout_s', 'max_bytes', 'graceful_teardown_s'} or 'directory' not in value:
+        raise ValueError('shared_world_log_monitor must contain directory and optional fence_timeout_s/max_bytes/graceful_teardown_s')
     path = value['directory']
     if not isinstance(path, str) or not path or not os.path.isabs(path):
         raise ValueError('shared_world_log_monitor.directory must be an absolute directory')
@@ -77,7 +77,11 @@ def log_gate_config(config):
     limit = value.get('max_bytes', _DEFAULT_MAX_BYTES)
     if type(limit) is not int or not 0 < limit <= 2**40:
         raise ValueError('shared_world_log_monitor.max_bytes must be an integer in (0, 2**40]')
+    graceful = value.get('graceful_teardown_s', 5.0)
+    if isinstance(graceful, bool) or not isinstance(graceful, (int, float)) or not 0 < graceful <= 15:
+        raise ValueError('shared_world_log_monitor.graceful_teardown_s must be in (0, 15]')
     return {'directory': path, 'fence_timeout_s': float(timeout), 'max_bytes': limit,
+            'graceful_teardown_s': float(graceful),
             'world_save_dir': str(config.get('save_dir', ''))}
 
 
@@ -129,6 +133,7 @@ class WorldLogGate:
         self.live_pid = None
         self.live_start_ticks = None
         self.supervisor_cleanup_failure = None
+        self.graceful_teardown = {'attempted': False}
         self.world_save_dir = world_save_dir
         self.unknown_lines = {'stdout': 0, 'stderr': 0}
         self.unterminated_lines = {'stdout': 0, 'stderr': 0}
@@ -302,7 +307,11 @@ class WorldLogGate:
                 name, data = item
                 if name == 'fence':
                     if self.failure is None:
-                        self._fence_parent.sendall(struct.pack('!Q', data))
+                        try:
+                            self._fence_parent.sendall(struct.pack('!Q', data))
+                        except OSError:
+                            if self.failure is None:
+                                raise
                     continue
                 _write_all(files[name], data)
                 self.stored[name] += len(data)
@@ -330,6 +339,7 @@ class WorldLogGate:
                 'unterminated_lines': dict(self.unterminated_lines),
                 'severity_counts': dict(self.severity_counts), 'failure': self.failure,
                 'supervisor_cleanup_failure': self.supervisor_cleanup_failure,
+                'graceful_teardown': dict(self.graceful_teardown),
                 'closed_streams': sorted(self.closed_streams),
                 'reader_alive': self._reader.is_alive(), 'writer_alive': self._writer.is_alive(),
                 'time_utc8': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
@@ -374,6 +384,11 @@ class WorldLogGate:
             self._fault_in.setblocking(False)
             while self._fault_in.recv(4096):
                 pass
+
+    def interrupt_fence(self):
+        """Wake a worker waiting on a fence after a recorded gate failure."""
+        with suppress(OSError):
+            self._fence_parent.shutdown(socket.SHUT_RDWR)
 
     def finish(self, live_pid, live_start_ticks=None, supervisor_cleanup_failure=None):
         """Called after reaping live World. Do not block indefinitely on disk or EOF."""

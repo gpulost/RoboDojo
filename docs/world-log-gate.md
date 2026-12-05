@@ -19,6 +19,7 @@ task_config:
     directory: /absolute/path/to/private/world-logs
     fence_timeout_s: 5.0
     max_bytes: 268435456  # per World, default 256 MiB
+    graceful_teardown_s: 5.0  # bounded gate-fault cleanup window, max 15 s
 ```
 
 Omit the option (or set it to `false`) to preserve the existing behavior. Each
@@ -34,6 +35,22 @@ writer stores bytes. Known Kit Error/Fatal, I/O failure, queue overflow,
 detected data loss, early stream close and a failed/timed-out fence invalidate the
 World and are reported in the owner's existing exception chain after the
 supervisor attempts to reap the process tree. Warnings are not generically fatal.
+Once the supervisor recognizes a gate failure, it shuts down the dedicated
+worker RPC and fence endpoints to reject in-flight results and wake a worker
+that is able to leave its current operation. It waits at most
+`graceful_teardown_s` for worker cleanup, then uses the existing bounded
+process-group termination path if the worker is stuck. A timeout is recorded
+as cleanup failure even when subsequent process reaping succeeds; the original
+Kit Error remains the primary failure. An owner may receive the final error
+after this bounded cleanup. If independent owner cancellation wins before the
+gate event is recognized, the existing immediate cancellation path still
+applies.
+
+`monitor.json` reports whether this graceful window was attempted and whether
+the worker exited or timed out. An `exited` outcome establishes neither
+error-free Kit graph teardown nor absence of Python tracebacks; inspect the raw
+streams and independent cleanup evidence. Other owners remain isolated, while
+a World failure still invalidates its entire shared vector group.
 An escaped descendant in a separate session can remain alive after the bounded
 cleanup reports failure; do not treat that result as proof that every
 descendant was reaped. Follow the Job owner's resource cleanup procedure.

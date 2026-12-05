@@ -11,13 +11,21 @@ from robodojo_runtime.world_log_gate import kit_severity, log_gate_config
 
 
 def log_worker(channel, config, n_envs):
+    try:
+        return _log_worker_body(channel, config, n_envs)
+    except (EOFError, OSError, ValueError):
+        # Expected when the supervisor rejects a response after a gate fault.
+        return
+
+
+def _log_worker_body(channel, config, n_envs):
     mode = config.get('test_mode')
     if mode == 'ignore_term':
         import signal
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if mode == 'startup_error':
         os.write(2, b'2026-12-05T00:00:00Z [2ms] [Error] [omni.start] boot failure\n')
-        time.sleep(5)
+        time.sleep(.05)
     if mode == 'startup_hang':
         time.sleep(8)
     if mode == 'startup_worker_failure':
@@ -37,7 +45,7 @@ def log_worker(channel, config, n_envs):
             return
         if method == 'step' and mode in ('step_error', 'ignore_term'):
             os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] injected step error\n')
-            time.sleep(5)
+            time.sleep(30 if mode == 'ignore_term' else .05)
         if method == 'step' and mode == 'step_error_immediate':
             os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] immediate error\n')
         if method == 'arm_async_error':
@@ -60,10 +68,10 @@ def log_worker(channel, config, n_envs):
             return
         if method == 'limit':
             os.write(1, b'x' * 16384)
-            time.sleep(5)
+            time.sleep(.05)
         if method == 'early_eof':
             os.close(1)
-            time.sleep(5)
+            time.sleep(.5)
         channel.send((True, method))
         if method == 'close':
             return
@@ -72,6 +80,119 @@ def log_worker(channel, config, n_envs):
 def cfg(root, mode=None):
     return {'shared_world_log_monitor': {'directory': str(root)}, 'test_mode': mode,
             'shared_world_timeouts': {'startup': 10, 'call': 10, 'close': 3}}
+
+
+def graceful_gate_worker(channel, config, n_envs):
+    """CPU stand-in: a cooperative finally represents native.close()."""
+    import threading
+    try:
+        channel.send((True, None))
+        while True:
+            request = channel.recv()
+            method = request[0]
+            if method == 'step':
+                os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [test] graceful fault\n')
+                if config.get('test_hang'):
+                    time.sleep(30)
+                else:
+                    time.sleep(.05)
+            if method == 'arm_idle_error':
+                def emit():
+                    time.sleep(.1)
+                    os.write(2, b'2026-12-05T00:00:00Z [4ms] [Error] [test] idle fault\n')
+                threading.Thread(target=emit, daemon=True).start()
+            channel.send((True, method))
+            if method == 'close':
+                return
+    except (EOFError, OSError):
+        pass
+    finally:
+        Path(config['cleanup_marker']).write_text('cleanup ran')
+
+
+def test_gate_fault_allows_bounded_cooperative_cleanup(tmp_path):
+    config = cfg(tmp_path)
+    config['cleanup_marker'] = str(tmp_path / 'cleanup')
+    config['shared_world_log_monitor']['graceful_teardown_s'] = 2
+    worker = SharedWorker(graceful_gate_worker, config, 1)
+    with pytest.raises(KitLogGateError, match='graceful fault') as caught:
+        worker.call('step')
+    assert caught.value.robodojo_failure['cleanup_status'] == 'completed'
+    assert caught.value.robodojo_failure['kit_severity'] == 'error'
+    assert Path(config['cleanup_marker']).read_text() == 'cleanup ran'
+    receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
+    assert receipt['graceful_teardown']['outcome'] == 'exited'
+    assert receipt['counts'] == receipt['stored']
+    worker.close(False)
+
+
+def test_gate_fault_hung_worker_forces_cleanup_and_retains_primary(tmp_path):
+    config = cfg(tmp_path)
+    config.update(cleanup_marker=str(tmp_path / 'cleanup'), test_hang=True)
+    config['shared_world_log_monitor']['graceful_teardown_s'] = .25
+    worker = SharedWorker(graceful_gate_worker, config, 1)
+    start = time.monotonic()
+    with pytest.raises(KitLogGateError, match='graceful fault') as caught:
+        worker.call('step')
+    assert time.monotonic() - start < 8
+    assert caught.value.robodojo_failure['cleanup_status'] == 'failed'
+    assert caught.value.robodojo_failure['kit_severity'] == 'error'
+    assert not Path(config['cleanup_marker']).exists()
+    receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
+    assert receipt['graceful_teardown']['outcome'] == 'timeout'
+    assert 'timed out' in receipt['supervisor_cleanup_failure']
+    with pytest.raises(RuntimeError, match='cleanup previously failed'):
+        worker.close(False)
+
+
+def test_gate_fault_while_idle_wakes_worker_for_cleanup(tmp_path):
+    config = cfg(tmp_path)
+    config['cleanup_marker'] = str(tmp_path / 'cleanup')
+    config['shared_world_log_monitor']['graceful_teardown_s'] = 2
+    worker = SharedWorker(graceful_gate_worker, config, 1)
+    assert worker.call('arm_idle_error') == 'arm_idle_error'
+    deadline = time.monotonic() + 5
+    while not Path(config['cleanup_marker']).exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert Path(config['cleanup_marker']).read_text() == 'cleanup ran'
+    with pytest.raises(KitLogGateError, match='idle fault'):
+        worker.call('step')
+    worker.close(False)
+
+
+def test_gate_fault_concurrent_owner_close_keeps_primary_and_deadline(tmp_path):
+    import threading
+    config = cfg(tmp_path)
+    config.update(cleanup_marker=str(tmp_path / 'cleanup'), test_hang=True)
+    config['shared_world_log_monitor']['graceful_teardown_s'] = .5
+    worker = SharedWorker(graceful_gate_worker, config, 1)
+    failures = []
+    def step():
+        try:
+            worker.call('step')
+        except BaseException as error:
+            failures.append(error)
+    thread = threading.Thread(target=step)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        logs = list(tmp_path.glob('world-*/stderr.log'))
+        if logs and b'graceful fault' in logs[0].read_bytes():
+            break
+        time.sleep(.01)
+    else:
+        raise AssertionError('test Error was not written')
+    start = time.monotonic()
+    try:
+        worker.close(False)
+    except BaseException as error:
+        failures.append(error)
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert time.monotonic() - start < 8
+    assert any(isinstance(error, KitLogGateError) and
+               error.robodojo_failure['kit_severity'] == 'error' and
+               error.robodojo_failure['cleanup_status'] == 'failed' for error in failures)
 
 
 def test_config_rejects_unknown_and_bad_directory(tmp_path):
@@ -707,13 +828,16 @@ def test_later_async_error_is_reported_by_close(tmp_path):
 
 
 def test_unresponsive_world_is_killed_and_reaped_without_deadlock(tmp_path):
-    worker = SharedWorker(log_worker, cfg(tmp_path, 'ignore_term'), 2)
+    config = cfg(tmp_path, 'ignore_term')
+    config['shared_world_log_monitor']['graceful_teardown_s'] = .25
+    worker = SharedWorker(log_worker, config, 2)
     start = time.monotonic()
     with pytest.raises(KitLogGateError, match='injected step error') as info:
         worker.call('step')
     assert time.monotonic() - start < 9
-    assert info.value.robodojo_failure['cleanup_status'] == 'completed'
-    worker.close(False)
+    assert info.value.robodojo_failure['cleanup_status'] == 'failed'
+    with pytest.raises(RuntimeError, match='cleanup previously failed'):
+        worker.close(False)
 
 
 def test_log_gate_error_metadata_survives_exception_pickle():

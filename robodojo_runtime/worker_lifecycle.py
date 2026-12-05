@@ -411,6 +411,7 @@ def _reap_live_tree(process, pidfd, owns_group, abort):
 
 def _supervise(control, sock, worker, n_envs, log_config=None):
     process = pidfd = owner_pidfd = log_gate = None
+    fault_sock = None
     tracker_identity = tracker_pidfd = None
     owns_group = False
     abort = True
@@ -474,6 +475,10 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                         live_start_ticks = int(stat.read().rsplit(')', 1)[1].split()[19])
                     log_gate.close_child_fence()
                 child_gate.close()
+                if log_gate is not None:
+                    # Dedicated supervisor copy, used only to invalidate the
+                    # worker RPC on a gate fault. Closed promptly on all paths.
+                    fault_sock = sock.dup()
                 sock.close()
                 pidfd = open_pidfd(process.pid)
                 cancellation = {control, owner_pidfd}
@@ -535,6 +540,25 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
             sock.close()
             if owner_pidfd is not None:
                 os.close(owner_pidfd)
+            if (log_gate is not None and log_gate.failure and fault_sock is not None
+                    and process is not None and pidfd is not None and owns_group):
+                # Do not send a concurrent framed response. Closing the worker
+                # endpoint rejects in-flight results and wakes idle recv; a
+                # broken fence wakes send so _worker can enter native.close.
+                with suppress(OSError):
+                    fault_sock.shutdown(socket.SHUT_RDWR)
+                log_gate.interrupt_fence()
+                budget = log_config['graceful_teardown_s']
+                exited = bool(wait([pidfd], timeout=budget))
+                log_gate.graceful_teardown = {'attempted': True, 'timeout_s': budget,
+                                              'outcome': 'exited' if exited else 'timeout'}
+                if exited:
+                    abort = False
+                else:
+                    abort = True
+                    cleanup_error = cleanup_error or f'gate graceful teardown timed out after {budget}s'
+            if fault_sock is not None:
+                fault_sock.close()
             if log_gate is not None:
                 try:
                     # Also discover a tracker created during a failed spawn.
@@ -549,6 +573,9 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                         exitcode = _reap_gated_process(process)
                     else:
                         exitcode = _reap_live_tree(process, pidfd, owns_group, abort)
+                    if (log_gate is not None and log_gate.graceful_teardown.get('outcome') == 'exited'
+                            and exitcode):
+                        cleanup_error = cleanup_error or f'gate graceful teardown exited with code {exitcode}'
                 except Exception as failure:
                     cleanup_error = cleanup_error or str(failure)
                 finally:
@@ -843,7 +870,7 @@ class SharedWorker:
 
     def _raise_closed_during_call(self, phase, cause=None):
         done = self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE +
-                               (8 if getattr(self, '_log_config', None) is not None else 0))
+                               self._gate_supervisor_extra())
         if self._log_failure:
             result = KitLogGateError(self._log_failure)
             record_failure(result, phase=phase, category="kit_log_gate", state_invalid=True,
@@ -860,7 +887,7 @@ class SharedWorker:
             busy = self._busy
         if closing:
             if not self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE +
-                                   (8 if getattr(self, '_log_config', None) is not None else 0)):
+                                   self._gate_supervisor_extra()):
                 raise TimeoutError("Timed out waiting for RoboDojo shared world cleanup")
             if self._cleanup_failure is not None:
                 raise RuntimeError("RoboDojo shared world cleanup previously failed") from self._cleanup_failure
@@ -948,6 +975,10 @@ class SharedWorker:
                 raise
             return cleaned
 
+    def _gate_supervisor_extra(self):
+        config = getattr(self, '_log_config', None)
+        return 0 if config is None else 8 + config['graceful_teardown_s']
+
     def _shutdown(self, *, force):
         try:
             with self._control:
@@ -957,7 +988,7 @@ class SharedWorker:
                         self._control.shutdown(socket.SHUT_WR)
                     with suppress(OSError):
                         self._rpc.socket.shutdown(socket.SHUT_RDWR)
-                grace = _SUPERVISOR_GRACE + (8 if getattr(self, '_log_config', None) is not None else 0)
+                grace = _SUPERVISOR_GRACE + self._gate_supervisor_extra()
                 if force and not _wait_supervisor_exit(self._process, grace):
                     raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
                 self._process.join(0)
