@@ -730,6 +730,8 @@ class _SharedWorldGroup:
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._failure_cleanup_error = None
+        self._failure_event_error = None
+        self._close_errors = ()
         output_root = Path(config.get("save_dir", os.getcwd())) / f"world_group_{uuid4().hex}"
         try:
             for index in range(n_envs // lanes_per_world):
@@ -830,16 +832,19 @@ class _SharedWorldGroup:
                 world.close(clear_cache)
             except Exception as error:
                 errors.append(error)
-        if errors:
-            raise errors[0]
+        return errors
 
     def _close_after_failure(self):
         try:
             self.close(False)
         except Exception as error:
-            if self._failure_cleanup_error is None:
+            prior = getattr(error, "robodojo_failure", {})
+            if self._failure_cleanup_error is None and prior.get("cleanup_status") != "completed":
                 self._failure_cleanup_error = error
-            logger.exception("Failed to clean up a partial RoboDojo world group")
+            if self._failure_cleanup_error is not None:
+                logger.exception("Failed to clean up a partial RoboDojo world group")
+            else:
+                logger.exception("World reported an event while group cleanup completed")
 
     def close(self, clear_cache):
         # SharedWorker.close can interrupt an outstanding RPC; allow a caller
@@ -847,11 +852,25 @@ class _SharedWorldGroup:
         with self._close_lock:
             if self._failure_cleanup_error is not None:
                 raise RuntimeError("RoboDojo shared world group cleanup previously failed") from self._failure_cleanup_error
-            try:
-                self._close_worlds(clear_cache)
-            except Exception as error:
-                self._failure_cleanup_error = error
-                raise
+            errors = self._close_worlds(clear_cache)
+            if errors:
+                self._close_errors = tuple(errors)
+                cleanup_errors = [error for error in errors if
+                                  getattr(error, "robodojo_failure", {}).get("cleanup_status") != "completed"]
+                event_errors = [error for error in errors if error not in cleanup_errors]
+                if event_errors:
+                    self._failure_event_error = event_errors[0]
+                if cleanup_errors:
+                    self._failure_cleanup_error = cleanup_errors[0]
+                    # Preserve the first error while not claiming all peers
+                    # were cleaned up if a later World reported failure.
+                    info = getattr(errors[0], "robodojo_failure", None)
+                    if isinstance(info, dict):
+                        info["cleanup_status"] = "failed"
+                if len(errors) > 1 and hasattr(errors[0], "add_note"):
+                    errors[0].add_note(f"{len(errors) - 1} additional World close error(s); "
+                                       f"{len(cleanup_errors)} cleanup failure(s)")
+                raise errors[0]
 
 
 class VectorEnv:

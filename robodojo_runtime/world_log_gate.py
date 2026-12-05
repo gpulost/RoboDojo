@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import selectors
 import secrets
 import struct
@@ -21,6 +22,11 @@ _CHUNK = 65536
 _MAX_LINE = 1048576
 _QUEUE_CHUNKS = 256
 _DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+_KIT_RECORD = re.compile(
+    rb'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+    rb'(?:\.[0-9]{1,9})?Z \[[0-9][0-9,]{0,31}ms\] '
+    rb'\[(Verbose|Info|Warning|Error|Fatal)\] \[[^\]\r\n]{1,512}\]'
+)
 
 
 def kit_severity(line):
@@ -30,37 +36,15 @@ def kit_severity(line):
     A quoted or fabricated record with the exact same framing is indistinguishable
     from a genuine Kit record in stdout/stderr and can conservatively fail closed.
     """
-    text = line.decode('utf-8', errors='replace').rstrip('\r\n')
-    position = 0
     found = None
-    while True:
-        suffix = text.find('Z [', position)
-        if suffix < 0:
-            return found
-        position = suffix + 1
-        start = suffix - 19
-        if start < 0:
-            continue
-        fields = text[start:].split(' ', 4)
-        if len(fields) < 4:
-            continue
-        stamp, elapsed, severity, channel = fields[:4]
-        if not (len(stamp) == 20 and stamp[4:5] == '-' and stamp[7:8] == '-' and
-                stamp[10:11] == 'T' and stamp[13:14] == ':' and stamp[16:17] == ':' and
-                stamp.endswith('Z') and all(stamp[i].isdigit() for i in
-                (0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18))):
-            continue
-        if not (elapsed.startswith('[') and elapsed.endswith('ms]') and
-                elapsed[1:-3].replace(',', '').isdigit()):
-            continue
-        if severity not in ('[Verbose]', '[Info]', '[Warning]', '[Error]', '[Fatal]'):
-            continue
-        if not (channel.startswith('[') and channel.endswith(']') and len(channel) > 2):
-            continue
-        level = severity[1:-1]
+    # All variable-length fields are bounded, making each candidate's work
+    # bounded even for adversarial native progress output with many 'Z ['s.
+    for match in _KIT_RECORD.finditer(line):
+        level = match.group(1).decode('ascii')
         if level in ('Error', 'Fatal'):
             return level
         found = level
+    return found
 
 
 def log_gate_config(config):

@@ -119,6 +119,10 @@ def test_kit_severity_accepts_only_verified_shape():
     assert kit_severity(b'2026-12-05T10:16:44Z [420,698ms] [Error] [robodojo_runtime.bridge] KIT_DIAG_INJECTED_ERROR_AT_WORLD_STEP\n') == 'Error'
     assert kit_severity(b'plain [Error] text\n') is None
     assert kit_severity(b'2026-12-05T00:00:00Z [1ms] [Warning] [physx] warning\n') == 'Warning'
+    assert kit_severity(b'2026-12-05T00:00:00.123Z [1ms] [Error] [omni] x') == 'Error'
+    assert kit_severity(b'2026-12-05T00:00:00.123456789Z [1ms] [Fatal] [omni] x') == 'Fatal'
+    assert kit_severity(b'2026-12-05T00:00:00.1234567890Z [1ms] [Error] [omni] x') is None
+    assert kit_severity((b'Z [' * 300000) + b'2026-12-05T00:00:00.123456Z [1ms] [Error] [omni]') == 'Error'
 
 
 def test_spawn_pre_target_import_error_is_captured(tmp_path):
@@ -518,7 +522,8 @@ def test_nonexistent_log_directory_fails_in_supervisor_without_worker(tmp_path):
 
 @pytest.mark.parametrize('severity', ['Error', 'Fatal'])
 @pytest.mark.parametrize('message', [b'', b' message without newline'])
-def test_recognizable_unterminated_kit_error_cannot_pass_fence(tmp_path, severity, message):
+@pytest.mark.parametrize('fraction', ['', '.123', '.123456'])
+def test_recognizable_unterminated_kit_error_cannot_pass_fence(tmp_path, severity, message, fraction):
     import socket
     from robodojo_runtime.world_log_gate import WorldLogGate
 
@@ -526,7 +531,9 @@ def test_recognizable_unterminated_kit_error_cannot_pass_fence(tmp_path, severit
     try:
         out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
         marker = _marker(gate, 1)
-        os.write(err, f'2026-12-05T00:00:00Z [3ms] [{severity}] [omni.test]'.encode() + message)
+        record = f'2026-12-05T00:00:00{fraction}Z [3ms] [{severity}] [omni.test]'.encode() + message
+        for i in range(0, len(record), 3):
+            os.write(err, record[i:i + 3])
         os.write(out, marker)
         os.write(err, marker)
         gate.fence_child.settimeout(.3)
@@ -556,6 +563,55 @@ def test_close_error_after_ack_has_original_cause_and_failure_metadata(tmp_path)
     assert info.value.robodojo_failure['phase'] == 'close'
     assert info.value.robodojo_failure['cleanup_status'] == 'completed'
     assert info.value.robodojo_failure['kit_severity'] == 'error'
+
+
+def test_group_close_event_error_is_not_a_cleanup_failure(tmp_path):
+    import threading
+    from robodojo_runtime.bridge import _SharedWorldGroup
+
+    class Remote:
+        def __init__(self):
+            self.worker = SharedWorker(log_worker, cfg(tmp_path, 'close_error'), 2)
+        def close(self, clear_cache):
+            self.worker.close(clear_cache)
+
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [Remote()]
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    with pytest.raises(KitLogGateError, match='close failure') as info:
+        group.close(False)
+    assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+    assert group._failure_event_error is info.value
+    assert group._failure_cleanup_error is None
+    assert group.worlds == []
+    group.close(False)
+
+
+def test_group_close_retains_later_real_cleanup_error():
+    import threading
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    from robodojo_runtime.failure import record_failure
+
+    event = record_failure(KitLogGateError('close event'), phase='close', category='kit_log_gate',
+                           state_invalid=True, cleanup_status='completed', kit_severity='error')
+    failure = RuntimeError('second World could not be reaped')
+    class Remote:
+        def __init__(self, error): self.error = error
+        def close(self, clear_cache): raise self.error
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [Remote(event), Remote(failure)]
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    with pytest.raises(KitLogGateError, match='close event') as info:
+        group.close(False)
+    assert info.value is event
+    assert event.robodojo_failure['cleanup_status'] == 'failed'
+    assert group._close_errors == (event, failure)
+    assert group._failure_cleanup_error is failure
+    with pytest.raises(RuntimeError, match='cleanup previously failed') as later:
+        group.close(False)
+    assert later.value.__cause__ is failure
 
 
 def test_kit_error_after_unterminated_native_progress_is_detected_before_fence(tmp_path):

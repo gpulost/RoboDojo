@@ -85,3 +85,18 @@ raw and view SHA256 values; the raw files are never changed:
 ```bash
 python -m robodojo_runtime.render_log_view /private/world-dir /private/new-view-dir
 ```
+# Timestamp parsing boundary
+
+The stream parser accepts ISO UTC timestamps with no fractional seconds or
+one to nine fractional digits. Its elapsed-time field is limited to 32 bytes
+and its channel field to 512 bytes; other shapes are unknown. The fractional
+formats have synthetic CPU coverage but have not been observed in this GPU
+run. A matching string in ordinary application text is indistinguishable from
+a genuine Kit record and is handled conservatively as such.
+
+This parser and group-close error accounting changed after GPU commit
+`306c81a`; their synthetic CPU coverage does not establish GPU validation.
+When closing a group, a World event error with `cleanup_status=completed`
+is reported once and retained separately from actual cleanup failures. A
+later World cleanup failure remains visible even if an earlier World reported
+an event error. Existing asynchronous logging and teardown limitations apply.
