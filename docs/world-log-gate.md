@@ -126,8 +126,11 @@ claiming complete raw evidence. A receipt produced before the writer stops
 has unavailable ranges. A stream with a writer queue gap reports null offsets
 and the first rejected byte's original position. Later stored bytes can follow
 a hole. The renderer labels its output as a tail and
-reports both offsets. The first retained byte can be in the middle of an
-application line or diagnostic fence. Lifetime severity totals still cover
+reports both offsets. A tail can begin inside an application line or fence.
+At an uncertain start, bytes consistent with a partial private fence suffix
+are separated from the display stream and preserved verbatim as hex in
+`possible_leading_fence_suffix_hex`. Such bytes could also be application
+output. The tail view can contain other binary data. Lifetime severity totals still cover
 recognized records, including evicted ones, when their completeness flag is
 true. Use full retention for an independent audit of every raw line.
 Rolling bounds stored history and uses the same per-RPC fence. Its impact

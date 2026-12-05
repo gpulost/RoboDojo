@@ -1705,7 +1705,7 @@ def test_rolling_raw_tail_and_renderer_preserve_boundary_spanning_marker(tmp_pat
     main()
     assert (output / 'stdout.log').read_bytes() == before[start:] + suffix
     view = json.loads((output / 'view.json').read_text())
-    assert view['kind'] == 'derived_marker_free_tail'
+    assert view['kind'] == 'derived_rolling_tail'
     assert view['streams']['stdout']['source_range'] == [start, len(before + marker + suffix)]
 
 
@@ -1795,6 +1795,10 @@ def test_rolling_queue_gap_invalidates_only_affected_source_offsets(tmp_path, mo
             time.sleep(.005)
         assert 'queue overflow' in gate.failure
         resume.set()
+        deadline = time.monotonic() + 2
+        while gate._events.qsize() and time.monotonic() < deadline:
+            time.sleep(.005)
+        os.write(gate._pipes['stdout'][1], b'after gap\n')
     finally:
         resume.set()
         for _, writefd in gate._pipes.values():
@@ -1806,3 +1810,45 @@ def test_rolling_queue_gap_invalidates_only_affected_source_offsets(tmp_path, mo
     assert missing['start_offset'] is None and missing['end_offset'] is None
     assert 0 < missing['first_queue_gap_offset'] < receipt['observed']['stdout']
     assert receipt['retained_ranges']['stderr']['start_offset'] == 0
+    assert (gate.directory / 'stdout.tail.current').read_bytes() == b'begin\nrecord\nrecord\nafter gap\n'
+    import sys
+    from robodojo_runtime.render_log_view import main
+    output = tmp_path / 'view'
+    monkeypatch.setattr(sys, 'argv', ['render_log_view', str(gate.directory), str(output)])
+    main()
+    rendered = json.loads((output / 'view.json').read_text())['streams']['stdout']
+    assert rendered['source_range'] is None
+    assert rendered['first_queue_gap_offset'] == len(b'begin\nrecord\nrecord\n')
+
+
+def test_rolling_view_preserves_ambiguous_bytes_at_every_fence_cut(tmp_path):
+    import hashlib
+    from robodojo_runtime.render_log_view import render
+    token = 'a' * 32
+    marker = b'\x00RLG:' + token.encode() + b':00000123456789af\x00'
+    record = b'next record\n'
+    for cut in range(len(marker) + 1):
+        suffix = marker[cut:]
+        raw = suffix + record + marker
+        previous = tmp_path / 'previous'
+        current = tmp_path / 'current'
+        previous.write_bytes(raw[:5])
+        current.write_bytes(raw[5:])
+        target = tmp_path / f'view-{cut}'
+        info = render(current, target, token, chunk_size=3, previous=previous, truncated_start=True)
+        assert target.read_bytes() == record
+        assert info['removed_fence_markers'] == (2 if cut == 0 else 1)
+        assert bytes.fromhex(info['possible_leading_fence_suffix_hex']) == (b'' if cut == 0 else suffix)
+        assert info['raw_sha256'] == hashlib.sha256(raw).hexdigest()
+        assert previous.read_bytes() + current.read_bytes() == raw
+
+    # This ambiguous suffix could be binary application output. The viewer
+    # preserves the exact bytes in its receipt; a known-start full view keeps them inline.
+    current.write_bytes(b'af\x00' + record)
+    partial = tmp_path / 'ambiguous'
+    info = render(current, partial, token, truncated_start=True)
+    assert bytes.fromhex(info['possible_leading_fence_suffix_hex']) == b'af\x00'
+    assert partial.read_bytes() == record
+    full = tmp_path / 'known'
+    render(current, full, token)
+    assert full.read_bytes() == current.read_bytes()
