@@ -364,9 +364,9 @@ def test_bounded_writer_overflow_marks_monitor_unreliable(tmp_path, monkeypatch)
     import robodojo_runtime.world_log_gate as module
 
     gate_open = threading.Event()
-    def slow_write(file, data):
+    def slow_write(file, data, stored, stream):
         gate_open.wait(timeout=3)
-        return module._write_all_original(file, data)
+        return module._write_all_original(file, data, stored, stream)
 
     monkeypatch.setattr(module, '_QUEUE_CHUNKS', 1)
     monkeypatch.setattr(module, '_write_all_original', module._write_all, raising=False)
@@ -680,13 +680,15 @@ def test_short_writes_are_retried_and_zero_write_rejected():
             self.data.extend(view[:n])
             return n
     sink = Partial()
-    _write_all(sink, b'abcdefghij')
+    stored = {'stdout': 0}
+    _write_all(sink, b'abcdefghij', stored, 'stdout')
+    assert stored['stdout'] == 10
     assert sink.data == b'abcdefghij'
 
     class Broken:
         def write(self, view): return 0
     with pytest.raises(OSError):
-        _write_all(Broken(), b'x')
+        _write_all(Broken(), b'x', stored, 'stdout')
 
 
 def test_concurrent_child_writes_are_drained_before_fence(tmp_path):
@@ -769,7 +771,7 @@ def test_concurrent_descendant_pipe_output_precedes_fence(tmp_path):
 def test_writer_failure_fails_closed_without_blocking_reader(tmp_path, monkeypatch):
     import robodojo_runtime.world_log_gate as module
 
-    def fail_write(file, data):
+    def fail_write(file, data, stored, stream):
         raise OSError('injected disk failure')
     monkeypatch.setattr(module, '_write_all', fail_write)
     gate = module.WorldLogGate(str(tmp_path))
@@ -1759,7 +1761,8 @@ def test_rolling_rotation_io_error_fails_closed(tmp_path, monkeypatch):
     receipt = json.loads((gate.directory / 'monitor.json').read_text())
     assert not receipt['stream_integrity_complete']
     assert not receipt['full_raw_history_available']
-    assert receipt['retained_ranges']['stdout']['end_offset'] == 4096
+    assert receipt['retained_ranges']['stdout']['end_offset'] == receipt['stored']['stdout'] == 4096
+    assert (gate.directory / 'stdout.tail.current').stat().st_size == receipt['stored']['stdout']
 
 
 def test_rolling_queue_gap_invalidates_only_affected_source_offsets(tmp_path, monkeypatch):
@@ -1906,3 +1909,44 @@ def test_rolling_view_recovers_confirmed_previous_after_current_creation_failure
     with pytest.raises(ValueError, match='lacks finalized ranges'):
         main()
     assert not invalid.exists()
+
+
+@pytest.mark.parametrize('retention, filename', [('full', 'stdout.log'), ('rolling', 'stdout.tail.current')])
+def test_partial_write_then_error_reports_confirmed_stream_bytes(tmp_path, monkeypatch, retention, filename):
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    class PartialFile:
+        def __init__(self, file):
+            self.file = file
+            self.first = True
+
+        def write(self, data):
+            if self.first:
+                self.first = False
+                return self.file.write(data[:3])
+            raise OSError('injected after confirmed short write')
+
+        def close(self):
+            self.file.close()
+
+    opening = Path.open
+    def partial_file(path, mode='r', *args, **kwargs):
+        file = opening(path, mode, *args, **kwargs)
+        return PartialFile(file) if path.name == filename and mode == 'xb' else file
+
+    monkeypatch.setattr(Path, 'open', partial_file)
+    gate = WorldLogGate(str(tmp_path), max_bytes=16384, retention=retention)
+    try:
+        os.write(gate._pipes['stdout'][1], b'record\n')
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert 'injected after confirmed short write' in gate.finish(None)
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert receipt['observed']['stdout'] == receipt['counts']['stdout'] == 7
+    assert receipt['stored']['stdout'] == 3
+    assert (gate.directory / filename).read_bytes() == b'rec'
+    assert not receipt['stream_integrity_complete']
+    if retention == 'rolling':
+        assert receipt['retained_ranges']['stdout']['end_offset'] == 3
+        assert not receipt['full_raw_history_available']

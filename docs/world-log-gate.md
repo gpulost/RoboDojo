@@ -111,7 +111,8 @@ The writer keeps two chronological segments per stream, each up to
 `floor(max_bytes / 4)` bytes. The minimum total budget in this mode is 16 KiB.
 Once both segments fill, the writer replaces the oldest segment and continues.
 The budget covers logical raw file bytes and excludes filesystem overhead
-and the receipt. The names are `stdout.tail.previous` (when present),
+and the receipt. The asynchronous writer queue in both modes independently
+holds up to 256 items with raw pipe reads of up to 64 KiB each. The names are `stdout.tail.previous` (when present),
 `stdout.tail.current` and their stderr equivalents. Read the previous
 segment first. Queue overruns, write or rotation failures, broken fences
 and World deadlines continue to invalidate the World.
@@ -119,7 +120,10 @@ and World deadlines continue to invalidate the World.
 In a completed rolling-mode `monitor.json`, `retained_ranges` gives each
 stream's half-open byte interval `[start_offset, end_offset)` from process
 startup. `start_offset` counts bytes deliberately evicted. `observed`,
-`counts` and `stored` are lifetime counters. `discarded` counts bytes
+`counts` and `stored` are lifetime counters. `stored` counts the bytes
+confirmed by positive write returns, including a short write before a later
+I/O error. It measures writes to the OS and provides no fsync durability
+guarantee. `discarded` counts bytes
 rejected at ingestion. `stream_integrity_complete` concerns ingestion and
 write integrity. Consult `full_raw_history_available` separately before
 claiming complete raw evidence. A receipt produced before the writer stops

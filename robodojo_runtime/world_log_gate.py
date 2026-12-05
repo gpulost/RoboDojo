@@ -96,12 +96,13 @@ def _validate_retention(retention, limit):
         raise ValueError(f'shared_world_log_monitor.max_bytes must be at least {_MIN_ROLLING_BYTES} for rolling retention')
 
 
-def _write_all(f, data):
+def _write_all(f, data, stored, stream):
     view = memoryview(data)
     while view:
         written = f.write(view)
         if not written:
             raise OSError('zero-length log write')
+        stored[stream] += written
         view = view[written:]
 
 
@@ -390,8 +391,7 @@ class WorldLogGate:
                             if self.failure is None:
                                 raise
                     continue
-                _write_all(files[name], data)
-                self.stored[name] += len(data)
+                _write_all(files[name], data, self.stored, name)
         except BaseException as exc:
             self._fail(f'log writer failed: {type(exc).__name__}: {exc}')
         finally:
