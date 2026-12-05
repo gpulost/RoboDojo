@@ -853,9 +853,11 @@ class _SharedWorldGroup:
     @staticmethod
     def _collect_parallel_kit_events(primary, primary_index, submitted):
         prior = getattr(primary, "robodojo_failure", {})
-        events = []
+        events, failures = [], []
         for event in prior.get("secondary_kit_events", ()):
             events.append({**event, "world_index": primary_index if event.get("world_index") is None else event["world_index"]})
+        for failure in prior.get("secondary_failures", ()):
+            failures.append({**failure, "world_index": primary_index if failure.get("world_index") is None else failure["world_index"]})
         unobserved = []
         for index, future in submitted:
             if index == primary_index:
@@ -872,6 +874,12 @@ class _SharedWorldGroup:
                                "cleanup_status": info.get("cleanup_status", "unknown")})
             for event in info.get("secondary_kit_events", ()):
                 events.append({**event, "world_index": index if event.get("world_index") is None else event["world_index"]})
+            if info.get("category") in ("initialization_timeout", "cold_capture_timeout", "timeout"):
+                failures.append({"world_index": index, "phase": info.get("phase", "unknown"),
+                                 "category": info["category"], "cleanup_status": info.get("cleanup_status", "unknown")})
+            for failure in info.get("secondary_failures", ()):
+                failures.append({**failure, "world_index": index if failure.get("world_index") is None else failure["world_index"]})
+        primary._robodojo_parallel_secondary_failures = failures
         primary._robodojo_parallel_kit_events = events
         primary._robodojo_unobserved_peer_worlds = unobserved
 
@@ -883,8 +891,9 @@ class _SharedWorldGroup:
                        state_invalid=True,
                        cleanup_status="failed" if self._failure_cleanup_error or prior.get("cleanup_status") == "failed" else "completed",
                        kit_severity=prior.get("kit_severity", "unknown"))
-        if prior.get("secondary_failures"):
-            error.robodojo_failure["secondary_failures"] = list(prior["secondary_failures"])
+        failures = getattr(error, "_robodojo_parallel_secondary_failures", prior.get("secondary_failures", ()))
+        if failures:
+            error.robodojo_failure["secondary_failures"] = list(failures)
         events = getattr(error, "_robodojo_parallel_kit_events", prior.get("secondary_kit_events", ()))
         if events:
             error.robodojo_failure["secondary_kit_events"] = list(events)

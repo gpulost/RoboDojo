@@ -59,8 +59,11 @@ class _FailingActor:
             def __init__(self, severity): self.severity = severity
             def call(self, method, *args):
                 barrier.wait(timeout=3)
-                raise record_failure(KitLogGateError(self.severity), phase='step', category='kit_log_gate',
-                                     state_invalid=True, cleanup_status='completed', kit_severity=self.severity)
+                error = record_failure(KitLogGateError(self.severity), phase='step', category='kit_log_gate',
+                                       state_invalid=True, cleanup_status='completed', kit_severity=self.severity)
+                error.robodojo_failure['secondary_failures'] = [
+                    {'phase': 'first_observation', 'category': 'initialization_timeout', 'cleanup_status': 'completed'}]
+                raise error
             def close(self, clear_cache): pass
         group = _SharedWorldGroup.__new__(_SharedWorldGroup)
         group.worlds = [World('error'), World('fatal')]
@@ -101,6 +104,8 @@ def test_ray_actor_error_keeps_original_type_and_failure_metadata(tmp_path):
             assert len(info['secondary_kit_events']) == 1
             assert {info['kit_severity'], info['secondary_kit_events'][0]['kit_severity']} == {'error', 'fatal'}
             assert info['secondary_kit_events'][0]['world_index'] in (0, 1)
+            assert {item['world_index'] for item in info['secondary_failures']} == {0, 1}
+            assert all(item['category'] == 'initialization_timeout' for item in info['secondary_failures'])
             with pytest.raises(ray.exceptions.RayTaskError) as combined:
                 ray.get(actor.fail_gate_and_timeout.remote())
             info = combined.value.cause.robodojo_failure

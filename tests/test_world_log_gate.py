@@ -1343,3 +1343,46 @@ def test_group_constructor_preserves_timeout_and_kit_metadata(monkeypatch):
         bridge._SharedWorldGroup({}, 1, 1)
     assert caught.value.robodojo_failure['secondary_failures'] == [
         {'phase': 'startup', 'category': 'initialization_timeout', 'cleanup_status': 'completed'}]
+
+
+def test_parallel_peer_kit_retains_its_own_secondary_timeout(monkeypatch):
+    import threading
+    import numpy as np
+    from concurrent.futures import ALL_COMPLETED
+    import robodojo_runtime.bridge as bridge
+    from robodojo_runtime.failure import record_failure
+    barrier = threading.Barrier(2)
+    class World:
+        def __init__(self, index): self.index = index
+        def call(self, method, *args):
+            barrier.wait(timeout=3)
+            if self.index == 0:
+                raise record_failure(RuntimeError('primary'), phase='step', category='worker_error',
+                                     state_invalid=True, cleanup_status='completed')
+            error = record_failure(KitLogGateError('peer'), phase='step', category='kit_log_gate',
+                                   state_invalid=True, cleanup_status='completed', kit_severity='fatal')
+            error.robodojo_failure['secondary_failures'] = [
+                {'phase': 'first_observation', 'category': 'initialization_timeout', 'cleanup_status': 'completed'}]
+            raise error
+        def close(self, clear_cache): pass
+    group = bridge._SharedWorldGroup.__new__(bridge._SharedWorldGroup)
+    group.worlds = [World(0), World(1)]
+    group.lanes_per_world = 1
+    group.reset_concurrency = 2
+    group._zero_delay_cold_capture_pending = False
+    group._lock, group._close_lock = threading.Lock(), threading.Lock()
+    group._failure_cleanup_error = group._failure_event_error = None
+    original_wait = bridge.wait
+    def all_done(fs, **kwargs):
+        if kwargs.get('return_when') == bridge.FIRST_EXCEPTION:
+            kwargs['return_when'] = ALL_COMPLETED
+        return original_wait(fs, **kwargs)
+    monkeypatch.setattr(bridge, 'wait', all_done)
+    with pytest.raises(RuntimeError, match='primary') as caught:
+        group.call('step', np.zeros((2, 1, 1)))
+    info = caught.value.robodojo_failure
+    assert info['secondary_kit_events'][0]['world_index'] == 1
+    assert info['secondary_failures'] == [{'world_index': 1, 'phase': 'first_observation',
+                                            'category': 'initialization_timeout', 'cleanup_status': 'completed'}]
+    cloudpickle = pytest.importorskip('ray.cloudpickle')
+    assert cloudpickle.loads(cloudpickle.dumps(caught.value)).robodojo_failure == info
