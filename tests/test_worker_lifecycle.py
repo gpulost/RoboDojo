@@ -257,6 +257,43 @@ def test_abort_failure_is_remembered_and_close_cannot_claim_success():
         worker.close(False)
 
 
+def _reported_failure_worker(channel, config, n_envs):
+    channel.send((True, None))
+    method, *_ = channel.recv()
+    assert method == "step"
+    channel.send((False, "injected worker failure", {"version": 1, "reset_safety": "unknown"}))
+    method, *_ = channel.recv()
+    assert method == "close"
+    Path(config["test_directory"], "orderly-close-request").touch()
+    if config["mode"] == "hang":
+        time.sleep(10)
+    elif config["mode"] == "reject":
+        channel.send((False, "injected close rejection"))
+    else:
+        channel.send((True, None))
+
+
+@pytest.mark.parametrize("mode", ["ok", "hang", "reject"])
+def test_reported_worker_failure_gets_bounded_orderly_close(tmp_path, mode):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    config = _config(tmp_path, mode=mode, timeouts={"startup": 8, "call": 5, "close": .5})
+    worker = SharedWorker(_reported_failure_worker, config, 1)
+    start = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="injected worker failure") as caught:
+            worker.call("step")
+        assert (tmp_path / "orderly-close-request").is_file()
+        assert caught.value.robodojo_failure["state_invalid"] is True
+        assert caught.value.robodojo_failure["cleanup_status"] == "completed"
+        assert bool(getattr(caught.value, "__notes__", [])) == (mode != "ok")
+        assert time.monotonic() - start < 6
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.call("step")
+    finally:
+        worker.close(False)
+
+
 def test_no_second_call_enters_between_failed_reply_and_abort():
     from robodojo_runtime.worker_lifecycle import SharedWorker
 
@@ -264,7 +301,8 @@ def test_no_second_call_enters_between_failed_reply_and_abort():
     worker._state = threading.Lock()
     worker._closed = worker._busy = False
     worker._first_observation_pending = False
-    worker._timeouts = {"call": 5, "reset": 5}
+    worker._timeouts = {"call": 5, "reset": 5, "close": 1}
+    worker._done = threading.Event()
     worker._pass_deadline = False
     entered_abort = threading.Event()
     resume = threading.Event()
@@ -291,7 +329,7 @@ def test_no_second_call_enters_between_failed_reply_and_abort():
         assert entered_abort.wait(5)
         with pytest.raises(RuntimeError, match="closed"):
             worker.call("step")
-        assert len(calls) == 1
+        assert [call[0] for call in calls] == ["step", "close"]
     finally:
         resume.set()
         thread.join(5)
@@ -305,7 +343,8 @@ def test_observation_phase_changes_before_owner_lock_is_released():
     worker = SharedWorker.__new__(SharedWorker)
     worker._closed = worker._busy = False
     worker._first_observation_pending = True
-    worker._timeouts = {"call": 5, "reset": 5}
+    worker._timeouts = {"call": 5, "reset": 5, "close": 1}
+    worker._done = threading.Event()
     worker._pass_deadline = False
     calls = []
 

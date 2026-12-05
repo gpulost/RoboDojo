@@ -484,7 +484,10 @@ class SharedWorker:
             if not ok:
                 error = RuntimeError(result)
                 if invalid:
-                    cleaned = self._abort(error)
+                    # The worker has returned an error, so its main thread is
+                    # responsive. Give it a bounded opportunity to release its
+                    # cameras before resorting to process-group termination.
+                    cleaned = self._close_after_worker_failure(error)
                     status = "completed" if cleaned else "failed"
                 else:
                     status = "not_attempted"
@@ -530,6 +533,30 @@ class SharedWorker:
             original_error.add_note(str(cleanup_error))
             return False
         return True
+
+    def _close_after_worker_failure(self, original_error):
+        """Try one bounded orderly close after a completed failure reply.
+
+        Do not call this for RPC timeout/disconnect: the worker may still be
+        executing a partial action. The original exception remains authoritative.
+        """
+        deadline = self._deadline("close")
+        try:
+            ok, result = self._request("close", (False,), deadline)
+            if not ok:
+                raise RuntimeError(result)
+            if not _wait_supervisor_exit(self._process, _remaining(deadline)):
+                raise TimeoutError("Timed out waiting for the failed World to close")
+            self._shutdown(force=False)
+            return True
+        except BaseException as cleanup_error:
+            original_error.add_note(f"Orderly close after worker failure failed: {cleanup_error}")
+            # _shutdown always sets _done and closes its control socket, even
+            # if it fails; a second shutdown would obscure that failure.
+            cleaned = self._abort(original_error) if not self._done.is_set() else False
+            if not isinstance(cleanup_error, Exception):
+                raise
+            return cleaned
 
     def _shutdown(self, *, force):
         try:
