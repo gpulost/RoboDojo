@@ -283,7 +283,8 @@ def _signal_pidfd(pidfd, sig):
             _pidfd_syscall(424, pidfd, sig, None, 0)
 
 
-def _start_live(gate, sock, worker, n_envs, parent_pid, fence_sock=None, fence_token=None, fence_timeout=None):
+def _start_live(gate, sock, worker, n_envs, parent_pid, fence_sock=None, fence_token=None,
+                fence_timeout=None, initialization_deadline=None):
     with gate, sock:
         _guard_parent_death(parent_pid)
         os.setsid()
@@ -299,7 +300,8 @@ def _start_live(gate, sock, worker, n_envs, parent_pid, fence_sock=None, fence_t
             config = channel.recv()
         except EOFError:
             return
-        worker(channel, config, n_envs)
+        if initialization_deadline is None or time.monotonic() < initialization_deadline:
+            worker(channel, config, n_envs)
 
 
 def _reap(process, pidfd, deadline):
@@ -415,7 +417,7 @@ def _reap_live_tree(process, pidfd, owns_group, abort):
             time.sleep(min(0.01, remaining))
 
 
-def _supervise(control, sock, worker, n_envs, log_config=None):
+def _supervise(control, sock, worker, n_envs, log_config=None, initialization_deadline=None):
     process = pidfd = owner_pidfd = log_gate = None
     fault_sock = None
     tracker_identity = tracker_pidfd = None
@@ -438,6 +440,8 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
             context = multiprocessing.get_context("spawn")
             gate, child_gate = socket.socketpair()
             with gate, child_gate:
+                if initialization_deadline is not None and time.monotonic() >= initialization_deadline:
+                    return
                 if log_config is not None:
                     log_gate = WorldLogGate(log_config['directory'], log_config['world_save_dir'],
                                             log_config['max_bytes'], log_config['retention'])
@@ -449,9 +453,11 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                     args=(child_gate, sock, worker, n_envs, os.getpid(),
                           log_gate.fence_child if log_gate else None,
                           log_gate.fence_token if log_gate else None,
-                          log_config['fence_timeout_s'] if log_gate else None),
+                          log_config['fence_timeout_s'] if log_gate else None, initialization_deadline),
                 )
                 try:
+                    if initialization_deadline is not None and time.monotonic() >= initialization_deadline:
+                        return
                     if log_config is None:
                         live.start()
                     else:
@@ -461,6 +467,8 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                         try:
                             os.environ['PYTHONUNBUFFERED'] = '1'
                             with log_gate.redirect_spawn():
+                                if initialization_deadline is not None and time.monotonic() >= initialization_deadline:
+                                    return
                                 live.start()
                         finally:
                             if previous is None:
@@ -649,12 +657,15 @@ def _close_owner_sockets(control, rpc):
 class SharedWorker:
     """Own a shared world's RPC lifecycle and its dedicated process supervisor."""
 
-    def __init__(self, worker, config, n_envs):
+    def __init__(self, worker, config, n_envs, *, initialization_deadline=None):
         self._startup_retry = config.get("shared_world_startup_retry") is True
         self._initialization_started = time.monotonic()
         self._initialization_timeout = initialization_timeout(config)
         self._initialization_deadline = (None if self._initialization_timeout is None else
                                          self._initialization_started + self._initialization_timeout)
+        if initialization_deadline is not None:
+            self._initialization_deadline = initialization_deadline
+            self._initialization_started = initialization_deadline - self._initialization_timeout
         self._timeouts = shared_timeouts(config)
         self._log_config = log_gate_config(config)
         self._log_failure = None
@@ -671,12 +682,17 @@ class SharedWorker:
         self._rpc = FramedSocket(caller)
         self._control = control
         self._process = multiprocessing.get_context("spawn").Process(
-            target=_supervise, args=(supervisor, live, worker, n_envs, self._log_config)
+            target=_supervise, args=(supervisor, live, worker, n_envs, self._log_config, initialization_deadline)
         )
         deadline, init_limited = self._operation_deadline("startup")
         self._initialization_progress("startup", "begin")
         with live, supervisor:
             try:
+                if initialization_deadline is not None and time.monotonic() >= initialization_deadline:
+                    expired = self._initialization_error("startup")
+                    record_failure(expired, phase="startup", category="initialization_timeout",
+                                   state_invalid=True, cleanup_status="completed")
+                    raise expired
                 self._process.start()
             except BaseException:
                 caller.close()

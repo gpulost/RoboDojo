@@ -689,12 +689,13 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
 
 
 class _RemoteEnv:
-    def __init__(self, task_config: dict, *, n_envs: int | None = None):
+    def __init__(self, task_config: dict, *, n_envs: int | None = None, initialization_deadline=None):
         self._shared_worker = None
         if n_envs is not None:
             from robodojo_runtime.worker_lifecycle import SharedWorker
 
-            self._shared_worker = SharedWorker(_worker, task_config, n_envs)
+            self._shared_worker = SharedWorker(_worker, task_config, n_envs,
+                                               initialization_deadline=initialization_deadline)
             return
         context = multiprocessing.get_context("spawn")
         self.connection, child = context.Pipe()
@@ -746,11 +747,12 @@ def _world_severity_summary(info, index):
             'scope': 'recognized inherited streams only; counts include first gate event'}
 
 
-def _startup_remaining(deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("RoboDojo initialization budget expired before replacement World startup")
-    return remaining
+def _open_shared_world(config, lanes, deadline):
+    if deadline is None:
+        return _RemoteEnv(config, n_envs=lanes)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("RoboDojo initialization budget expired before World startup")
+    return _RemoteEnv(config, n_envs=lanes, initialization_deadline=deadline)
 
 
 class _SharedWorldGroup:
@@ -777,11 +779,9 @@ class _SharedWorldGroup:
                 world_config["save_dir"] = str(output_root / f"world_{index}")
                 if world_config.get("layout_rng_seed") is not None:
                     world_config["layout_rng_lane_offset"] = config.get("layout_rng_lane_offset", 0) + index * lanes_per_world
-                if startup_deadline is not None:
-                    world_config["shared_world_initialization_timeout_s"] = _startup_remaining(startup_deadline)
                 if prepare is not None:
                     world_config = prepare(world_config)
-                self.worlds.append(_RemoteEnv(world_config, n_envs=lanes_per_world))
+                self.worlds.append(_open_shared_world(world_config, lanes_per_world, startup_deadline))
         except BaseException as error:
             self._close_after_failure()
             prior = getattr(error, "robodojo_failure", {})
@@ -945,7 +945,7 @@ class _SharedWorldGroup:
         self._close_after_failure()
         prior = getattr(error, "robodojo_failure", {})
         if (prior.get("cleanup_status") != "completed" or prior.get("state_invalid") is not True
-                or self._close_errors):
+                or getattr(self, "_close_errors", None) != ()):
             error._robodojo_ambiguous_group_failure = True
         phase = prior.get("phase", method)
         record_failure(error, phase=phase, category=prior.get("category", failure_category(error)),
@@ -1136,13 +1136,10 @@ class VectorEnv:
 
             def create(attempt):
                 current = {**deepcopy(config), "save_dir": str(root / f"attempt_{attempt}")}
-                retry_deadline = deadline if attempt == 2 else None
                 logs = first_logs if attempt == 1 else InitialWorldLogs()
                 if lanes_per_world == n_envs:
-                    if retry_deadline is not None:
-                        current["shared_world_initialization_timeout_s"] = _startup_remaining(retry_deadline)
-                    return _RemoteEnv(logs.prepare(current), n_envs=n_envs)
-                return _SharedWorldGroup(current, n_envs, lanes_per_world, startup_deadline=retry_deadline,
+                    return _open_shared_world(logs.prepare(current), n_envs, deadline)
+                return _SharedWorldGroup(current, n_envs, lanes_per_world, startup_deadline=deadline,
                                          prepare=logs.prepare)
 
             self._shared = InitialWorldRetry(create, n_envs, first_logs.confirm)

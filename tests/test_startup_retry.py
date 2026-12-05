@@ -37,13 +37,22 @@ def cpu_world(channel, config, n_envs):
     first = "attempt_1" in directory.parts
     banner = f"[Info] [carb] Logging to file: {native}"
     os.write(1, (banner + "\n").encode())
+    if first and config["fault"] == "extra_banner":
+        os.write(2, b"[Info] [carb] Logging to file: /another/kit_other.log\n")
     diagnostic = b"2026-01-01T00:00:00Z [5ms] [Error] [cpu.plugin] injected first startup error"
     with native.open("x") as stream:
         stream.write(banner + "\n")
         stream.write(f"2026-01-01T00:00:00Z [0ms] [Info] [omni.kit.app.plugin] Cmd: cpu --/log/file={native}\n")
         stream.write(f"cpu pid {os.getpid()}\n")
+        if first and config["fault"] == "double_cmd":
+            stream.write(f"2026-01-01T00:00:00Z [1ms] [Info] [omni.kit.app.plugin] Cmd: other --/log/file={native}\n")
         if first and config["fault"] == "kit":
             stream.write(diagnostic.decode() + "\n")
+        if first and config["fault"] in ("crlf", "bare_cr", "truncated"):
+            body = {"crlf": "[Error] [file-only] failure\r\n",
+                    "bare_cr": "previous\r[Error] [file-only] failure\r",
+                    "truncated": "[Error] [file-only] failure"}
+            stream.write(body[config["fault"]])
         if first and config["fault"] == "unmatched":
             stream.write("[Error] [extra.source] different diagnostic\n")
         if first and config["fault"] == "native_fatal" and config.get("layout_rng_lane_offset", 0) == 0:
@@ -71,7 +80,7 @@ def cpu_world(channel, config, n_envs):
                 (directory / "reset.json").write_text(json.dumps([lanes, seeds, episode]))
                 channel.send((True, None))
             elif method == "get_obs":
-                if (first and config["fault"] in ("camera", "native_fatal", "missing")
+                if (first and config["fault"] in ("camera", "native_fatal", "missing", "crlf", "bare_cr", "truncated", "extra_banner", "double_cmd")
                         and config.get("layout_rng_lane_offset", 0) == config["fault_offset"]):
                     # Parent enforces a deterministic first camera deadline while this RPC stalls.
                     channel.send(("cold_capture_deadline", time.monotonic() + .15))
@@ -305,7 +314,7 @@ def test_unknown_peer_error_blocks_group_rebuild(monkeypatch):
 
 def test_replacement_constructor_stays_within_initialization_budget(monkeypatch):
     started = threading.Event()
-    def create(cfg, n_envs):
+    def create(cfg, n_envs, initialization_deadline=None):
         if started.is_set():
             pytest.fail("launched after total deadline")
         started.set()
@@ -403,7 +412,7 @@ def test_disabled_gate_cannot_recover(monkeypatch):
         create_env(shared_world_log_monitor=False)
 
 
-@pytest.mark.parametrize("fault", ["missing", "unmatched"])
+@pytest.mark.parametrize("fault", ["missing", "unmatched", "crlf", "bare_cr", "truncated", "extra_banner", "double_cmd"])
 def test_missing_or_unmatched_native_evidence_propagates_original(monkeypatch, tmp_path, fault):
     monkeypatch.setattr(bridge, "_worker", cpu_world)
     config = dict(save_dir=str(tmp_path), random=True, layout_rng_seed=19, fault=fault, fault_offset=0)
@@ -436,3 +445,111 @@ def test_file_only_fatal_in_successful_group_peer_vetoes_camera_retry(monkeypatc
         assert not list(tmp_path.glob("startup_*/attempt_2"))
     finally:
         env.close(False)
+
+
+@pytest.mark.parametrize("lanes", [1, 2])
+@pytest.mark.parametrize("delayed_attempt", [1, 2])
+def test_slow_log_preparation_cannot_start_world_past_deadline(monkeypatch, lanes, delayed_attempt):
+    from robodojo_runtime.startup_retry import InitialWorldLogs
+    starts = []
+    now = time.monotonic()
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: now)
+    def prepare(logs, config):
+        nonlocal now
+        if f"attempt_{delayed_attempt}" in Path(config["save_dir"]).parts:
+            now += 2
+        return config
+    def create(config, n_envs, initialization_deadline=None):
+        starts.append(config["save_dir"])
+        assert now < initialization_deadline
+        raise failure("startup", "timeout")
+    monkeypatch.setattr(InitialWorldLogs, "prepare", prepare)
+    monkeypatch.setattr(InitialWorldLogs, "confirm", lambda *_: True)
+    monkeypatch.setattr(bridge, "_RemoteEnv", create)
+    with pytest.raises(TimeoutError, match="budget expired"):
+        create_env(shared_world_lanes_per_world=lanes, shared_world_initialization_timeout_s=1.)
+    assert len(starts) == delayed_attempt - 1
+
+
+def _native_entry_marker(channel, config, n_envs):
+    Path(config["marker"]).touch()
+
+
+def test_start_live_rechecks_deadline_after_handshake(tmp_path):
+    import multiprocessing
+    import socket
+    from robodojo_runtime.worker_lifecycle import FramedSocket, _start_live
+
+    gate, child_gate = socket.socketpair()
+    parent, child = socket.socketpair()
+    marker = tmp_path / "native-entered"
+    deadline = time.monotonic() + .25
+    live = multiprocessing.get_context("spawn").Process(target=_start_live,
+        args=(child_gate, child, _native_entry_marker, 1, os.getpid(), None, None, None, deadline))
+    with gate, child_gate, parent, child:
+        live.start()
+        try:
+            gate.settimeout(5)
+            assert gate.recv(1) == b"R"
+            time.sleep(max(0, deadline - time.monotonic()) + .02)
+            gate.sendall(b"S")
+            FramedSocket(parent).send({"marker": str(marker)}, time.monotonic() + 5)
+            live.join(5)
+            assert live.exitcode == 0 and not marker.exists()
+        finally:
+            if live.is_alive():
+                live.kill()
+                live.join(5)
+            live.close()
+
+
+def test_close_during_replacement_construction_prevents_replay_rpc():
+    creating = threading.Event()
+    finish = threading.Event()
+    owners = []
+    def execute(index, method, *args):
+        if method == "get_obs" and index == 1:
+            raise failure()
+    def create(attempt):
+        if attempt == 2:
+            creating.set()
+            assert finish.wait(5)
+        owners.append(Owner(attempt, execute))
+        return owners[-1]
+    env = InitialWorldRetry(create, 2, lambda _: True)
+    env.call("reset", [0, 1], [7, 8])
+    with ThreadPoolExecutor(2) as pool:
+        rpc = pool.submit(env.call, "get_obs")
+        assert creating.wait(5)
+        close = pool.submit(env.close, False)
+        assert env._closing.wait(5)
+        finish.set()
+        with pytest.raises(TimeoutError):
+            rpc.result(5)
+        close.result(5)
+    assert len(owners) == 2 and not owners[1].calls and owners[1].closed
+
+
+def test_close_after_replacement_reset_blocks_following_observation():
+    reset_active = threading.Event()
+    finish = threading.Event()
+    owners = []
+    def execute(index, method, *args):
+        if index == 1 and method == "get_obs":
+            raise failure()
+        if index == 2 and method == "reset":
+            reset_active.set()
+            assert finish.wait(5)
+    def create(attempt):
+        owners.append(Owner(attempt, execute))
+        return owners[-1]
+    env = InitialWorldRetry(create, 2, lambda _: True)
+    env.call("reset", [0, 1], [7, 8])
+    with ThreadPoolExecutor(1) as pool:
+        rpc = pool.submit(env.call, "get_obs")
+        assert reset_active.wait(5)
+        env.close(False)
+        finish.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            rpc.result(5)
+    assert [method for method, _ in owners[1].calls] == ["reset"]

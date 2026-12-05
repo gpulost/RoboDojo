@@ -84,8 +84,10 @@ record. A file-only Error/Fatal or Python traceback vetoes replay, including
 one from a different World in the same group. Application errors, total
 initialization timeout, ambiguous or
 incomplete gate evidence and unknown cleanup status propagate to the caller.
-When configured, replacement Worlds share the time remaining from the initial
-vector's initialization budget. Without that budget, each attempt has its own
+When configured, the initial vector shares an absolute monotonic initialization
+deadline across both attempts, including per-World log preparation. The owner,
+supervisor and native worker recheck it before starting their next process or
+native application. Without that budget, each attempt has its own
 phase deadlines, followed by bounded teardown.
 
 The runtime requires the supervisor's successful teardown receipt and, when a

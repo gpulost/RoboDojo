@@ -85,7 +85,7 @@ class InitialWorldLogs:
                     or type(count) is not int or count not in (0, 1) or receipt["severity_counts"]["Fatal"] != 0):
                 return False
             banner = b"[Info] [carb] Logging to file: " + os.fsencode(native)
-            linked = False
+            announced = set()
             for name in ("stdout", "stderr"):
                 segments = receipt["retained_ranges"][name]
                 pieces = []
@@ -101,8 +101,8 @@ class InitialWorldLogs:
                         or receipt["observed"][name] != len(raw)
                         or b"Traceback (most recent call last):" in raw):
                     return False
-                linked |= banner + b"\n" in raw
-            if not linked:
+                announced.update(re.findall(rb"\[Info\] \[carb\] Logging to file: ([^\r\n]+)", raw))
+            if announced != {os.fsencode(native)}:
                 return False
             # Keep an inherited-stream Error and its identical native record as
             # one diagnosis. An extra, mismatching or file-only Error blocks replay.
@@ -112,17 +112,19 @@ class InitialWorldLogs:
                     return False
             elif detail is not None:
                 return False
-            data = _closed_bytes(native, 64 << 20)
+            data = _closed_bytes(native, 64 << 20).replace(b"\r\n", b"\n")
+            if b"\r" in data:
+                return False
             path = os.fsencode(native)
             if not data.startswith(banner + b"\n") or not data.endswith(b"\n") or b"\0" in data:
                 return False
-            cmd = re.search(rb"(?m)^.*?\[omni\.kit\.app\.plugin\] Cmd: ([^\r\n]+)$", data)
+            commands = re.findall(rb"(?m)^.*?\[omni\.kit\.app\.plugin\] Cmd: ([^\r\n]+)$", data)
             arg = b"--/log/file=" + path
-            if cmd is None or [v for v in cmd[1].split() if v.startswith(b"--/log/file=")] != [arg]:
+            if len(commands) != 1 or [v for v in commands[0].split() if v.startswith(b"--/log/file=")] != [arg]:
                 return False
             if re.search(rb"\[Fatal\]|Traceback \(most recent call last\):", data, re.I):
                 return False
-            records = re.findall(rb"(?im)^([^\r\n]*\[Error\][^\r\n]*)$", data)
+            records = [line for line in data.splitlines() if b"[error]" in line.lower()]
             if records:
                 if count != 1 or len(records) != 1 or records[0].lower().count(b"[error]") != 1:
                     return False
@@ -155,7 +157,7 @@ def _closed_bytes(path, limit):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
             raise ValueError("Missing or oversized RoboDojo startup log")
         data = stream.read(before.st_size + 1)
         after = os.stat(path, follow_symlinks=False)
@@ -196,7 +198,8 @@ class InitialWorldRetry:
         self._reset = None
         self._first_failure = None
         self._calls = threading.Lock()
-        self._swap = threading.Lock()
+        self._state = threading.Condition()
+        self._creating = False
         self._closing = threading.Event()
         self._owner = None
         try:
@@ -219,10 +222,21 @@ class InitialWorldRetry:
             if not self._closing.is_set() and not self._confirm_logs(first):
                 logger.error("Original startup logs could not confirm a clean timeout or a single matching Kit Error")
                 raise first
-            with self._swap:
+            with self._state:
                 if self._closing.is_set():
                     raise first
-                self._owner = self._create(2)
+                self._creating = True
+            replacement = None
+            try:
+                replacement = self._create(2)
+            finally:
+                with self._state:
+                    if replacement is not None:
+                        self._owner = replacement
+                    self._creating = False
+                    self._state.notify_all()
+            if self._closing.is_set():
+                raise first
         except BaseException as error:
             self._closing.set()
             if error is not first:
@@ -245,6 +259,15 @@ class InitialWorldRetry:
                 error.add_note(f"Replacement World cleanup failed: {cleanup}")
             raise error from cleanup
 
+    def _dispatch(self, method, *args):
+        # The same condition orders RPC admission and close. A previously
+        # admitted RPC can be interrupted by closing the native owner.
+        with self._state:
+            if self._closing.is_set():
+                raise RuntimeError("RoboDojo shared world is closed")
+            owner = self._owner
+        return owner.call(method, *args)
+
     def call(self, method, *args):
         if not self._calls.acquire(blocking=False):
             raise RuntimeError("A RoboDojo shared world call is already in progress")
@@ -259,7 +282,7 @@ class InitialWorldRetry:
                     # Includes step before its RPC, a second/partial reset, and exposing topology.
                     self._available = False
             try:
-                result = self._owner.call(method, *args)
+                result = self._dispatch(method, *args)
             except BaseException as first:
                 phase = "first_observation" if method == "get_obs" else method
                 if not self._available or self._closing.is_set() or not retryable(first, phase):
@@ -270,8 +293,8 @@ class InitialWorldRetry:
                 self._replace(first)
                 try:
                     if method == "get_obs":
-                        self._owner.call("reset", *self._reset)
-                    result = self._owner.call(method, *args)
+                        self._dispatch("reset", *self._reset)
+                    result = self._dispatch(method, *args)
                 except BaseException as error:
                     self._retire_failed_replacement(error)
                     raise
@@ -288,8 +311,9 @@ class InitialWorldRetry:
             self._calls.release()
 
     def close(self, clear_cache):
-        self._closing.set()
-        with self._swap:
+        with self._state:
+            self._closing.set()
+            self._state.wait_for(lambda: not self._creating)
             owner = self._owner
         if owner is not None:
             owner.close(clear_cache)
