@@ -410,6 +410,9 @@ def _reported_failure_worker(channel, config, n_envs):
         time.sleep(10)
     elif config["mode"] == "reject":
         channel.send((False, "injected close rejection"))
+    elif config["mode"] == "slow":
+        channel.send((True, None))
+        time.sleep(2.2)
     else:
         channel.send((True, None))
 
@@ -431,6 +434,23 @@ def test_reported_worker_failure_gets_bounded_orderly_close(tmp_path, mode):
         assert time.monotonic() - start < 6
         with pytest.raises(RuntimeError, match="closed"):
             worker.call("step")
+    finally:
+        worker.close(False)
+
+
+def test_reported_failure_cleanup_has_own_budget_after_initialization_deadline(tmp_path):
+    from robodojo_runtime.worker_lifecycle import SharedWorker
+
+    config = _config(tmp_path, mode="slow", shared_world_initialization_timeout_s=2,
+                     timeouts={"startup": 8, "call": 5, "close": 4})
+    worker = SharedWorker(_reported_failure_worker, config, 1)
+    try:
+        with pytest.raises(RuntimeError, match="injected worker failure") as caught:
+            worker.call("step")
+        assert time.monotonic() > worker._initialization_deadline
+        assert caught.value.robodojo_failure["category"] == "worker_error"
+        assert caught.value.robodojo_failure["cleanup_status"] == "completed"
+        assert not getattr(caught.value, "__notes__", [])
     finally:
         worker.close(False)
 

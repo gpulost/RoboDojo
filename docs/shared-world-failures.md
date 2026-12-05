@@ -13,8 +13,18 @@ not mean that the Kit log contains no errors or warnings. The exception's
 existing message may still contain internal paths and must be handled as log
 data, not copied into public telemetry.
 
-After an RPC timeout or a step/observation failure the World is invalidated;
-the owner aborts its worker. A grouped batch invalidates the entire group after
+After an RPC timeout or a step/observation failure the World is invalidated.
+If the worker returned an explicit failure response, the owner attempts one
+orderly close with the existing `shared_world_timeouts.close` budget (15 seconds
+by default), shared between its acknowledgement and supervisor-exit wait. If
+that close fails or times out, the owner falls back to the existing forced
+process-group cleanup. The original failure is propagated, with a note if the
+orderly close failed. Transport errors or timeouts still force cleanup without
+an orderly RPC, because the worker may remain inside a partially executed call.
+Forced termination can produce Kit/Python teardown errors; successful reaping
+does not mean that teardown was clean.
+
+A grouped batch invalidates the entire group after
 any World fails, because peers may already have committed a step or reset.
 Neither path retries a chunk or returns a partial vector. Already exported
 training data is not rolled back; the caller must decide how to discard any
