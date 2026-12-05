@@ -14,6 +14,7 @@ def workers(monkeypatch):
     class FakeRemote:
         def __init__(self, config, *, n_envs=None):
             self.index = len(created)
+            self.config = dict(config)
             self.lanes = n_envs
             self.pid = 7000 + self.index
             self.closed = []
@@ -55,6 +56,32 @@ def grouped(lanes=2, count=6):
     return bridge.VectorEnv({'shared_world': True,
                              'shared_world_lanes_per_world': lanes},
                             n_envs=count, env_seeds=list(range(count)))
+
+
+def test_eval_seed_is_world_scoped_and_distinct_from_lane_seeds(workers):
+    import pickle
+
+    created, _ = workers
+    config = {'shared_world': True, 'shared_world_lanes_per_world': 2,
+              'eval_seed': 2, 'layout_rng_seed': 19, 'layout_rng_lane_offset': 7}
+    # The same plain mapping also survives the serialization boundary used by Ray.
+    config = pickle.loads(pickle.dumps(config))
+    env = bridge.VectorEnv(config, n_envs=6, env_seeds=list(range(6)))
+    assert [w.config['eval_seed'] for w in created] == [2, 2, 2]
+    assert [w.config['layout_rng_lane_offset'] for w in created] == [7, 9, 11]
+    assert [w.config['layout_rng_seed'] for w in created] == [19, 19, 19]
+    env.reset(env_idx=[1, 4], env_seeds=[10, 11, 12, 13, 14, 15])
+    assert [w.config['eval_seed'] for w in created] == [2, 2, 2]
+    assert env.env_seeds == [0, 11, 2, 3, 14, 5]
+    env.close()
+
+
+@pytest.mark.parametrize('value', [True, False, -1, 0.0, 1.5, '1', None, [], {}])
+def test_invalid_eval_seed_rejected_before_starting_worker(workers, value):
+    created, _ = workers
+    with pytest.raises(ValueError, match='eval_seed must be a nonnegative integer'):
+        bridge.VectorEnv({'shared_world': True, 'eval_seed': value}, n_envs=2, env_seeds=[0, 1])
+    assert not created
 
 
 def test_grouped_actions_observations_and_topology(workers):

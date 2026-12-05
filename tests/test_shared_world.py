@@ -69,9 +69,11 @@ def test_pickup_reports_native_step_limit():
     world = object.__new__(shared_world.SharedWorld)
     world.task_config = {"task_name": "general_pickup"}
     world.env = SimpleNamespace(num_envs=4, step_lim=200)
+    world.env.seed_manager = SimpleNamespace(eval_seed=2)
     info, = world.world_topology()
     assert info["task_name"] == "general_pickup"
     assert info["native_step_limit"] == 200
+    assert info["eval_seed"] == 2
     assert info["lanes"] == 4
     assert info["capture_extra_reads"] == 0
     assert info["prestart_candidate"] is False

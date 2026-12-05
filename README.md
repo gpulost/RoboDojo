@@ -166,6 +166,30 @@ not by themselves guarantee identical physical outcomes or matching episodes
 after policies cause different reset schedules. Other tasks and robot configurations should
 use isolated slots.
 
+The optional `task_config.eval_seed` selects the **dataset layout directory**
+`Assets/Eval_Layout/RoboDojo/<config_name>/<eval_seed>/` and defaults to `0`.
+It must be a nonnegative integer; booleans, floats, strings and negative values
+are rejected before workers start. It sets `collect_cfg.seed` consistently for
+every World in the vector. `world_topology()` reports the value actually read
+by the native seed manager. For example:
+
+```python
+task_config = {"task_name": "general_pickup", "env_cfg_type": "arx_x5",
+               "shared_world": True, "shared_world_lanes_per_world": 2,
+               "shared_world_reset_mode": "reset_dr_fast", "eval_seed": 1,
+               "layout_rng_seed": 20261204}
+```
+
+An absent directory or a directory without layouts for the requested task
+raises a `FileNotFoundError` naming the task, configuration and eval seed.
+The caller must prepare and verify the corresponding assets first. `eval_seed`
+does not change the independent per-lane `layout_rng_seed` stream, episode
+simulation seeds, reset arguments or policy RNG. Conversely, changing any of
+those other seeds does not change the eval layout directory. Pin the asset
+revision and full source SHA alongside these settings for replay. Accepting a
+configuration is not evidence that all layouts, tasks, or robot types in an
+additional dataset seed have passed GPU validation.
+
 The public VectorEnv currently rejects `shared_world_camera_mode="per_camera"`:
 warm reset can leave pending pose synchronization that interferes with later
 physics updates. The experimental implementation allocates a separate render

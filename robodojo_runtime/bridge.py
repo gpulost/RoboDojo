@@ -41,6 +41,15 @@ from robodojo_runtime.gpu_binding import GPUIdentity, bind_shared_gpu
 from robodojo_runtime import zero_delay
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_eval_seed(value):
+    """Dataset layout-directory seed, separate from per-lane simulation RNGs."""
+    if type(value) is not int or value < 0:
+        raise ValueError("task_config.eval_seed must be a nonnegative integer")
+    return value
+
+
 JOINT_KEYS = (
     "left_arm_joint_state",
     "right_arm_joint_state",
@@ -182,6 +191,7 @@ def _build_env_cfg(args: Any) -> Any:
 
     task_registry = __import__(f"task.{BENCHMARK}.task_registry", fromlist=["task_config_path"])
     collect_cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, args.env_cfg_type + ".yml"))
+    collect_cfg["seed"] = _validate_eval_seed(getattr(args, "eval_seed", 0))
     vision_cfg = collect_cfg.setdefault("observation", {}).setdefault("vision", {})
     vision_cfg["depth"] = True
     vision_cfg["intrinsic_matrix"] = True
@@ -344,6 +354,7 @@ class NativeEnv:
         self.app = None
         self._mdl_cache_aliases = None
         self.task_config = task_config
+        eval_seed = _validate_eval_seed(task_config.get("eval_seed", 0))
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         if len(self.action_dims) != 4 or any(
             not isinstance(d, (int, np.integer)) or d <= 0 for d in self.action_dims
@@ -384,6 +395,7 @@ class NativeEnv:
         args.direct_shared_reset = shared and task_config.get("shared_world_reset_mode") == "reset_dr_fast"
         args.task = task_config["task_name"]
         args.env_cfg_type = task_config.get("env_cfg_type", "arx_x5")
+        args.eval_seed = eval_seed
         args.num_envs = n_envs
         args.cuda_device = cuda_device
         args.save_dir = task_config.get("save_dir", os.getcwd())
@@ -801,7 +813,7 @@ class _SharedWorldGroup:
 class VectorEnv:
     """RLinf bridge with globally indexed reset seeds.
 
-    task_config accepts task_name, env_cfg_type, source_root, save_dir,
+    task_config accepts task_name, env_cfg_type, eval_seed, source_root, save_dir,
     cuda_device, headless, random, max_episode_steps, action_dims, shared_world
     and shared_world_timeouts. shared_world_camera_mode defaults to tiled;
     per_camera creates one render product per lane and camera.
@@ -814,6 +826,7 @@ class VectorEnv:
     supports_shared_world_groups = True
 
     def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
+        _validate_eval_seed(task_config.get("eval_seed", 0))
         if n_envs <= 0 or len(env_seeds) != n_envs:
             raise ValueError("n_envs must be positive with one seed per slot")
         self.n_envs = n_envs

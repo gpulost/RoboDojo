@@ -31,11 +31,21 @@ class SeedManager:
     ):
         self.eval_seed = self.config.get("seed", 0)
         layout_dir = Path(ASSETS_PATH, "Eval_Layout", BENCHMARK, self.config_name, str(self.eval_seed))
+        if not layout_dir.is_dir():
+            raise FileNotFoundError(
+                f"RoboDojo layout directory does not exist: {layout_dir} "
+                f"(task={self.task_name}, config={self.config_name}, eval_seed={self.eval_seed})"
+            )
         pattern = re.compile(rf"{re.escape(self.task_name)}_\d+\.json")
         matching_files = sorted(
             [p for p in layout_dir.iterdir() if pattern.fullmatch(p.name)],
             key=lambda p: int(p.stem.rsplit("_", 1)[-1]),
         )
+        if not matching_files:
+            raise FileNotFoundError(
+                f"No RoboDojo layouts for task={self.task_name}, config={self.config_name}, "
+                f"eval_seed={self.eval_seed} in {layout_dir}"
+            )
 
         self.seed_info = {idx: {"scene_layout": str(path), "file_id": int(path.stem.rsplit("_", 1)[1])}
                           for idx, path in enumerate(matching_files)}

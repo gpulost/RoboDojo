@@ -208,7 +208,8 @@ def test_close_order_even_if_capture_fails(native, monkeypatch):
     assert events == ["capture", "replicator", "app"]
 
 
-def test_launch_precedes_simulator_import(monkeypatch, tmp_path):
+@pytest.mark.parametrize("eval_seed", [None, 0, 1, 2])
+def test_launch_precedes_simulator_import(monkeypatch, tmp_path, eval_seed):
     events = []
 
     class Launcher:
@@ -231,10 +232,17 @@ def test_launch_precedes_simulator_import(monkeypatch, tmp_path):
     monkeypatch.setitem(
         sys.modules, "src.collect_client.collect_env", SimpleNamespace(create_collect_env=create)
     )
-    monkeypatch.setattr(bridge, "_build_env_cfg", lambda args: events.append("config"))
+    def build(args):
+        assert args.eval_seed == (eval_seed if eval_seed is not None else 0)
+        events.append("config")
+
+    monkeypatch.setattr(bridge, "_build_env_cfg", build)
     monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("ROBODOJO_SOURCE_ROOT", str(tmp_path))
-    bridge.NativeEnv({"task_name": "pick"})
+    config = {"task_name": "pick"}
+    if eval_seed is not None:
+        config["eval_seed"] = eval_seed
+    bridge.NativeEnv(config)
     assert events == ["launch", "config"]
 
 
@@ -280,7 +288,8 @@ def test_vector_partial_reset_validation_and_global_seed_index(monkeypatch):
     assert [slot.closed for slot in env.envs] == [[False], [False]]
 
 
-def test_config_keeps_native_camera_and_pipeline_settings(monkeypatch, tmp_path):
+@pytest.mark.parametrize("eval_seed", [None, 0, 1, 2])
+def test_config_keeps_native_camera_and_pipeline_settings(monkeypatch, tmp_path, eval_seed):
     from pathlib import Path
 
     import yaml
@@ -329,17 +338,19 @@ def test_config_keeps_native_camera_and_pipeline_settings(monkeypatch, tmp_path)
             task_config_path=lambda directory, name: Path(directory) / f"{name}.yml",
         ),
     )
-    cfg = bridge._build_env_cfg(
-        SimpleNamespace(
+    args = SimpleNamespace(
             task="fill_pen_holder",
             env_cfg_type="arx_x5",
             num_envs=1,
             cuda_device=0,
             save_dir=str(tmp_path),
         )
-    )
+    if eval_seed is not None:
+        args.eval_seed = eval_seed
+    cfg = bridge._build_env_cfg(args)
     assert calls == ["randomization", "fill_pen_holder"]
     assert cfg.collect_cfg.save_dir == str(tmp_path)
+    assert cfg.collect_cfg.seed == cfg.eval_cfg.seed == (eval_seed if eval_seed is not None else 0)
     assert cfg.collect_cfg.num_envs == cfg.sim.scene.num_envs == 1
     assert cfg.sim.seed == [0]
     assert cfg.camera.default_frequency == 25

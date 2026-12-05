@@ -676,6 +676,9 @@ class SharedWorld(NativeEnv):
             info.update(capture_mode="zero_delay", **self._zero_delay_settings)
         if self.task_config.get("task_name"):
             info.update(task_name=self.task_config["task_name"], native_step_limit=int(self.env.step_lim))
+            seed_manager = getattr(self.env, "seed_manager", None)
+            if seed_manager is not None and hasattr(seed_manager, "eval_seed"):
+                info["eval_seed"] = seed_manager.eval_seed
             if self.task_config.get("shared_world_pool_audit", False) and all(self._initialized):
                 if self._cold_pool_audit is None:
                     from .pool_audit import read_native_pool
