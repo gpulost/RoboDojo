@@ -15,6 +15,7 @@ task_config:
   shared_world_log_monitor:
     directory: /absolute/path/to/private/world-logs
     fence_timeout_s: 5.0
+    max_bytes: 268435456  # per World, default 256 MiB
 ```
 
 Omit the option (or set it to `false`) to preserve the existing behavior. Each
@@ -57,3 +58,30 @@ continue inside that same vector. Separate owners are required for that
 isolation.
 
 An unterminated final ordinary line is preserved and counted as unknown rather than assumed to be an error or data loss. A complete, recognizable Kit Error/Fatal record without a final newline is still detected at EOF.
+
+The 256 MiB per-World default is a reliability guard for an explicit opt-in,
+not a guarantee suitable for arbitrary training duration: once the combined
+raw stdout/stderr bytes reach the limit, the gate fails closed and terminates
+that World. The receipt records the configured limit, observed/stored/discarded
+bytes and average observed bytes/second over the World lifetime; the latter is
+not a steady-state throughput estimate. Configure the limit for the workload,
+storage and number of Worlds; do not infer a safe long-run duration from a
+short probe. Observable bounded rotation or externally persisted logs would
+require a separate design and validation.
+
+Log records are recognized even when a prior native progress message lacks a
+newline and the exact tested Kit record follows it on the same byte line.
+Because stdout/stderr provide no authenticated source identity, a program that
+prints or quotes the same complete timestamp/severity/channel shape can trigger
+a conservative false positive. Partially emitted/unrecognized prefixes remain
+unknown; an Error not yet completely present before the fence can be detected
+later but cannot revoke an already returned result.
+
+Raw logs contain NUL-delimited binary fence bytes and may be reported as binary
+by text tools. Preserve them as evidence. An explicitly derived, separate view
+can remove only the markers matching the private receipt token and records both
+raw and view SHA256 values; the raw files are never changed:
+
+```bash
+python -m robodojo_runtime.render_log_view /private/world-dir /private/new-view-dir
+```

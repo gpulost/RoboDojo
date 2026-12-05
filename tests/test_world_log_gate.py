@@ -35,6 +35,19 @@ def log_worker(channel, config, n_envs):
             threading.Thread(target=emit_later, daemon=True).start()
         if method == 'warning':
             os.write(1, b'2026-12-05T00:00:00Z [4ms] [Warning] [omni.physx] example warning\n')
+        if method == 'close' and mode == 'slow_close':
+            channel.send((True, None))
+            os.close(1)
+            time.sleep(1)
+            return
+        if method == 'close' and mode == 'close_error':
+            channel.send((True, None))
+            os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.close] close failure\n')
+            time.sleep(.2)
+            return
+        if method == 'limit':
+            os.write(1, b'x' * 16384)
+            time.sleep(5)
         if method == 'early_eof':
             os.close(1)
             time.sleep(5)
@@ -501,3 +514,125 @@ def test_nonexistent_log_directory_fails_in_supervisor_without_worker(tmp_path):
     assert info.value.robodojo_failure['category'] == 'kit_log_gate'
     assert info.value.robodojo_failure['kit_severity'] == 'unknown'
     assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+
+
+@pytest.mark.parametrize('severity', ['Error', 'Fatal'])
+@pytest.mark.parametrize('message', [b'', b' message without newline'])
+def test_recognizable_unterminated_kit_error_cannot_pass_fence(tmp_path, severity, message):
+    import socket
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        marker = _marker(gate, 1)
+        os.write(err, f'2026-12-05T00:00:00Z [3ms] [{severity}] [omni.test]'.encode() + message)
+        os.write(out, marker)
+        os.write(err, marker)
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert f'Kit {severity}' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_close_ack_then_stdout_eof_during_slow_cleanup_is_not_error(tmp_path):
+    worker = SharedWorker(log_worker, cfg(tmp_path, 'slow_close'), 2)
+    start = time.monotonic()
+    worker.close(False)
+    assert 0.8 <= time.monotonic() - start < 4
+    receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
+    assert receipt['failure'] is None
+
+
+def test_close_error_after_ack_has_original_cause_and_failure_metadata(tmp_path):
+    worker = SharedWorker(log_worker, cfg(tmp_path, 'close_error'), 2)
+    with pytest.raises(KitLogGateError, match='close failure') as info:
+        worker.close(False)
+    assert info.value.robodojo_failure['category'] == 'kit_log_gate'
+    assert info.value.robodojo_failure['phase'] == 'close'
+    assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+    assert info.value.robodojo_failure['kit_severity'] == 'error'
+
+
+def test_kit_error_after_unterminated_native_progress_is_detected_before_fence(tmp_path):
+    import socket
+    from robodojo_runtime.world_log_gate import WorldLogGate
+
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        marker = _marker(gate, 1)
+        os.write(err, b'unterminated native progress: ')
+        record = b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] injected\n'
+        for i in range(0, len(record), 3):
+            os.write(err, record[i:i + 3])
+        os.write(out, marker)
+        os.write(err, marker)
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert 'Kit Error' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+    assert b'unterminated native progress: ' + record in (gate.directory / 'stderr.log').read_bytes()
+
+
+def test_per_world_byte_limit_fails_closed_and_reports_discard(tmp_path):
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path), max_bytes=128)
+    try:
+        os.write(gate._pipes['stdout'][1], b'abcdefgh\n' * 100)
+        deadline = time.monotonic() + 2
+        while gate.failure is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'max_bytes=128' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert sum(receipt['counts'].values()) == 128
+    assert sum(receipt['discarded'].values()) > 0
+    assert receipt['counts'] == receipt['stored']
+    assert (gate.directory / 'stdout.log').stat().st_size == 128
+
+
+@pytest.mark.parametrize('value', [0, -1, True, 1.5, 2**40 + 1])
+def test_invalid_log_byte_limits_rejected(tmp_path, value):
+    with pytest.raises(ValueError, match='max_bytes'):
+        log_gate_config({'shared_world_log_monitor': {'directory': str(tmp_path), 'max_bytes': value}})
+
+
+def test_byte_limit_reaches_owner_and_invalidates_world(tmp_path):
+    config = cfg(tmp_path)
+    config['shared_world_log_monitor']['max_bytes'] = 4096
+    worker = SharedWorker(log_worker, config, 2)
+    with pytest.raises(KitLogGateError, match='byte limit exceeded') as info:
+        worker.call('limit')
+    assert info.value.robodojo_failure['category'] == 'kit_log_gate'
+    assert info.value.robodojo_failure['kit_severity'] == 'unknown'
+    assert info.value.robodojo_failure['cleanup_status'] == 'completed'
+    worker.close(False)
+
+
+def test_marker_free_view_is_separate_and_preserves_raw_bytes(tmp_path):
+    import hashlib
+    from robodojo_runtime.render_log_view import render
+    token = 'a' * 32
+    marker = b'\x00RLG:' + token.encode() + b':0000000000000001\x00'
+    near = b'\x00RLG:' + token.encode() + b':000000000000000z\x00'
+    raw = b'hello\xff' + marker + b'world\n' + near + b'end'
+    source = tmp_path / 'raw'
+    target = tmp_path / 'view'
+    source.write_bytes(raw)
+    info = render(source, target, token, chunk_size=7)
+    assert source.read_bytes() == raw
+    assert target.read_bytes() == b'hello\xffworld\n' + near + b'end'
+    assert info['raw_sha256'] == hashlib.sha256(raw).hexdigest()
+    assert info['removed_fence_markers'] == 1

@@ -178,6 +178,13 @@ class _FencedFramedSocket(FramedSocket):
         self._sequence = 0
         self._broken = False
 
+    def recv(self, deadline=None):
+        value = super().recv(deadline)
+        if isinstance(value, tuple) and value and value[0] == 'close':
+            # Tell the supervisor before the worker starts normal close cleanup.
+            self._fence_sock.sendall(b'C')
+        return value
+
     def send(self, value, deadline=None):
         if isinstance(value, tuple) and len(value) >= 2 and isinstance(value[0], bool):
             if self._broken:
@@ -355,7 +362,7 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
             gate, child_gate = socket.socketpair()
             with gate, child_gate:
                 if log_config is not None:
-                    log_gate = WorldLogGate(log_config['directory'], log_config['world_save_dir'])
+                    log_gate = WorldLogGate(log_config['directory'], log_config['world_save_dir'], log_config['max_bytes'])
                 live = context.Process(
                     target=_start_live,
                     args=(child_gate, sock, worker, n_envs, os.getpid(),
@@ -395,31 +402,42 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                 if gate in ready and cancellation.isdisjoint(ready) and (log_gate is None or not log_gate.failure) and gate.recv(1) == b"R":
                     owns_group = True
                     gate.sendall(b"S")
+                    close_started = False
                     while True:
                         ready = wait(watch)
-                        if log_gate is not None and log_gate.fence_signal in ready:
-                            if log_gate.consume_fence_failure():
-                                error = (f"RoboDojo log gate: {log_gate.failure}" if log_gate.failure else
-                                         "RoboDojo log gate: log fence acknowledgement failed or timed out")
+                        if log_gate is not None and log_gate.signal in ready:
+                            if log_gate.failure:
+                                error = f"RoboDojo log gate: {log_gate.failure}"
                                 abort = True
                                 break
-                            # A clean worker closes this channel before its pidfd is
-                            # readable. Stop watching EOF; wait for actual exit.
-                            watch.remove(log_gate.fence_signal)
-                            if not set(ready).intersection(cancellation | {pidfd, log_gate.signal}):
-                                continue
+                            # A close notification can race the pipe EOF event.
+                            if log_gate.fence_signal in watch:
+                                ready.extend(x for x in wait([log_gate.fence_signal], timeout=.25) if x not in ready)
+                        if log_gate is not None and log_gate.fence_signal in ready:
+                            commands = log_gate.consume_fence_failure()
+                            if commands:
+                                if any(byte not in (ord('C'), ord('!')) for byte in commands) or b'!' in commands:
+                                    error = (f"RoboDojo log gate: {log_gate.failure}" if log_gate.failure else
+                                             "RoboDojo log gate: log fence acknowledgement failed or timed out")
+                                    abort = True
+                                    break
+                                if b'C' in commands:
+                                    close_started = True
+                            else:
+                                # A clean worker closes this channel before its pidfd is readable.
+                                watch.remove(log_gate.fence_signal)
                         if log_gate is not None and log_gate.signal in ready:
                             log_gate.consume_signal()
                             if log_gate.failure:
                                 error = f"RoboDojo log gate: {log_gate.failure}"
                                 abort = True
                                 break
-                            if log_gate.closed_streams and not wait([pidfd], timeout=.25):
+                            if log_gate.closed_streams and not close_started and not wait([pidfd], timeout=.25):
                                 error = "RoboDojo log gate: inherited log stream closed while World is alive"
                                 abort = True
                                 break
-                            if not set(ready).intersection(cancellation | {pidfd}):
-                                continue
+                        if not set(ready).intersection(cancellation | {pidfd}):
+                            continue
                         abort = not cancellation.isdisjoint(ready)
                         break
                 elif log_gate is not None and log_gate.failure:
@@ -666,6 +684,11 @@ class SharedWorker:
                 raise RuntimeError("RoboDojo shared worker exited before acknowledging close") from error
             raise
         self._shutdown(force=False)
+        if self._log_failure:
+            error = KitLogGateError(self._log_failure)
+            record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
+                           cleanup_status="completed", kit_severity=_gate_severity(self._log_failure))
+            raise error
 
     def _abort(self, original_error):
         try:
@@ -699,11 +722,9 @@ class SharedWorker:
                 exitcode, error = status.recv(time.monotonic() + 1)
                 if error and error.startswith("RoboDojo log gate:"):
                     self._log_failure = error
-                    if not force:
-                        raise KitLogGateError(error)
                 elif error:
                     raise RuntimeError(error)
-                if not force and exitcode:
+                if not force and exitcode and not self._log_failure:
                     raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
         except BaseException as error:
             # Publish failure before signalling completion to concurrent close().

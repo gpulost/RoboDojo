@@ -20,39 +20,65 @@ from contextlib import contextmanager, suppress
 _CHUNK = 65536
 _MAX_LINE = 1048576
 _QUEUE_CHUNKS = 256
+_DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 
 
 def kit_severity(line):
-    """Recognize only the Kit timestamp/elapsed/severity/channel format tested on Isaac 5.1."""
-    fields = line.decode('utf-8', errors='replace').rstrip('\r\n').split(' ', 4)
-    if len(fields) != 5:
-        return None
-    stamp, elapsed, severity, channel, _ = fields
-    if not (len(stamp) >= 20 and stamp[4:5] == '-' and stamp[10:11] == 'T' and stamp.endswith('Z')):
-        return None
-    if not (elapsed.startswith('[') and elapsed.endswith('ms]') and
-            elapsed[1:-3].replace(',', '').isdigit()):
-        return None
-    if severity not in ('[Verbose]', '[Info]', '[Warning]', '[Error]', '[Fatal]'):
-        return None
-    if not (channel.startswith('[') and channel.endswith(']') and len(channel) > 2):
-        return None
-    return severity[1:-1]
+    """Find tested Kit timestamp/elapsed/severity/channel records within a byte line.
+
+    A prior progress message may lack a newline. Unknown text stays unknown.
+    A quoted or fabricated record with the exact same framing is indistinguishable
+    from a genuine Kit record in stdout/stderr and can conservatively fail closed.
+    """
+    text = line.decode('utf-8', errors='replace').rstrip('\r\n')
+    position = 0
+    found = None
+    while True:
+        suffix = text.find('Z [', position)
+        if suffix < 0:
+            return found
+        position = suffix + 1
+        start = suffix - 19
+        if start < 0:
+            continue
+        fields = text[start:].split(' ', 4)
+        if len(fields) < 4:
+            continue
+        stamp, elapsed, severity, channel = fields[:4]
+        if not (len(stamp) == 20 and stamp[4:5] == '-' and stamp[7:8] == '-' and
+                stamp[10:11] == 'T' and stamp[13:14] == ':' and stamp[16:17] == ':' and
+                stamp.endswith('Z') and all(stamp[i].isdigit() for i in
+                (0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18))):
+            continue
+        if not (elapsed.startswith('[') and elapsed.endswith('ms]') and
+                elapsed[1:-3].replace(',', '').isdigit()):
+            continue
+        if severity not in ('[Verbose]', '[Info]', '[Warning]', '[Error]', '[Fatal]'):
+            continue
+        if not (channel.startswith('[') and channel.endswith(']') and len(channel) > 2):
+            continue
+        level = severity[1:-1]
+        if level in ('Error', 'Fatal'):
+            return level
+        found = level
 
 
 def log_gate_config(config):
     value = config.get('shared_world_log_monitor', False)
     if value is False:
         return None
-    if not isinstance(value, dict) or set(value) - {'directory', 'fence_timeout_s'} or 'directory' not in value:
-        raise ValueError('shared_world_log_monitor must be false or a mapping with directory and optional fence_timeout_s')
+    if not isinstance(value, dict) or set(value) - {'directory', 'fence_timeout_s', 'max_bytes'} or 'directory' not in value:
+        raise ValueError('shared_world_log_monitor must contain directory and optional fence_timeout_s/max_bytes')
     path = value['directory']
     if not isinstance(path, str) or not path or not os.path.isabs(path):
         raise ValueError('shared_world_log_monitor.directory must be an absolute directory')
     timeout = value.get('fence_timeout_s', 5.0)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 300:
         raise ValueError('shared_world_log_monitor.fence_timeout_s must be in (0, 300]')
-    return {'directory': path, 'fence_timeout_s': float(timeout),
+    limit = value.get('max_bytes', _DEFAULT_MAX_BYTES)
+    if type(limit) is not int or not 0 < limit <= 2**40:
+        raise ValueError('shared_world_log_monitor.max_bytes must be an integer in (0, 2**40]')
+    return {'directory': path, 'fence_timeout_s': float(timeout), 'max_bytes': limit,
             'world_save_dir': str(config.get('save_dir', ''))}
 
 
@@ -68,7 +94,7 @@ def _write_all(f, data):
 class WorldLogGate:
     """One supervisor only: nonblocking readers + bounded asynchronous disk writer."""
 
-    def __init__(self, directory, world_save_dir=""):
+    def __init__(self, directory, world_save_dir="", max_bytes=_DEFAULT_MAX_BYTES):
         # Filesystem operations must not stall the supervisor indefinitely.
         created, errors = [], []
         def create_directory():
@@ -95,7 +121,11 @@ class WorldLogGate:
         self._lock = threading.Lock()
         self.failure = None
         self.closed_streams = set()
+        self.max_bytes = max_bytes
+        self.started_monotonic = time.monotonic()
         self.counts = {'stdout': 0, 'stderr': 0}
+        self.observed = {'stdout': 0, 'stderr': 0}
+        self.discarded = {'stdout': 0, 'stderr': 0}
         self.stored = {'stdout': 0, 'stderr': 0}
         self.live_pid = None
         self.live_start_ticks = None
@@ -171,19 +201,34 @@ class WorldLogGate:
                             self.closed_streams.add(name)
                         self._notify()
                         continue
-                    self.counts[name] += len(data)
-                    try:
-                        self._events.put_nowait((name, data))
-                    except queue.Full:
-                        self._fail('log writer queue overflow; stream evidence incomplete')
+                    self.observed[name] += len(data)
+                    remaining = max(0, self.max_bytes - sum(self.counts.values()))
+                    accepted, dropped = data[:remaining], len(data) - min(len(data), remaining)
+                    self.counts[name] += len(accepted)
+                    self.discarded[name] += dropped
+                    if accepted:
+                        try:
+                            self._events.put_nowait((name, accepted))
+                        except queue.Full:
+                            self._fail('log writer queue overflow; stream evidence incomplete')
+                    if dropped:
+                        self._fail(f'World log byte limit exceeded: max_bytes={self.max_bytes}; '
+                                   'subsequent bytes were discarded while stopping')
                     buf = buffers[name]
-                    buf.extend(data)
+                    buf.extend(accepted)
                     while True:
                         marker = buf.find(self._fence_prefix)
                         newline = buf.find(b'\n')
                         if marker >= 0 and (newline < 0 or marker < newline):
                             if len(buf) < marker + self._fence_length:
                                 break
+                            # Kit may write a complete severity/channel prefix
+                            # without a newline. Do not acknowledge it as safe.
+                            pending_line = bytes(buf[:marker])
+                            pending_level = kit_severity(pending_line)
+                            if pending_level in ('Error', 'Fatal'):
+                                self._fail(f'Kit {pending_level} on {name}: '
+                                           f'{pending_line.decode("utf-8", errors="replace").strip()[:512]}')
                             raw = bytes(buf[marker + len(self._fence_prefix):marker + self._fence_length - 1])
                             if buf[marker + self._fence_length - 1] != 0:
                                 self._fail('malformed log fence marker')
@@ -251,8 +296,13 @@ class WorldLogGate:
             for stream, count in self.counts.items():
                 if self.stored[stream] != count:
                     self._fail(f'{stream} log byte count mismatch')
+            elapsed = max(0.0, time.monotonic() - self.started_monotonic)
             receipt = {'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
-                       'supervisor_pid': os.getpid(), 'world_save_dir': self.world_save_dir, 'counts': self.counts,
+                       'elapsed_s': elapsed, 'observed_bytes_per_s': (sum(self.observed.values()) / elapsed if elapsed else None),
+                       'fence_token': self.fence_token.decode('ascii'),
+                       'supervisor_pid': os.getpid(), 'world_save_dir': self.world_save_dir,
+                       'max_bytes': self.max_bytes, 'observed': self.observed,
+                       'discarded': self.discarded, 'counts': self.counts,
                        'stored': self.stored, 'unknown_lines': self.unknown_lines,
                        'unterminated_lines': self.unterminated_lines,
                        'severity_counts': self.severity_counts, 'failure': self.failure,
