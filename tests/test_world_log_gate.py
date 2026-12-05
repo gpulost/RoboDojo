@@ -339,6 +339,74 @@ def test_repeated_fences_do_not_rescan_entire_unterminated_line(tmp_path, monkey
         assert gate.finish(None) is None
 
 
+def test_overlong_line_and_fence_same_read_fail_before_ack_queue(tmp_path, monkeypatch):
+    import socket
+    import robodojo_runtime.world_log_gate as module
+    monkeypatch.setattr(module, '_MAX_LINE', 128)
+    gate = module.WorldLogGate(str(tmp_path))
+    real_put = gate._events.put_nowait
+    observed = []
+    def inspect_put(item):
+        if item[0] == 'fence':
+            observed.append(gate.failure)
+        return real_put(item)
+    monkeypatch.setattr(gate._events, 'put_nowait', inspect_put)
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        marker = _marker(gate, 1)
+        os.write(out, marker)
+        os.write(err, b'x' * 140 + marker)
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert 'log line exceeded' in gate.failure
+        assert observed and all(x and 'log line exceeded' in x for x in observed)
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+    assert (gate.directory / 'stderr.log').read_bytes() == b'x' * 140 + marker
+
+
+def test_overlong_line_before_incomplete_fence_fails_immediately(tmp_path, monkeypatch):
+    import robodojo_runtime.world_log_gate as module
+    monkeypatch.setattr(module, '_MAX_LINE', 128)
+    gate = module.WorldLogGate(str(tmp_path))
+    try:
+        err = gate._pipes['stderr'][1]
+        os.write(err, b'x' * 140 + _marker(gate, 1)[:20])
+        deadline = time.monotonic() + 2
+        while gate.failure is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert 'log line exceeded' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_partial_fence_bytes_do_not_count_as_application_line(tmp_path, monkeypatch):
+    import struct
+    import robodojo_runtime.world_log_gate as module
+    monkeypatch.setattr(module, '_MAX_LINE', 128)
+    gate = module.WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        marker = _marker(gate, 1)
+        os.write(out, marker)
+        os.write(err, b'x' * 120 + marker[:20])
+        time.sleep(.1)
+        assert gate.failure is None
+        os.write(err, marker[20:])
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        assert gate.failure is None
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is None
+
+
 def test_overlong_line_completed_after_fence_fails_closed(tmp_path, monkeypatch):
     import socket
     import struct

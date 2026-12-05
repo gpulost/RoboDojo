@@ -222,6 +222,10 @@ class WorldLogGate:
                         marker = buf.find(self._fence_prefix)
                         newline = buf.find(b'\n')
                         if marker >= 0 and (newline < 0 or marker < newline):
+                            # A long unterminated line and its fence may arrive
+                            # in the same read. Fail before queueing either ACK.
+                            if marker > _MAX_LINE:
+                                self._fail(f'{name} log line exceeded {_MAX_LINE} bytes')
                             if len(buf) < marker + self._fence_length:
                                 break
                             # Kit may write a complete severity/channel prefix
@@ -255,7 +259,7 @@ class WorldLogGate:
                             continue
                         if newline < 0:
                             break
-                        if newline + 1 > _MAX_LINE:
+                        if newline > _MAX_LINE:
                             self._fail(f'{name} log line exceeded {_MAX_LINE} bytes')
                         line = bytes(buf[:newline + 1])
                         del buf[:newline + 1]
@@ -267,7 +271,17 @@ class WorldLogGate:
                             self.severity_counts[level] += 1
                         if level in ('Error', 'Fatal'):
                             self._fail(f'Kit {level} on {name}: {line.decode("utf-8", errors="replace").strip()[:512]}')
-                    if len(buf) > _MAX_LINE:
+                    # An incomplete gate marker is not application line data.
+                    partial_marker = buf.find(self._fence_prefix)
+                    line_bytes = (partial_marker if partial_marker >= 0 and
+                                  len(buf) < partial_marker + self._fence_length else len(buf))
+                    if partial_marker < 0 and line_bytes > _MAX_LINE:
+                        # The marker prefix itself can be split across reads.
+                        for size in range(min(len(self._fence_prefix) - 1, len(buf)), 0, -1):
+                            if buf[-size:] == self._fence_prefix[:size]:
+                                line_bytes -= size
+                                break
+                    if line_bytes > _MAX_LINE:
                         self._fail(f'{name} log line exceeded {_MAX_LINE} bytes')
                         buf.clear()
                         fence_scan_start[name] = 0
