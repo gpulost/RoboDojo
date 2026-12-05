@@ -22,6 +22,10 @@ _CHUNK = 65536
 _MAX_LINE = 1048576
 _QUEUE_CHUNKS = 256
 _DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+# Longer than the largest accepted timestamp/elapsed/severity/channel header.
+# Retaining this overlap detects a header split by a fence without rescanning
+# the whole earlier unterminated line on every RPC.
+_KIT_HEADER_OVERLAP = 1024
 _KIT_RECORD = re.compile(
     rb'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
     rb'(?:\.[0-9]{1,9})?Z \[[0-9][0-9,]{0,31}ms\] '
@@ -154,11 +158,13 @@ class WorldLogGate:
     def _read(self):
         selector = selectors.DefaultSelector()
         buffers = {}
+        fence_scan_start = {}
         try:
             for name, (readfd, _) in self._pipes.items():
                 os.set_blocking(readfd, False)
                 selector.register(readfd, selectors.EVENT_READ, name)
                 buffers[name] = bytearray()
+                fence_scan_start[name] = 0
             while selector.get_map():
                 for key, _ in selector.select(.1):
                     name = key.data
@@ -209,7 +215,7 @@ class WorldLogGate:
                                 break
                             # Kit may write a complete severity/channel prefix
                             # without a newline. Do not acknowledge it as safe.
-                            pending_line = bytes(buf[:marker])
+                            pending_line = bytes(buf[fence_scan_start[name]:marker])
                             pending_level = kit_severity(pending_line)
                             if pending_level in ('Error', 'Fatal'):
                                 self._fail(f'Kit {pending_level} on {name}: '
@@ -223,6 +229,7 @@ class WorldLogGate:
                             except ValueError:
                                 self._fail('malformed log fence sequence')
                                 break
+                            fence_scan_start[name] = max(0, marker - _KIT_HEADER_OVERLAP)
                             del buf[marker:marker + self._fence_length]
                             seen = self._fences.setdefault(sequence, set())
                             if name in seen:
@@ -239,6 +246,7 @@ class WorldLogGate:
                             break
                         line = bytes(buf[:newline + 1])
                         del buf[:newline + 1]
+                        fence_scan_start[name] = max(0, fence_scan_start[name] - newline - 1)
                         level = kit_severity(line)
                         if level is None:
                             self.unknown_lines[name] += 1
@@ -249,6 +257,7 @@ class WorldLogGate:
                     if len(buf) > _MAX_LINE:
                         self._fail(f'{name} log line exceeded {_MAX_LINE} bytes')
                         buf.clear()
+                        fence_scan_start[name] = 0
         except BaseException as exc:
             self._fail(f'log reader failed: {type(exc).__name__}: {exc}')
         finally:

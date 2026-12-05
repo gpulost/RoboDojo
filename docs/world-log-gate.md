@@ -82,6 +82,9 @@ prints or quotes the same complete timestamp/severity/channel shape can trigger
 a conservative false positive. Partially emitted/unrecognized prefixes remain
 unknown; an Error not yet completely present before the fence can be detected
 later but cannot revoke an already returned result.
+For repeated fences on one unterminated line, recognition retains an overlap
+larger than the maximum supported header; byte searches and storage still have
+costs dependent on the length of the outstanding line.
 
 Raw logs contain NUL-delimited binary fence bytes and may be reported as binary
 by text tools. Preserve them as evidence. An explicitly derived, separate view

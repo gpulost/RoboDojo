@@ -271,6 +271,53 @@ def test_partial_line_crosses_fence_and_later_error_invalidates(tmp_path):
         assert gate.finish(None) is not None
 
 
+def test_fragmented_error_crossing_two_fences_is_detected_without_newline(tmp_path):
+    import socket
+    import struct
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        os.write(err, b'x' * 20000 + b'2026-12-05T00:00:00.123Z [3ms] [Err')
+        os.write(out, _marker(gate, 1)); os.write(err, _marker(gate, 1))
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        os.write(err, b'or] [omni.test]')
+        os.write(out, _marker(gate, 2)); os.write(err, _marker(gate, 2))
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert 'Kit Error' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
+def test_repeated_fences_do_not_rescan_entire_unterminated_line(tmp_path, monkeypatch):
+    import struct
+    import robodojo_runtime.world_log_gate as module
+    original, lengths = module.kit_severity, []
+    def measured(line):
+        lengths.append(len(line))
+        return original(line)
+    monkeypatch.setattr(module, 'kit_severity', measured)
+    gate = module.WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        os.write(err, b'x' * 300000)
+        for i in range(1, 5):
+            os.write(out, _marker(gate, i)); os.write(err, _marker(gate, i))
+            gate.fence_child.settimeout(2)
+            assert gate.fence_child.recv(8) == struct.pack('!Q', i)
+        assert max(lengths) >= 300000
+        assert sum(length > module._KIT_HEADER_OVERLAP for length in lengths) == 1
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is None
+
+
 def test_overlong_unterminated_line_fails_closed(tmp_path):
     from robodojo_runtime.world_log_gate import WorldLogGate
 
