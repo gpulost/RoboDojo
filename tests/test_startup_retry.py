@@ -553,3 +553,27 @@ def test_close_after_replacement_reset_blocks_following_observation():
         with pytest.raises(RuntimeError, match="closed"):
             rpc.result(5)
     assert [method for method, _ in owners[1].calls] == ["reset"]
+
+
+@pytest.mark.parametrize("value", [None, 1, [], {}])
+def test_invalid_kit_args_rejected_before_shell_parsing(monkeypatch, value):
+    import shlex
+
+    monkeypatch.setattr(shlex, "split", lambda _: pytest.fail("invalid option reached shlex"))
+    with pytest.raises(ValueError, match="kit_args to be a string"):
+        create_env(kit_args=value)
+
+
+@pytest.mark.parametrize("monitor", [
+    {"retention": "rolling", "directory": None},
+    {"retention": "rolling", "directory": "relative"},
+    {"retention": "rolling"},
+    {"retention": "rolling", "directory": "/tmp", "unknown": 1},
+    {"retention": "rolling", "directory": "/tmp", "max_bytes": 0},
+])
+def test_invalid_log_gate_config_rejected_before_creating_artifacts(monkeypatch, monitor):
+    from robodojo_runtime.startup_retry import InitialWorldLogs
+
+    monkeypatch.setattr(InitialWorldLogs, "prepare", lambda *_: pytest.fail("invalid config reached filesystem"))
+    with pytest.raises(ValueError, match="shared_world_log_monitor"):
+        create_env(shared_world_log_monitor=monitor)

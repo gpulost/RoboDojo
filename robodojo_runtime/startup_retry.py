@@ -24,11 +24,16 @@ def validate_startup_retry(config):
         seed = config.get("layout_rng_seed")
         if config.get("random") and (type(seed) is not int or seed < 0):
             raise ValueError("shared_world_startup_retry with random=true requires layout_rng_seed")
-        options = shlex.split(config.get("kit_args", ""))
+        kit_args = config.get("kit_args", "")
+        if not isinstance(kit_args, str):
+            raise ValueError("shared_world_startup_retry requires kit_args to be a string")
+        options = shlex.split(kit_args)
         if any(arg.split("=", 1)[0].lstrip("-") == "/log/file" for arg in options):
             raise ValueError("shared_world_startup_retry cannot reuse an explicit Kit /log/file across attempts")
-        monitor = config.get("shared_world_log_monitor")
-        if not isinstance(monitor, dict) or monitor.get("retention") != "rolling":
+        from robodojo_runtime.world_log_gate import log_gate_config
+
+        monitor = log_gate_config(config)
+        if monitor is None or monitor["retention"] != "rolling":
             raise ValueError("shared_world_startup_retry requires an explicit rolling shared_world_log_monitor")
     return enabled
 
