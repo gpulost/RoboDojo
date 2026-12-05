@@ -5,7 +5,10 @@ all Kit logging: only stdout/stderr inherited by the World's spawn process and
 its descendants, and only the tested Isaac 5.1 timestamp + elapsed-ms +
 severity + channel text format, are interpreted. Unknown lines remain in the
 original stream files and are counted, not labeled as errors. A Kit sink or
-descendant that redirects its streams elsewhere is outside the gate.
+descendant that redirects its streams elsewhere is outside the gate. If a
+World replaces or closes its inherited stdout/stderr, loss of coverage is
+treated as a failure and the World is stopped. Whether Isaac 5.1 does this
+in every deployment is not established by the CPU tests.
 
 Set an existing, writable, absolute private directory visible to each local or
 Ray actor:
@@ -68,6 +71,9 @@ not a steady-state throughput estimate. Configure the limit for the workload,
 storage and number of Worlds; do not infer a safe long-run duration from a
 short probe. Observable bounded rotation or externally persisted logs would
 require a separate design and validation.
+Each RPC itself adds 110 raw marker bytes. At 20 RPC/s this alone is about
+181 MiB per World per day, filling the default cap in roughly 1.4 days;
+application output adds to this rate.
 
 Log records are recognized even when a prior native progress message lacks a
 newline and the exact tested Kit record follows it on the same byte line.
@@ -85,6 +91,14 @@ raw and view SHA256 values; the raw files are never changed:
 ```bash
 python -m robodojo_runtime.render_log_view /private/world-dir /private/new-view-dir
 ```
+
+Receipt creation happens after bounded reader/writer finalization and publishes
+through an atomic replacement. If receipt storage blocks or fails, the owner
+fails closed; an absent receipt or an `alive` thread flag means evidence may be
+incomplete. `live_pid` or `live_start_ticks` may be null if process identity
+could not be acquired. The receipt is a bounded snapshot, not a claim that all
+external sinks or supervisor failure paths were visible.
+
 # Timestamp parsing boundary
 
 The stream parser accepts ISO UTC timestamps with no fractional seconds or

@@ -314,6 +314,62 @@ def _signal_group(pgid, sig):
         pass
 
 
+def _owned_tracker_identity():
+    """Only identify a tracker actually created by this supervisor process."""
+    from multiprocessing import resource_tracker
+    tracker = resource_tracker._resource_tracker
+    with tracker._lock:
+        if tracker._pid is None:
+            return None  # Inherited tracker belongs to another process.
+        pid, fd = tracker._pid, tracker._fd
+        with open(f'/proc/{pid}/stat', encoding='utf-8') as stream:
+            fields = stream.read().rsplit(')', 1)[1].split()
+        if int(fields[1]) != os.getpid():
+            raise RuntimeError('resource tracker is not owned by this supervisor')
+        return pid, int(fields[19]), fd
+
+
+def _detach_owned_tracker(identity):
+    """Drop only our writer fd; pidfd allows bounded cleanup without PID reuse."""
+    if identity is None:
+        return None
+    from multiprocessing import resource_tracker
+    tracker = resource_tracker._resource_tracker
+    pid, start, fd = identity
+    with tracker._lock:
+        if tracker._pid != pid or tracker._fd != fd:
+            raise RuntimeError('resource tracker ownership changed')
+        pidfd = open_pidfd(pid)
+        try:
+            with open(f'/proc/{pid}/stat', encoding='utf-8') as stream:
+                fields = stream.read().rsplit(')', 1)[1].split()
+            if int(fields[1]) != os.getpid() or int(fields[19]) != start:
+                raise RuntimeError('resource tracker process identity changed')
+            os.close(fd)
+            tracker._fd = None
+            tracker._pid = None
+            return pidfd
+        except BaseException:
+            os.close(pidfd)
+            raise
+
+
+def _finish_owned_tracker(identity, pidfd):
+    if pidfd is None:
+        return
+    pid = identity[0]
+    try:
+        if not wait([pidfd], timeout=.25):
+            _signal_pidfd(pidfd, signal.SIGKILL)
+            if not wait([pidfd], timeout=_KILL_GRACE):
+                raise TimeoutError('owned resource tracker did not exit after SIGKILL')
+            raise TimeoutError('owned resource tracker required SIGKILL during cleanup')
+    finally:
+        with suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        os.close(pidfd)
+
+
 def _reap_live_tree(process, pidfd, owns_group, abort):
     if owns_group:
         # No Process polling, joining or child launch precedes these signals.
@@ -342,9 +398,10 @@ def _reap_live_tree(process, pidfd, owns_group, abort):
 
 def _supervise(control, sock, worker, n_envs, log_config=None):
     process = pidfd = owner_pidfd = log_gate = None
+    tracker_identity = tracker_pidfd = None
     owns_group = False
     abort = True
-    exitcode = error = live_pid = live_start_ticks = None
+    exitcode = error = live_pid = live_start_ticks = cleanup_error = None
     with control, sock:
         try:
             owner_pid = multiprocessing.parent_process().pid
@@ -363,6 +420,9 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
             with gate, child_gate:
                 if log_config is not None:
                     log_gate = WorldLogGate(log_config['directory'], log_config['world_save_dir'], log_config['max_bytes'])
+                    from multiprocessing import resource_tracker
+                    resource_tracker.ensure_running()
+                    tracker_identity = _owned_tracker_identity()
                 live = context.Process(
                     target=_start_live,
                     args=(child_gate, sock, worker, n_envs, os.getpid(),
@@ -370,22 +430,31 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                           log_gate.fence_token if log_gate else None,
                           log_config['fence_timeout_s'] if log_gate else None),
                 )
-                if log_config is None:
-                    live.start()
-                else:
-                    # This is a dedicated spawn supervisor, not the trainer. Redirect
-                    # before starting the child so Python spawn output is captured too.
-                    previous = os.environ.get('PYTHONUNBUFFERED')
-                    try:
-                        os.environ['PYTHONUNBUFFERED'] = '1'
-                        with log_gate.redirect_spawn():
-                            live.start()
-                    finally:
-                        if previous is None:
-                            os.environ.pop('PYTHONUNBUFFERED', None)
-                        else:
-                            os.environ['PYTHONUNBUFFERED'] = previous
-                process = live
+                try:
+                    if log_config is None:
+                        live.start()
+                    else:
+                        # Redirect before starting the child so Python spawn
+                        # output is captured, in this dedicated supervisor only.
+                        previous = os.environ.get('PYTHONUNBUFFERED')
+                        try:
+                            os.environ['PYTHONUNBUFFERED'] = '1'
+                            with log_gate.redirect_spawn():
+                                live.start()
+                        finally:
+                            if previous is None:
+                                os.environ.pop('PYTHONUNBUFFERED', None)
+                            else:
+                                os.environ['PYTHONUNBUFFERED'] = previous
+                finally:
+                    # A patched or interrupted start can raise after launching
+                    # a child. Retain it for the same bounded cleanup path.
+                    if live.pid is not None:
+                        process = live
+                        live_pid = live.pid
+                if log_gate is not None:
+                    # spawn may replace a tracker that died after the precheck.
+                    tracker_identity = _owned_tracker_identity()
                 live_pid = process.pid
                 if log_gate is not None:
                     with open(f'/proc/{live_pid}/stat', encoding='utf-8') as stat:
@@ -417,8 +486,9 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                             commands = log_gate.consume_fence_failure()
                             if commands:
                                 if any(byte not in (ord('C'), ord('!')) for byte in commands) or b'!' in commands:
-                                    error = (f"RoboDojo log gate: {log_gate.failure}" if log_gate.failure else
-                                             "RoboDojo log gate: log fence acknowledgement failed or timed out")
+                                    if not log_gate.failure:
+                                        log_gate._fail("log fence acknowledgement failed or timed out")
+                                    error = f"RoboDojo log gate: {log_gate.failure}"
                                     abort = True
                                     break
                                 if b'C' in commands:
@@ -433,7 +503,8 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                                 abort = True
                                 break
                             if log_gate.closed_streams and not close_started and not wait([pidfd], timeout=.25):
-                                error = "RoboDojo log gate: inherited log stream closed while World is alive"
+                                log_gate._fail("inherited log stream closed while World is alive")
+                                error = f"RoboDojo log gate: {log_gate.failure}"
                                 abort = True
                                 break
                         if not set(ready).intersection(cancellation | {pidfd}):
@@ -443,12 +514,21 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                 elif log_gate is not None and log_gate.failure:
                     error = f"RoboDojo log gate: {log_gate.failure}"
         except Exception as failure:
+            if log_gate is not None and process is None:
+                log_gate._fail(f"setup failed: {type(failure).__name__}: {failure}")
             error = (f"RoboDojo log gate: setup failed: {failure}" if log_config is not None and process is None
                      else f"RoboDojo shared worker supervisor failed: {failure}")
         finally:
             sock.close()
             if owner_pidfd is not None:
                 os.close(owner_pidfd)
+            if log_gate is not None:
+                try:
+                    # Also discover a tracker created during a failed spawn.
+                    tracker_identity = _owned_tracker_identity()
+                    tracker_pidfd = _detach_owned_tracker(tracker_identity)
+                except Exception as failure:
+                    cleanup_error = f'owned resource tracker detach failed: {failure}'
             if process is not None:
                 try:
                     if pidfd is None:  # Native startup is still gated.
@@ -457,20 +537,25 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
                     else:
                         exitcode = _reap_live_tree(process, pidfd, owns_group, abort)
                 except Exception as failure:
-                    error = str(failure)
+                    cleanup_error = cleanup_error or str(failure)
                 finally:
                     if pidfd is not None:
                         os.close(pidfd)
+            if tracker_pidfd is not None:
+                try:
+                    _finish_owned_tracker(tracker_identity, tracker_pidfd)
+                except Exception as failure:
+                    cleanup_error = cleanup_error or str(failure)
             if log_gate is not None:
                 try:
-                    gate_error = log_gate.finish(live_pid, live_start_ticks)
-                    if gate_error and error is None:
+                    gate_error = log_gate.finish(live_pid, live_start_ticks, cleanup_error)
+                    if gate_error:
                         error = f"RoboDojo log gate: {gate_error}"
                 except Exception as failure:
-                    if error is None:
-                        error = f"RoboDojo log gate: monitor cleanup failed: {failure}"
+                    cleanup_error = cleanup_error or f"monitor cleanup failed: {failure}"
+                    error = error or f"RoboDojo log gate: monitor cleanup failed: {failure}"
             try:
-                FramedSocket(control).send((exitcode, error), time.monotonic() + 1)
+                FramedSocket(control).send((exitcode, error, cleanup_error), time.monotonic() + 1)
             except (EOFError, OSError):
                 pass  # The caller may have exited before the tree was reaped.
 
@@ -600,7 +685,7 @@ class SharedWorker:
                 self._closed = True
             cleaned = self._abort(error) if not closing else False
             if closing:
-                raise RuntimeError("RoboDojo shared world was closed during the call") from error
+                self._raise_closed_during_call(phase, error)
             if self._log_failure:
                 result = KitLogGateError(self._log_failure)
                 record_failure(result, phase=phase, category="kit_log_gate", state_invalid=True,
@@ -631,13 +716,15 @@ class SharedWorker:
                           reply[2] == {"version": 1, "reset_safety": "audited_candidate_precommit"})
             invalid = not ok and not safe_reset
             with self._state:
-                if self._closed:
-                    raise RuntimeError("RoboDojo shared world was closed during the call")
-                if invalid:
-                    self._closed = True
-                if ok and method in ("get_obs", "step"):
-                    self._first_observation_pending = False
-                self._busy = False
+                closing = self._closed
+                if not closing:
+                    if invalid:
+                        self._closed = True
+                    if ok and method in ("get_obs", "step"):
+                        self._first_observation_pending = False
+                    self._busy = False
+            if closing:
+                self._raise_closed_during_call(phase)
             if not ok:
                 error = RuntimeError(result)
                 if invalid:
@@ -650,19 +737,45 @@ class SharedWorker:
                 raise error
             return result
 
+    def _raise_closed_during_call(self, phase, cause=None):
+        done = self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE +
+                               (8 if getattr(self, '_log_config', None) is not None else 0))
+        if self._log_failure:
+            result = KitLogGateError(self._log_failure)
+            record_failure(result, phase=phase, category="kit_log_gate", state_invalid=True,
+                           cleanup_status=("unknown" if not done else
+                                           "failed" if self._cleanup_failure else "completed"),
+                           kit_severity=_gate_severity(self._log_failure))
+            raise result from cause
+        raise RuntimeError("RoboDojo shared world was closed during the call") from cause
+
     def close(self, clear_cache):
         with self._state:
             closing = self._closed
             self._closed = True
             busy = self._busy
         if closing:
-            if not self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE):
+            if not self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE +
+                                   (8 if getattr(self, '_log_config', None) is not None else 0)):
                 raise TimeoutError("Timed out waiting for RoboDojo shared world cleanup")
             if self._cleanup_failure is not None:
                 raise RuntimeError("RoboDojo shared world cleanup previously failed") from self._cleanup_failure
             return
         if busy:
-            self._shutdown(force=True)
+            try:
+                self._shutdown(force=True)
+            except BaseException as cause:
+                if self._log_failure:
+                    error = KitLogGateError(self._log_failure)
+                    record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
+                                   cleanup_status="failed", kit_severity=_gate_severity(self._log_failure))
+                    raise error from cause
+                raise
+            if self._log_failure:
+                error = KitLogGateError(self._log_failure)
+                record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
+                               cleanup_status="completed", kit_severity=_gate_severity(self._log_failure))
+                raise error
             return
         try:
             ok, result = self._request("close", (clear_cache,), self._deadline("close"))
@@ -683,7 +796,15 @@ class SharedWorker:
             if isinstance(error, (EOFError, OSError)):
                 raise RuntimeError("RoboDojo shared worker exited before acknowledging close") from error
             raise
-        self._shutdown(force=False)
+        try:
+            self._shutdown(force=False)
+        except BaseException as cause:
+            if self._log_failure:
+                error = KitLogGateError(self._log_failure)
+                record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
+                               cleanup_status="failed", kit_severity=_gate_severity(self._log_failure))
+                raise error from cause
+            raise
         if self._log_failure:
             error = KitLogGateError(self._log_failure)
             record_failure(error, phase="close", category="kit_log_gate", state_invalid=True,
@@ -708,7 +829,7 @@ class SharedWorker:
                         self._control.shutdown(socket.SHUT_WR)
                     with suppress(OSError):
                         self._rpc.socket.shutdown(socket.SHUT_RDWR)
-                grace = _SUPERVISOR_GRACE + (3 if getattr(self, '_log_config', None) is not None else 0)
+                grace = _SUPERVISOR_GRACE + (8 if getattr(self, '_log_config', None) is not None else 0)
                 if force and not _wait_supervisor_exit(self._process, grace):
                     raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
                 self._process.join(0)
@@ -719,11 +840,15 @@ class SharedWorker:
                 if supervisor_exit:
                     raise RuntimeError(f"RoboDojo shared worker supervisor exited with code {supervisor_exit}")
                 status = FramedSocket(self._control)
-                exitcode, error = status.recv(time.monotonic() + 1)
+                supervisor_status = status.recv(time.monotonic() + 1)
+                exitcode, error = supervisor_status[:2]
+                cleanup_error = supervisor_status[2] if len(supervisor_status) > 2 else None
                 if error and error.startswith("RoboDojo log gate:"):
                     self._log_failure = error
                 elif error:
                     raise RuntimeError(error)
+                if cleanup_error:
+                    raise RuntimeError(f"RoboDojo worker cleanup failed: {cleanup_error}")
                 if not force and exitcode and not self._log_failure:
                     raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
         except BaseException as error:

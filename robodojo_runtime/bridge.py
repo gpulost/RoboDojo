@@ -732,6 +732,7 @@ class _SharedWorldGroup:
         self._failure_cleanup_error = None
         self._failure_event_error = None
         self._close_errors = ()
+        self._close_error_metadata = ()
         output_root = Path(config.get("save_dir", os.getcwd())) / f"world_group_{uuid4().hex}"
         try:
             for index in range(n_envs // lanes_per_world):
@@ -751,6 +752,7 @@ class _SharedWorldGroup:
             record_failure(error, phase="startup", category=prior.get("category", failure_category(error)),
                            state_invalid=True, cleanup_status=cleanup,
                            kit_severity=prior.get("kit_severity", "unknown"))
+            self._attach_close_events(error)
             raise
 
     def call(self, method, *args):
@@ -823,15 +825,43 @@ class _SharedWorldGroup:
                        state_invalid=True,
                        cleanup_status="failed" if self._failure_cleanup_error or prior.get("cleanup_status") == "failed" else "completed",
                        kit_severity=prior.get("kit_severity", "unknown"))
+        self._attach_close_events(error)
+
+    def _attach_close_events(self, primary):
+        # A peer can emit its own Kit event while the primary error is being
+        # handled. Expose structured, non-sensitive fields to the caller/Ray
+        # without replacing the original exception or conflating cleanup state.
+        events = []
+        for index, error, info in getattr(self, "_close_error_metadata", ()):
+            if error is primary or info.get("category") != "kit_log_gate":
+                continue
+            events.append({
+                "category": "kit_log_gate",
+                "world_index": index,
+                "phase": info.get("phase") if info.get("phase") in
+                         ("startup", "call", "step", "reset", "close", "get_obs", "world_topology") else "unknown",
+                "kit_severity": info.get("kit_severity") if info.get("kit_severity") in
+                                ("error", "fatal", "unknown") else "unknown",
+                "cleanup_status": info.get("cleanup_status") if info.get("cleanup_status") in
+                                  ("completed", "failed", "unknown") else "unknown",
+            })
+        if events:
+            if not isinstance(getattr(primary, "robodojo_failure", None), dict):
+                record_failure(primary, phase="close", category=failure_category(primary),
+                               state_invalid=True, cleanup_status="failed", kit_severity="unknown")
+            primary.robodojo_failure["secondary_kit_events"] = events
 
     def _close_worlds(self, clear_cache):
         worlds, self.worlds = self.worlds, []
         errors = []
-        for world in worlds:
+        indices = []
+        for index, world in enumerate(worlds):
             try:
                 world.close(clear_cache)
             except Exception as error:
                 errors.append(error)
+                indices.append(index)
+        self._close_error_indices = tuple(indices)
         return errors
 
     def _close_after_failure(self):
@@ -855,6 +885,10 @@ class _SharedWorldGroup:
             errors = self._close_worlds(clear_cache)
             if errors:
                 self._close_errors = tuple(errors)
+                self._close_error_metadata = tuple(
+                    (index, error, dict(info) if isinstance(info := getattr(error, "robodojo_failure", None), dict) else {})
+                    for index, error in zip(self._close_error_indices, errors)
+                )
                 cleanup_errors = [error for error in errors if
                                   getattr(error, "robodojo_failure", {}).get("cleanup_status") != "completed"]
                 event_errors = [error for error in errors if error not in cleanup_errors]
@@ -870,6 +904,7 @@ class _SharedWorldGroup:
                 if len(errors) > 1 and hasattr(errors[0], "add_note"):
                     errors[0].add_note(f"{len(errors) - 1} additional World close error(s); "
                                        f"{len(cleanup_errors)} cleanup failure(s)")
+                self._attach_close_events(errors[0])
                 raise errors[0]
 
 

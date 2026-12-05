@@ -112,6 +112,9 @@ def test_early_stream_close_fails_closed(tmp_path):
             worker.call('early_eof')
     finally:
         worker.close(False)
+    receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
+    assert 'inherited log stream closed' in receipt['failure']
+    assert 'stdout' in receipt['closed_streams']
 
 
 def test_kit_severity_accepts_only_verified_shape():
@@ -448,6 +451,44 @@ def test_concurrent_close_during_log_error_is_bounded(tmp_path):
     t.join(timeout=12)
     assert not t.is_alive()
     assert seen  # close/error race may change which error is observed, never success
+    receipt = json.loads(next(tmp_path.glob('world-*/monitor.json')).read_text())
+    if receipt['failure'] and 'Kit Error' in receipt['failure']:
+        assert any(isinstance(error, KitLogGateError) and
+                   error.robodojo_failure['kit_severity'] == 'error' for error in seen)
+
+
+def test_gate_error_survives_reported_reap_failure(tmp_path, monkeypatch):
+    from robodojo_runtime.worker_lifecycle import FramedSocket
+    worker = SharedWorker(log_worker, cfg(tmp_path), 2)
+    original_recv = FramedSocket.recv
+    def inject_status(channel, *args, **kwargs):
+        result = original_recv(channel, *args, **kwargs)
+        if channel.socket is worker._control:
+            return (result[0], 'RoboDojo log gate: Kit Error on stderr: synthetic', 'reap timed out')
+        return result
+    monkeypatch.setattr(FramedSocket, 'recv', inject_status)
+    with pytest.raises(KitLogGateError, match='Kit Error') as caught:
+        worker.close(False)
+    assert caught.value.robodojo_failure['kit_severity'] == 'error'
+    assert caught.value.robodojo_failure['cleanup_status'] == 'failed'
+    assert 'reap timed out' in str(caught.value.__cause__)
+
+
+def test_closed_during_call_reports_gate_error_after_other_thread_cleanup():
+    import threading
+    worker = SharedWorker.__new__(SharedWorker)
+    worker._done = threading.Event()
+    worker._done.set()
+    worker._timeouts = {'close': 1}
+    worker._cleanup_failure = None
+    worker._log_failure = 'RoboDojo log gate: Kit Error on stderr: synthetic'
+    original = EOFError('socket closed during concurrent close')
+    with pytest.raises(KitLogGateError) as caught:
+        worker._raise_closed_during_call('step', original)
+    assert caught.value.__cause__ is original
+    assert caught.value.robodojo_failure == {
+        'phase': 'step', 'category': 'kit_log_gate', 'state_invalid': True,
+        'cleanup_status': 'completed', 'kit_severity': 'error'}
 
 
 def test_unterminated_unknown_line_is_preserved_without_false_alarm(tmp_path):
@@ -614,6 +655,61 @@ def test_group_close_retains_later_real_cleanup_error():
     assert later.value.__cause__ is failure
 
 
+def test_group_primary_error_exposes_all_secondary_kit_events():
+    import threading
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    from robodojo_runtime.failure import record_failure
+
+    def event(severity, cleanup):
+        return record_failure(KitLogGateError('private details'), phase='close', category='kit_log_gate',
+                              state_invalid=True, cleanup_status=cleanup, kit_severity=severity)
+    class Remote:
+        def __init__(self, error): self.error = error
+        def close(self, clear_cache): raise self.error
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [Remote(event('error', 'completed')), Remote(event('fatal', 'failed'))]
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    primary = RuntimeError('original step failed')
+    group._record_group_failure(primary, 'step')
+    assert primary.robodojo_failure['category'] == 'worker_error'
+    assert primary.robodojo_failure['cleanup_status'] == 'failed'
+    events = primary.robodojo_failure['secondary_kit_events']
+    assert [(x['kit_severity'], x['cleanup_status']) for x in events] == [
+        ('error', 'completed'), ('fatal', 'failed')]
+    assert [x['world_index'] for x in events] == [0, 1]
+    assert all('private details' not in str(x) for x in events)
+
+    cloudpickle = pytest.importorskip('ray.cloudpickle')
+    restored = cloudpickle.loads(cloudpickle.dumps(primary))
+    assert str(restored) == 'original step failed'
+    assert restored.robodojo_failure == primary.robodojo_failure
+
+
+def test_group_direct_close_reports_second_event_without_changing_cleanup_state():
+    import threading
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    from robodojo_runtime.failure import record_failure
+
+    def event(severity):
+        return record_failure(KitLogGateError('event'), phase='close', category='kit_log_gate',
+                              state_invalid=True, cleanup_status='completed', kit_severity=severity)
+    class Remote:
+        def __init__(self, error): self.error = error
+        def close(self, clear_cache): raise self.error
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [Remote(event('error')), Remote(event('fatal'))]
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    with pytest.raises(KitLogGateError) as caught:
+        group.close(False)
+    assert caught.value.robodojo_failure['cleanup_status'] == 'completed'
+    assert caught.value.robodojo_failure['secondary_kit_events'] == [{
+        'category': 'kit_log_gate', 'world_index': 1, 'phase': 'close',
+        'kit_severity': 'fatal', 'cleanup_status': 'completed'}]
+    group.close(False)
+
+
 def test_kit_error_after_unterminated_native_progress_is_detected_before_fence(tmp_path):
     import socket
     from robodojo_runtime.world_log_gate import WorldLogGate
@@ -692,3 +788,71 @@ def test_marker_free_view_is_separate_and_preserves_raw_bytes(tmp_path):
     assert target.read_bytes() == b'hello\xffworld\n' + near + b'end'
     assert info['raw_sha256'] == hashlib.sha256(raw).hexdigest()
     assert info['removed_fence_markers'] == 1
+
+
+def test_early_writer_failure_receipt_retains_final_identity(tmp_path, monkeypatch):
+    import robodojo_runtime.world_log_gate as module
+    def fail_write(*args):
+        raise OSError('synthetic disk failure')
+    monkeypatch.setattr(module, '_write_all', fail_write)
+    gate = module.WorldLogGate(str(tmp_path))
+    os.write(gate._pipes['stdout'][1], b'test log\n')
+    deadline = time.monotonic() + 3
+    while gate._writer.is_alive() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert not gate._writer.is_alive()
+    for _, fd in gate._pipes.values():
+        os.close(fd)
+    assert 'log writer failed' in gate.finish(12345, 67890)
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert (receipt['live_pid'], receipt['live_start_ticks']) == (12345, 67890)
+    assert 'log writer failed' in receipt['failure']
+    assert receipt['writer_alive'] is False
+
+
+def test_receipt_io_stall_fails_closed_with_bounded_wait(tmp_path, monkeypatch):
+    import threading
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path))
+    release = threading.Event()
+    monkeypatch.setattr(gate, '_persist_receipt', lambda: release.wait(10))
+    for _, fd in gate._pipes.values():
+        os.close(fd)
+    start = time.monotonic()
+    try:
+        assert 'receipt write did not finish' in gate.finish(None)
+        assert time.monotonic() - start < 4
+    finally:
+        release.set()
+
+
+def test_receipt_includes_supervisor_cleanup_failure_separately(tmp_path):
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path))
+    for _, fd in gate._pipes.values():
+        os.close(fd)
+    assert gate.finish(12345, None, 'synthetic reap failure') is None
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert receipt['live_pid'] == 12345
+    assert receipt['live_start_ticks'] is None
+    assert receipt['failure'] is None
+    assert receipt['supervisor_cleanup_failure'] == 'synthetic reap failure'
+
+
+def test_stuck_owned_tracker_is_bounded_and_force_stopped(monkeypatch):
+    import subprocess
+    import sys
+    import robodojo_runtime.worker_lifecycle as lifecycle
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    monkeypatch.setattr(lifecycle, '_KILL_GRACE', .2)
+    try:
+        pidfd = lifecycle.open_pidfd(child.pid)
+        with pytest.raises(TimeoutError, match='required SIGKILL'):
+            lifecycle._finish_owned_tracker((child.pid, 0, 0), pidfd)
+        # The helper reaped this isolated child. There must be no live process
+        # associated with its original identity after the bounded cleanup.
+        assert not Path(f'/proc/{child.pid}').exists()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)

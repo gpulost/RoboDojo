@@ -113,6 +113,7 @@ class WorldLogGate:
         self.stored = {'stdout': 0, 'stderr': 0}
         self.live_pid = None
         self.live_start_ticks = None
+        self.supervisor_cleanup_failure = None
         self.world_save_dir = world_save_dir
         self.unknown_lines = {'stdout': 0, 'stderr': 0}
         self.unterminated_lines = {'stdout': 0, 'stderr': 0}
@@ -280,26 +281,46 @@ class WorldLogGate:
             for stream, count in self.counts.items():
                 if self.stored[stream] != count:
                     self._fail(f'{stream} log byte count mismatch')
-            elapsed = max(0.0, time.monotonic() - self.started_monotonic)
-            receipt = {'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
-                       'elapsed_s': elapsed, 'observed_bytes_per_s': (sum(self.observed.values()) / elapsed if elapsed else None),
-                       'fence_token': self.fence_token.decode('ascii'),
-                       'supervisor_pid': os.getpid(), 'world_save_dir': self.world_save_dir,
-                       'max_bytes': self.max_bytes, 'observed': self.observed,
-                       'discarded': self.discarded, 'counts': self.counts,
-                       'stored': self.stored, 'unknown_lines': self.unknown_lines,
-                       'unterminated_lines': self.unterminated_lines,
-                       'severity_counts': self.severity_counts, 'failure': self.failure,
-                       'time_utc8': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
-                       'scope': 'inherited stdout/stderr only; unrecognized formats and other sinks are not covered'}
-            try:
-                (self.directory / 'monitor.json').write_text(json.dumps(receipt, indent=2) + '\n')
-            except OSError as exc:
-                self._fail(f'log receipt write failed: {exc}')
+
+    def _receipt(self):
+        elapsed = max(0.0, time.monotonic() - self.started_monotonic)
+        return {'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
+                'elapsed_s': elapsed, 'observed_bytes_per_s': (sum(self.observed.values()) / elapsed if elapsed else None),
+                'fence_token': self.fence_token.decode('ascii'),
+                'supervisor_pid': os.getpid(), 'world_save_dir': self.world_save_dir,
+                'max_bytes': self.max_bytes, 'observed': dict(self.observed),
+                'discarded': dict(self.discarded), 'counts': dict(self.counts),
+                'stored': dict(self.stored), 'unknown_lines': dict(self.unknown_lines),
+                'unterminated_lines': dict(self.unterminated_lines),
+                'severity_counts': dict(self.severity_counts), 'failure': self.failure,
+                'supervisor_cleanup_failure': self.supervisor_cleanup_failure,
+                'closed_streams': sorted(self.closed_streams),
+                'reader_alive': self._reader.is_alive(), 'writer_alive': self._writer.is_alive(),
+                'time_utc8': datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
+                'scope': 'bounded finalization snapshot; inherited stdout/stderr only; unknown formats and other sinks excluded'}
+
+    def _persist_receipt(self):
+        # Called on a daemon thread: a stalled network filesystem must not
+        # hold the owner forever. os.replace makes a completed receipt atomic.
+        fd, name = tempfile.mkstemp(prefix='.monitor-', suffix='.tmp', dir=self.directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as file:
+                json.dump(self._receipt(), file, indent=2)
+                file.write('\n')
+            os.replace(name, self.directory / 'monitor.json')
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(name)
+            raise
 
     @contextmanager
     def redirect_spawn(self):
         """Called only in the dedicated supervisor, before starting any live worker."""
+        # The tracker otherwise starts inside live.start() and inherits the
+        # temporary stdout/stderr pipes. This narrows, but cannot eliminate,
+        # a concurrent tracker-death/restart race; missing EOF fails closed.
+        from multiprocessing import resource_tracker
+        resource_tracker.ensure_running()
         saved = []
         try:
             for stream, fd in (('stdout', 1), ('stderr', 2)):
@@ -318,13 +339,14 @@ class WorldLogGate:
             while self._fault_in.recv(4096):
                 pass
 
-    def finish(self, live_pid, live_start_ticks=None):
+    def finish(self, live_pid, live_start_ticks=None, supervisor_cleanup_failure=None):
         """Called after reaping live World. Do not block indefinitely on disk or EOF."""
         self._reader.join(timeout=1)
         if self._reader.is_alive():
             self._fail('log streams did not reach EOF after World exit')
         self.live_pid = live_pid
         self.live_start_ticks = live_start_ticks
+        self.supervisor_cleanup_failure = supervisor_cleanup_failure
         try:
             self._events.put(None, timeout=.2)
         except queue.Full:
@@ -335,6 +357,19 @@ class WorldLogGate:
         for stream, count in self.counts.items():
             if self.stored[stream] != count:
                 self._fail(f'{stream} log byte count mismatch')
+        receipt_errors = []
+        def persist_receipt():
+            try:
+                self._persist_receipt()
+            except BaseException as exc:
+                receipt_errors.append(exc)
+        receipt_thread = threading.Thread(target=persist_receipt, daemon=True)
+        receipt_thread.start()
+        receipt_thread.join(timeout=1)
+        if receipt_thread.is_alive():
+            self._fail('log receipt write did not finish within deadline')
+        elif receipt_errors:
+            self._fail(f'log receipt write failed: {type(receipt_errors[0]).__name__}: {receipt_errors[0]}')
         self._fault_in.close()
         self._fault_out.close()
         self._fence_parent.close()
