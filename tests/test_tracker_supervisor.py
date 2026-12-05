@@ -35,4 +35,5 @@ def test_start_failure_does_not_leave_owned_tracker(scenario):
 
 def test_escaped_holder_fails_closed_and_is_bounded():
     output=execute('escaped_holder.py')
-    assert 'fail_closed' in output and 'escaped_child_no_longer_running True' in output
+    assert 'fail_closed' in output and 'escaped_child_alive_after_failure True' in output
+    assert 'fixture_child_cleanup_completed True' in output

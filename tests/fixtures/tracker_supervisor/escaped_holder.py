@@ -1,33 +1,68 @@
-import os,subprocess,sys,tempfile,time
+"""Prove an escaped descendant is reported, not silently called reaped."""
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 from multiprocessing import resource_tracker
+
 import robodojo_runtime.worker_lifecycle as lifecycle
-original=lifecycle.WorldLogGate.__init__
-def replace(self,*a,**kw):
- t=resource_tracker._resource_tracker
- if t._fd is not None and t._pid is None:os.close(t._fd);t._fd=None
- original(self,*a,**kw)
-lifecycle.WorldLogGate.__init__=replace
 
-def worker(ch,cfg,n):
- fd=resource_tracker.getfd()
- p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(5)'],pass_fds=(fd,),start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
- open(cfg['pidfile'],'w').write(str(p.pid))
- ch.send((True,None))
- while True:
-  method,*_=ch.recv();ch.send((True,method))
-  if method=='close':return
+original = lifecycle.WorldLogGate.__init__
 
-if __name__=='__main__':
- with tempfile.TemporaryDirectory() as d:
-  w=lifecycle.SharedWorker(worker,{'pidfile':d+'/escaped.pid','shared_world_log_monitor':{'directory':d},'shared_world_timeouts':{'startup':8,'close':8}},1)
-  pid=int(open(d+'/escaped.pid').read());start=time.monotonic()
-  try:w.close(False);print('unexpected clean success')
-  except Exception as e:print('fail_closed',type(e).__name__,str(e),'elapsed_s',round(time.monotonic()-start,2))
-  status=None
-  while time.monotonic()-start<8:
-   try:status=open(f'/proc/{pid}/stat').read().rsplit(')',1)[1].split()[0]
-   except FileNotFoundError:status=None;break
-   if status=='Z':break
-   time.sleep(.2)
-  assert status in (None,'Z'),f'escaped fixture process still running: {status}'
-  print('escaped_child_no_longer_running',True,'state',status)
+
+def replace(self, *args, **kwargs):
+    tracker = resource_tracker._resource_tracker
+    if tracker._fd is not None and tracker._pid is None:
+        os.close(tracker._fd)
+        tracker._fd = None
+    original(self, *args, **kwargs)
+
+
+lifecycle.WorldLogGate.__init__ = replace
+
+
+def worker(channel, config, n_envs):
+    fd = resource_tracker.getfd()
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                             pass_fds=(fd,), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(config['pidfile'], 'w') as file:
+        file.write(str(child.pid))
+    channel.send((True, None))
+    while True:
+        method, *_ = channel.recv()
+        channel.send((True, method))
+        if method == 'close':
+            return
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory:
+        worker = lifecycle.SharedWorker(
+            worker, {'pidfile': directory + '/escaped.pid',
+                     'shared_world_log_monitor': {'directory': directory},
+                     'shared_world_timeouts': {'startup': 8, 'close': 8}}, 1)
+        with open(directory + '/escaped.pid') as file:
+            pid = int(file.read())
+        pidfd = lifecycle.open_pidfd(pid)
+        try:
+            start = time.monotonic()
+            try:
+                worker.close(False)
+            except Exception as error:
+                print('fail_closed', type(error).__name__, str(error),
+                      'elapsed_s', round(time.monotonic() - start, 2), flush=True)
+            else:
+                raise AssertionError('escaped descendant was incorrectly reported as clean')
+            alive = not lifecycle.wait([pidfd], timeout=0)
+            assert alive, 'fixture child ended before testing cleanup boundary'
+            print('escaped_child_alive_after_failure', alive, flush=True)
+        finally:
+            # Fixture-only cleanup, addressed by the pidfd opened before the
+            # failure. Production does not claim to have killed this process.
+            lifecycle._signal_pidfd(pidfd, signal.SIGKILL)
+            assert lifecycle.wait([pidfd], timeout=3), 'fixture child did not exit'
+            os.close(pidfd)
+            print('fixture_child_cleanup_completed', True, flush=True)

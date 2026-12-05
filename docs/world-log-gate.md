@@ -33,7 +33,10 @@ World. Nonblocking readers drain the pipes into a bounded queue; a separate
 writer stores bytes. Known Kit Error/Fatal, I/O failure, queue overflow,
 detected data loss, early stream close and a failed/timed-out fence invalidate the
 World and are reported in the owner's existing exception chain after the
-supervisor reaps the process tree. Warnings are not generically fatal.
+supervisor attempts to reap the process tree. Warnings are not generically fatal.
+An escaped descendant in a separate session can remain alive after the bounded
+cleanup reports failure; do not treat that result as proof that every
+descendant was reaped. Follow the Job owner's resource cleanup procedure.
 
 For each RPC response the World writes one small random-token fence marker to
 each pipe after flushing Python stdout/stderr. The writer acknowledges only
