@@ -37,6 +37,7 @@ from uuid import uuid4
 import numpy as np
 
 from robodojo_runtime import assets_root, source_root
+from robodojo_runtime.managed_assets import validate_managed_asset_profiles
 from robodojo_runtime.failure import failure_category, record_failure
 from robodojo_runtime.gpu_binding import GPUIdentity, bind_shared_gpu
 from robodojo_runtime import zero_delay
@@ -336,6 +337,13 @@ def _training_observation(native, instruction):
     return obs
 
 
+def _check_asset_profiles(task_config):
+    # Without an explicit asset root NativeEnv loads Assets/ from the selected
+    # source tree. Match that resolution before changing process state.
+    root = os.environ.get("ROBODOJO_ASSETS_ROOT") or task_config.get("source_root") or assets_root()
+    validate_managed_asset_profiles(Path(root).expanduser().resolve(), task_config)
+
+
 class NativeEnv:
     """Own one steppable scene and its Isaac application on the main thread."""
 
@@ -366,6 +374,7 @@ class NativeEnv:
             if task_config.get("source_root")
             else source_root()
         )
+        _check_asset_profiles(task_config)
         os.environ["ROBODOJO_SOURCE_ROOT"] = str(root)
         os.environ["ROBODOJO_ROOT"] = str(root)
         os.environ["ROBODOJO_ASSETS_ROOT"] = str(assets_root())
@@ -1064,6 +1073,7 @@ class VectorEnv:
         _validate_eval_seed(task_config.get("eval_seed", 0))
         if n_envs <= 0 or len(env_seeds) != n_envs:
             raise ValueError("n_envs must be positive with one seed per slot")
+        _check_asset_profiles(task_config)
         self.n_envs = n_envs
         self.env_seeds = list(env_seeds)
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))

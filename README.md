@@ -372,3 +372,9 @@ previously authored fields retain their original values. Rotation and
 translation can vary. The tested frame uses positive scales and orthogonal
 axes with metre and kilogram stage units. Ambiguous or unverified cases
 fail during construction. Leave the option unset for ordinary evaluation.
+
+### 使用派生 collider 的质量配置
+
+`VectorEnv` 在启动 worker 前检查所选资产根，`NativeEnv` 在实际进程中启动 Isaac 前复核。若资产树由条件 staging 工具生成，须在 `task_config.rigid_mass_profiles` 中明确填写树登记的完整映射。v1 树采用 `asset-config.json` 中的顶层字段，legacy 树采用当前 task 下的同名字段。每个资产的 source、receipt 及回执 SHA 都需与该树的登记一致。普通官方资产树和单独保存的材质选项可按原有方式使用。
+
+`robodojo_runtime.managed_assets.validate_managed_asset_profiles(root, task_config)` 可供 adapter 在修改本机 planner 配置前执行相同的只读检查。私有条件树应保留配对的 `asset-config.json`、`derived-provenance.json`，并在实际执行命名空间 staging。若两份标记均遗失，目录本身无法区分官方包和派生包，应从已验证的输入重新 staging。
