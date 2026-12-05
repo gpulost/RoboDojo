@@ -62,3 +62,53 @@ will initialize within 500 seconds or another particular duration. Choose it
 from workload-specific measurements, including cold caches and contention.
 No scene validation, action, observation or rollout-quality equivalence is
 established by meeting the deadline.
+
+## Replacing an initial World
+
+Set `task_config.shared_world_startup_retry: true` to allow one fresh attempt
+for a `reset_dr_fast` vector before its first observation. The option defaults
+to false. Enable a rolling `shared_world_log_monitor` and set its directory
+to a private writable path. With random sampling, specify a nonnegative
+`layout_rng_seed`.
+Both attempts use the same configuration, globally indexed lane RNG offsets,
+and full-vector initial reset request. With the same asset inventory, this reproduces the
+sampled layout and simulation seed for each lane. Physics and rendered pixels can still vary.
+
+A phase timeout during construction, a first all-lane reset, or its first
+observation can qualify. An inherited-stream Kit gate Error can qualify when
+its complete recognized summary contains exactly one Error and zero Fatal
+records. A timeout requires positive evidence of zero recognized Error/Fatal
+records in both the complete inherited streams and every original World’s
+closed native Kit file. A recognized gate Error may have one identical native
+record. A file-only Error/Fatal or Python traceback vetoes replay, including
+one from a different World in the same group. Application errors, total
+initialization timeout, ambiguous or
+incomplete gate evidence and unknown cleanup status propagate to the caller.
+When configured, replacement Worlds share the time remaining from the initial
+vector's initialization budget. Without that budget, each attempt has its own
+phase deadlines, followed by bounded teardown.
+
+The runtime requires the supervisor's successful teardown receipt and, when a
+handle exists, confirmation from its close method. For a group, it discards
+all results, closes every World and requires every submitted peer in the failed
+batch to have completed successfully. It then reconstructs the entire group.
+A step, partial or second reset, a seed/topology query, or the first delivered
+observation permanently disables replay. Concurrent close cancels recovery.
+An action is submitted at most once.
+
+Each World gets a fresh private native Kit file under
+`save_dir/startup_<id>/attempt_<n>/`, including separate files for grouped
+Worlds. Set `save_dir` to a private durable filesystem to keep the files after
+a job exits. IsaacLab requires a path without whitespace for this argument.
+The runtime rejects an explicit `kit_args` override of `/log/file` when the
+option is enabled. Each World also gets a private subdirectory under the configured rolling log
+root. After teardown, the retry path checks the monitor receipts, full retained
+stdout/stderr, native path banner and native command line. Evidence I/O has
+a five-second cutoff per preparation or whole audit, with a 64 MiB read limit
+per file. A missing, rotated-away, oversized or incomplete source propagates
+the original error. The original exception and traceback are logged before
+replacement. If the replacement fails, the raised error carries
+`robodojo_initial_failure` with the first failure's metadata.
+The live gate acts on recognized inherited stdout/stderr records. The closed
+native-file check decides whether to replace a failed startup. Verdicts on a
+successful rollout's full native log require an end-of-run audit.

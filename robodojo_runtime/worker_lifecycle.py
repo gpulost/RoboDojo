@@ -650,6 +650,7 @@ class SharedWorker:
     """Own a shared world's RPC lifecycle and its dedicated process supervisor."""
 
     def __init__(self, worker, config, n_envs):
+        self._startup_retry = config.get("shared_world_startup_retry") is True
         self._initialization_started = time.monotonic()
         self._initialization_timeout = initialization_timeout(config)
         self._initialization_deadline = (None if self._initialization_timeout is None else
@@ -718,7 +719,7 @@ class SharedWorker:
                     "category": "kit_log_gate", "world_index": None, "phase": "startup",
                     "kit_severity": _gate_severity(self._log_failure), "cleanup_status": status,
                 }]
-            if self._log_failure:
+            if self._log_failure or (self._startup_retry and isinstance(result, TimeoutError)):
                 self._attach_gate_severity_summary(result)
             if result is not error:
                 raise result from error
@@ -854,6 +855,8 @@ class SharedWorker:
                 self._note_initialization_limits(error)
                 record_failure(error, phase=phase, category="cold_capture_timeout", state_invalid=True,
                                cleanup_status="completed" if cleaned else "failed")
+                if self._startup_retry:
+                    self._attach_gate_severity_summary(error)
                 raise
             if isinstance(error, TimeoutError):
                 detail = (f" (RPC budget {self._timeouts['reset' if method == 'reset' else 'call']}s; "
@@ -866,6 +869,8 @@ class SharedWorker:
             self._note_initialization_limits(result)
             record_failure(result, phase=phase, category=failure_category(error), state_invalid=True,
                            cleanup_status="completed" if cleaned else "failed")
+            if self._startup_retry and isinstance(result, TimeoutError):
+                self._attach_gate_severity_summary(result)
             if result is not error:
                 raise result from error
             raise

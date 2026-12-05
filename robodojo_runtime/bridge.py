@@ -28,8 +28,10 @@ import os
 import random
 import sys
 import threading
+import time
 import traceback
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -744,10 +746,17 @@ def _world_severity_summary(info, index):
             'scope': 'recognized inherited streams only; counts include first gate event'}
 
 
+def _startup_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("RoboDojo initialization budget expired before replacement World startup")
+    return remaining
+
+
 class _SharedWorldGroup:
     """Dispatch a stage batch to its independent simulator processes in slot order."""
 
-    def __init__(self, config, n_envs, lanes_per_world):
+    def __init__(self, config, n_envs, lanes_per_world, *, startup_deadline=None, prepare=None):
         self.lanes_per_world = lanes_per_world
         self.reset_concurrency = config.get("shared_world_reset_concurrency", n_envs // lanes_per_world)
         if type(self.reset_concurrency) is not int or self.reset_concurrency < 1:
@@ -768,11 +777,17 @@ class _SharedWorldGroup:
                 world_config["save_dir"] = str(output_root / f"world_{index}")
                 if world_config.get("layout_rng_seed") is not None:
                     world_config["layout_rng_lane_offset"] = config.get("layout_rng_lane_offset", 0) + index * lanes_per_world
+                if startup_deadline is not None:
+                    world_config["shared_world_initialization_timeout_s"] = _startup_remaining(startup_deadline)
+                if prepare is not None:
+                    world_config = prepare(world_config)
                 self.worlds.append(_RemoteEnv(world_config, n_envs=lanes_per_world))
         except BaseException as error:
             self._close_after_failure()
             prior = getattr(error, "robodojo_failure", {})
             prior_cleanup = prior.get("cleanup_status")
+            if prior.get("state_invalid") is not True or self._close_errors:
+                error._robodojo_ambiguous_group_failure = True
             # A constructor that raised without returning an owner cannot be
             # declared reaped merely because the already-created peers closed.
             cleanup = ("failed" if self._failure_cleanup_error or prior_cleanup == "failed" else
@@ -913,6 +928,13 @@ class _SharedWorldGroup:
                                  "category": info["category"], "cleanup_status": info.get("cleanup_status", "unknown")})
             for failure in info.get("secondary_failures", ()):
                 failures.append({**failure, "world_index": index if failure.get("world_index") is None else failure["world_index"]})
+        # A cancelled, missing or failed peer can conceal another error. An
+        # opt-in startup retry needs positive evidence from every submitted peer.
+        primary._robodojo_ambiguous_group_failure = (
+            primary_index is None or any(i != primary_index and (
+                not future.done() or future.cancelled() or future.exception() is not None
+            ) for i, future in submitted)
+        )
         primary._robodojo_parallel_secondary_failures = failures
         primary._robodojo_parallel_kit_events = events
         primary._robodojo_unobserved_peer_worlds = unobserved
@@ -922,6 +944,9 @@ class _SharedWorldGroup:
     def _record_group_failure(self, error, method):
         self._close_after_failure()
         prior = getattr(error, "robodojo_failure", {})
+        if (prior.get("cleanup_status") != "completed" or prior.get("state_invalid") is not True
+                or self._close_errors):
+            error._robodojo_ambiguous_group_failure = True
         phase = prior.get("phase", method)
         record_failure(error, phase=phase, category=prior.get("category", failure_category(error)),
                        state_invalid=True,
@@ -1068,6 +1093,7 @@ class VectorEnv:
 
     supports_shared_world = True
     supports_shared_world_groups = True
+    supports_shared_world_startup_retry = True
 
     def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
         _validate_eval_seed(task_config.get("eval_seed", 0))
@@ -1095,6 +1121,32 @@ class VectorEnv:
         camera_mode = _shared_world_camera_mode(task_config)
         if camera_mode == "per_camera":
             raise RuntimeError("per_camera is disabled pending warm-reset physics validation")
+        from robodojo_runtime.startup_retry import InitialWorldRetry, validate_startup_retry
+
+        if validate_startup_retry(task_config):
+            from robodojo_runtime.startup_retry import InitialWorldLogs
+            from robodojo_runtime.worker_lifecycle import initialization_timeout
+
+            budget = initialization_timeout(task_config)
+            deadline = None if budget is None else time.monotonic() + budget
+            config = deepcopy(task_config)
+            root = Path(config.get("save_dir", os.getcwd())) / f"startup_{uuid4().hex}"
+
+            first_logs = InitialWorldLogs()
+
+            def create(attempt):
+                current = {**deepcopy(config), "save_dir": str(root / f"attempt_{attempt}")}
+                retry_deadline = deadline if attempt == 2 else None
+                logs = first_logs if attempt == 1 else InitialWorldLogs()
+                if lanes_per_world == n_envs:
+                    if retry_deadline is not None:
+                        current["shared_world_initialization_timeout_s"] = _startup_remaining(retry_deadline)
+                    return _RemoteEnv(logs.prepare(current), n_envs=n_envs)
+                return _SharedWorldGroup(current, n_envs, lanes_per_world, startup_deadline=retry_deadline,
+                                         prepare=logs.prepare)
+
+            self._shared = InitialWorldRetry(create, n_envs, first_logs.confirm)
+            return
         if shared_world:
             if lanes_per_world == n_envs:
                 self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
