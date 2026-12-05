@@ -439,7 +439,8 @@ def _supervise(control, sock, worker, n_envs, log_config=None):
             gate, child_gate = socket.socketpair()
             with gate, child_gate:
                 if log_config is not None:
-                    log_gate = WorldLogGate(log_config['directory'], log_config['world_save_dir'], log_config['max_bytes'])
+                    log_gate = WorldLogGate(log_config['directory'], log_config['world_save_dir'],
+                                            log_config['max_bytes'], log_config['retention'])
                     from multiprocessing import resource_tracker
                     resource_tracker.ensure_running()
                     tracker_identity = _owned_tracker_identity()

@@ -66,6 +66,8 @@ def _log_worker_body(channel, config, n_envs):
             os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.close] close failure\n')
             time.sleep(.2)
             return
+        if method == 'hang':
+            time.sleep(20)
         if method == 'limit':
             os.write(1, b'x' * 16384)
             time.sleep(.05)
@@ -1623,3 +1625,138 @@ def test_parallel_peer_kit_retains_its_own_secondary_timeout(monkeypatch):
                                             'category': 'initialization_timeout', 'cleanup_status': 'completed'}]
     cloudpickle = pytest.importorskip('ray.cloudpickle')
     assert cloudpickle.loads(cloudpickle.dumps(caught.value)).robodojo_failure == info
+
+
+@pytest.mark.parametrize('retention, limit', [('unknown', 65536), (True, 65536), ('rolling', 16383)])
+def test_rolling_option_rejects_invalid_configs(tmp_path, retention, limit):
+    with pytest.raises(ValueError, match='retention|rolling'):
+        log_gate_config({'shared_world_log_monitor': {
+            'directory': str(tmp_path), 'retention': retention, 'max_bytes': limit,
+        }})
+
+
+@pytest.mark.parametrize('operation', ['close', 'step', 'hang'])
+def test_rolling_retention_supervised_rpc_after_multiple_rotations(tmp_path, operation):
+    config = cfg(tmp_path, 'step_error_immediate')
+    config['shared_world_log_monitor'].update(retention='rolling', max_bytes=16384)
+    config['shared_world_timeouts']['call'] = 1
+    worker = SharedWorker(log_worker, config, 2)
+    try:
+        for _ in range(300):
+            assert worker.call('warning') == 'warning'
+        if operation != 'close':
+            expected = KitLogGateError if operation == 'step' else TimeoutError
+            with pytest.raises(expected) as caught:
+                worker.call(operation)
+            failure = caught.value.robodojo_failure
+            assert failure['category'] == ('kit_log_gate' if operation == 'step' else 'timeout')
+            assert failure['state_invalid'] and failure['cleanup_status'] == 'completed'
+            with pytest.raises(RuntimeError, match='closed'):
+                worker.call('warning')
+    finally:
+        worker.close(False)
+    directory, = tmp_path.glob('world-*')
+    receipt = json.loads((directory / 'monitor.json').read_text())
+    assert receipt['reader_alive'] is False and receipt['writer_alive'] is False
+    assert receipt['closed_streams'] == ['stderr', 'stdout']
+    assert receipt['retention'] == 'rolling' and receipt['full_raw_history_available'] is False
+    assert receipt['severity_counts']['Warning'] == 300
+    assert receipt['severity_counts']['Error'] == (operation == 'step')
+    assert receipt['observed'] == receipt['counts'] == receipt['stored']
+    assert not any(receipt['discarded'].values())
+    assert sum(p.stat().st_size for p in directory.glob('*.tail.*')) <= 16384
+    assert sum(receipt['observed'].values()) > 3 * 16384
+    for name, info in receipt['retained_ranges'].items():
+        assert info['end_offset'] == receipt['observed'][name]
+        assert info['start_offset'] > 0
+        assert info['previous_bytes'] + info['current_bytes'] == info['end_offset'] - info['start_offset']
+        assert info['previous_bytes'] == (directory / f'{name}.tail.previous').stat().st_size
+        assert info['current_bytes'] == (directory / f'{name}.tail.current').stat().st_size
+
+
+def test_rolling_raw_tail_and_renderer_preserve_boundary_spanning_marker(tmp_path, monkeypatch):
+    import struct
+    import sys
+    from robodojo_runtime.render_log_view import main
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path), max_bytes=16384, retention='rolling')
+    marker = _marker(gate, 1)
+    noise = b'abc123\n' * 3000
+    before = noise[:3 * 4096 - 7]
+    suffix = b'warning after fence\n'
+    try:
+        os.write(gate._pipes['stdout'][1], before + marker + suffix)
+        os.write(gate._pipes['stderr'][1], marker)
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is None
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    start = receipt['retained_ranges']['stdout']['start_offset']
+    previous = (gate.directory / 'stdout.tail.previous').read_bytes()
+    current = (gate.directory / 'stdout.tail.current').read_bytes()
+    assert start == 2 * 4096
+    assert previous + current == (before + marker + suffix)[start:]
+    assert previous.endswith(marker[:7]) and current.startswith(marker[7:])
+    output = tmp_path / 'view'
+    monkeypatch.setattr(sys, 'argv', ['render_log_view', str(gate.directory), str(output)])
+    main()
+    assert (output / 'stdout.log').read_bytes() == before[start:] + suffix
+    view = json.loads((output / 'view.json').read_text())
+    assert view['kind'] == 'derived_marker_free_tail'
+    assert view['streams']['stdout']['source_range'] == [start, len(before + marker + suffix)]
+
+
+def test_rolling_split_error_blocks_fence_after_eviction(tmp_path):
+    import socket
+    import struct
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path), max_bytes=16384, retention='rolling')
+    out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+    try:
+        gate.fence_child.settimeout(2)
+        os.write(err, b'early message\n' * 1700 + b'2026-12-05T00:00:00Z [1ms] [Fa')
+        os.write(out, _marker(gate, 1))
+        os.write(err, _marker(gate, 1))
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        os.write(err, b'tal] [omni.kit] actual failure' + _marker(gate, 2))
+        os.write(out, _marker(gate, 2))
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert 'Kit Fatal' in gate.failure
+    finally:
+        os.close(out)
+        os.close(err)
+        assert 'Kit Fatal' in gate.finish(None)
+    assert gate.severity_summary()['fatal'] == 1
+
+
+def test_rolling_rotation_io_error_fails_closed(tmp_path, monkeypatch):
+    import socket
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path), max_bytes=16384, retention='rolling')
+    replace = os.replace
+
+    def fail_rotation(src, dst):
+        if Path(dst).name == 'stdout.tail.previous':
+            raise OSError('rotation storage fault')
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', fail_rotation)
+    try:
+        os.write(gate._pipes['stdout'][1], b'x\n' * 2100 + _marker(gate, 1))
+        os.write(gate._pipes['stderr'][1], _marker(gate, 1))
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert 'rotation storage fault' in gate.finish(None)
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert not receipt['stream_integrity_complete']
+    assert not receipt['full_raw_history_available']
+    assert receipt['retained_ranges']['stdout']['end_offset'] == 4096

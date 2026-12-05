@@ -22,6 +22,7 @@ _CHUNK = 65536
 _MAX_LINE = 1048576
 _QUEUE_CHUNKS = 256
 _DEFAULT_MAX_BYTES = 256 * 1024 * 1024
+_MIN_ROLLING_BYTES = 4 * 4096  # Two segments per stream.
 # Longer than the largest accepted timestamp/elapsed/severity/channel header.
 # Retaining this overlap detects a header split by a fence without rescanning
 # the whole earlier unterminated line on every RPC.
@@ -66,8 +67,9 @@ def log_gate_config(config):
     value = config.get('shared_world_log_monitor', False)
     if value is False:
         return None
-    if not isinstance(value, dict) or set(value) - {'directory', 'fence_timeout_s', 'max_bytes', 'graceful_teardown_s'} or 'directory' not in value:
-        raise ValueError('shared_world_log_monitor must contain directory and optional fence_timeout_s/max_bytes/graceful_teardown_s')
+    allowed = {'directory', 'fence_timeout_s', 'max_bytes', 'graceful_teardown_s', 'retention'}
+    if not isinstance(value, dict) or set(value) - allowed or 'directory' not in value:
+        raise ValueError('shared_world_log_monitor must contain directory and optional fence_timeout_s/max_bytes/graceful_teardown_s/retention')
     path = value['directory']
     if not isinstance(path, str) or not path or not os.path.isabs(path):
         raise ValueError('shared_world_log_monitor.directory must be an absolute directory')
@@ -77,12 +79,21 @@ def log_gate_config(config):
     limit = value.get('max_bytes', _DEFAULT_MAX_BYTES)
     if type(limit) is not int or not 0 < limit <= 2**40:
         raise ValueError('shared_world_log_monitor.max_bytes must be an integer in (0, 2**40]')
+    retention = value.get('retention', 'full')
+    _validate_retention(retention, limit)
     graceful = value.get('graceful_teardown_s', 5.0)
     if isinstance(graceful, bool) or not isinstance(graceful, (int, float)) or not 0 < graceful <= 15:
         raise ValueError('shared_world_log_monitor.graceful_teardown_s must be in (0, 15]')
     return {'directory': path, 'fence_timeout_s': float(timeout), 'max_bytes': limit,
-            'graceful_teardown_s': float(graceful),
+            'graceful_teardown_s': float(graceful), 'retention': retention,
             'world_save_dir': str(config.get('save_dir', ''))}
+
+
+def _validate_retention(retention, limit):
+    if retention not in ('full', 'rolling'):
+        raise ValueError('shared_world_log_monitor.retention must be full or rolling')
+    if retention == 'rolling' and limit < _MIN_ROLLING_BYTES:
+        raise ValueError(f'shared_world_log_monitor.max_bytes must be at least {_MIN_ROLLING_BYTES} for rolling retention')
 
 
 def _write_all(f, data):
@@ -94,10 +105,44 @@ def _write_all(f, data):
         view = view[written:]
 
 
+class _RollingStream:
+    """Single-writer, bounded chronological tail of one inherited stream."""
+
+    def __init__(self, directory, name, segment_bytes):
+        self.path = directory / f'{name}.tail.current'
+        self.previous = directory / f'{name}.tail.previous'
+        self.file = self.path.open('xb', buffering=0)
+        self.segment_bytes = segment_bytes
+        self.current_bytes = 0
+        self.previous_bytes = 0
+        self.evicted_bytes = 0
+
+    def write(self, data):
+        if self.current_bytes == self.segment_bytes:
+            self.file.close()
+            os.replace(self.path, self.previous)
+            self.evicted_bytes += self.previous_bytes
+            self.previous_bytes = self.current_bytes
+            self.current_bytes = 0
+            self.file = self.path.open('xb', buffering=0)
+        written = self.file.write(data[:self.segment_bytes - self.current_bytes])
+        self.current_bytes += written
+        return written
+
+    def close(self):
+        self.file.close()
+
+    def receipt(self):
+        return {'start_offset': self.evicted_bytes,
+                'end_offset': self.evicted_bytes + self.previous_bytes + self.current_bytes,
+                'previous_bytes': self.previous_bytes, 'current_bytes': self.current_bytes}
+
+
 class WorldLogGate:
     """One supervisor only: nonblocking readers + bounded asynchronous disk writer."""
 
-    def __init__(self, directory, world_save_dir="", max_bytes=_DEFAULT_MAX_BYTES):
+    def __init__(self, directory, world_save_dir="", max_bytes=_DEFAULT_MAX_BYTES, retention="full"):
+        _validate_retention(retention, max_bytes)
         # Filesystem operations must not stall the supervisor indefinitely.
         created, errors = [], []
         def create_directory():
@@ -124,6 +169,8 @@ class WorldLogGate:
         self._lock = threading.Lock()
         self.failure = None
         self.closed_streams = set()
+        self.retention = retention
+        self._rolling_logs = {}
         self.max_bytes = max_bytes
         self.started_monotonic = time.monotonic()
         self.counts = {'stdout': 0, 'stderr': 0}
@@ -234,8 +281,11 @@ class WorldLogGate:
                         self._notify()
                         continue
                     self.observed[name] += len(data)
-                    remaining = max(0, self.max_bytes - sum(self.counts.values()))
-                    accepted, dropped = data[:remaining], len(data) - min(len(data), remaining)
+                    accepted = data
+                    if self.retention == 'full':
+                        remaining = max(0, self.max_bytes - sum(self.counts.values()))
+                        accepted = data[:remaining]
+                    dropped = len(data) - len(accepted)
                     self.counts[name] += len(accepted)
                     self.discarded[name] += dropped
                     if accepted:
@@ -319,7 +369,12 @@ class WorldLogGate:
         files = {}
         try:
             for name in ('stdout', 'stderr'):
-                files[name] = (self.directory / f'{name}.log').open('xb', buffering=0)
+                if self.retention == 'rolling':
+                    files[name] = self._rolling_logs[name] = _RollingStream(
+                        self.directory, name, self.max_bytes // 4
+                    )
+                else:
+                    files[name] = (self.directory / f'{name}.log').open('xb', buffering=0)
             while True:
                 item = self._events.get()
                 if item is None:
@@ -349,7 +404,17 @@ class WorldLogGate:
 
     def _receipt(self):
         elapsed = max(0.0, time.monotonic() - self.started_monotonic)
-        return {'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
+        retention = {'retention': self.retention}
+        if self.retention == 'rolling':
+            tails = (None if self._writer.is_alive() else
+                     {name: stream.receipt() for name, stream in self._rolling_logs.items()})
+            retention['retained_ranges'] = tails
+            retention['full_raw_history_available'] = (
+                self.stream_integrity_complete and not self._reader.is_alive()
+                and not self._writer.is_alive() and self.observed == self.stored
+                and len(tails) == 2 and all(tail['start_offset'] == 0 for tail in tails.values())
+            )
+        return {**retention, 'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
                 'elapsed_s': elapsed, 'observed_bytes_per_s': (sum(self.observed.values()) / elapsed if elapsed else None),
                 'fence_token': self.fence_token.decode('ascii'),
                 'supervisor_pid': os.getpid(), 'world_save_dir': self.world_save_dir,

@@ -19,6 +19,7 @@ task_config:
     directory: /absolute/path/to/private/world-logs
     fence_timeout_s: 5.0
     max_bytes: 268435456  # per World, default 256 MiB
+    retention: full  # optionally use rolling for a bounded raw tail
     graceful_teardown_s: 5.0  # bounded gate-fault cleanup window, max 15 s
 ```
 
@@ -93,16 +94,42 @@ An unterminated final ordinary line is preserved and counted as unknown rather t
 
 The 256 MiB per-World default is a reliability guard for an explicit opt-in,
 not a guarantee suitable for arbitrary training duration: once the combined
-raw stdout/stderr bytes reach the limit, the gate fails closed and terminates
+raw stdout/stderr bytes exceed the limit in the default `full` mode, the gate fails closed and terminates
 that World. The receipt records the configured limit, observed/stored/discarded
 bytes and average observed bytes/second over the World lifetime; the latter is
 not a steady-state throughput estimate. Configure the limit for the workload,
 storage and number of Worlds; do not infer a safe long-run duration from a
-short probe. Observable bounded rotation or externally persisted logs would
-require a separate design and validation.
+short probe.
 Each RPC itself adds 110 raw marker bytes. At 20 RPC/s this alone is about
 181 MiB per World per day, filling the default cap in roughly 1.4 days;
 application output adds to this rate.
+
+For a long-lived World, opt into `retention: rolling` in the same monitor
+configuration. The reader classifies the inherited stream throughout the
+World's lifetime, including bytes that will later age out of the stored log.
+The writer keeps two chronological segments per stream, each up to
+`floor(max_bytes / 4)` bytes. The minimum total budget in this mode is 16 KiB.
+Once both segments fill, the writer replaces the oldest segment and continues.
+The budget covers logical raw file bytes and excludes filesystem overhead
+and the receipt. The names are `stdout.tail.previous` (when present),
+`stdout.tail.current` and their stderr equivalents. Read the previous
+segment first. Queue overruns, write or rotation failures, broken fences
+and World deadlines continue to invalidate the World.
+
+In a completed rolling-mode `monitor.json`, `retained_ranges` gives each
+stream's half-open byte interval `[start_offset, end_offset)` from process
+startup. `start_offset` counts bytes deliberately evicted. `observed`,
+`counts` and `stored` are lifetime counters. `discarded` counts bytes
+rejected at ingestion. `stream_integrity_complete` concerns ingestion and
+write integrity. Consult `full_raw_history_available` separately before
+claiming complete raw evidence. A receipt produced before the writer stops
+has unavailable ranges. The renderer labels its output as a tail and
+reports both offsets. The first retained byte can be in the middle of an
+application line or diagnostic fence. Lifetime severity totals still cover
+recognized records, including evicted ones, when their completeness flag is
+true. Use full retention for an independent audit of every raw line.
+Rolling bounds stored history and uses the same per-RPC fence. Its impact
+on production throughput requires measurement on the actual workload.
 
 Log records are recognized even when a prior native progress message lacks a
 newline and the exact tested Kit record follows it on the same byte line.

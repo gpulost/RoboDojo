@@ -5,15 +5,23 @@ import json
 from pathlib import Path
 
 
-def render(source, target, token, chunk_size=65536):
+def _chunks(paths, chunk_size):
+    for path in paths:
+        with path.open('rb') as inp:
+            while chunk := inp.read(chunk_size):
+                yield chunk
+    yield b''
+
+
+def render(source, target, token, chunk_size=65536, *, previous=None):
     prefix = b'\x00RLG:' + token.encode('ascii') + b':'
     marker_len = len(prefix) + 16 + 1
     carry = b''
     raw_hash, clean_hash = hashlib.sha256(), hashlib.sha256()
     count = 0
-    with source.open('rb') as inp, target.open('xb') as out:
-        while True:
-            chunk = inp.read(chunk_size)
+    paths = [source] if previous is None else [previous, source]
+    with target.open('xb') as out:
+        for chunk in _chunks(paths, chunk_size):
             raw_hash.update(chunk)
             eof = not chunk
             carry += chunk
@@ -60,10 +68,24 @@ def main():
         raise ValueError('invalid fence token in monitor receipt')
     args.output_dir.mkdir()  # never overwrite raw evidence or a previous view
     result = {}
+    rolling = metadata.get('retention') == 'rolling'
     for name in ('stdout', 'stderr'):
-        result[name] = render(args.world_dir / f'{name}.log', args.output_dir / f'{name}.log', token)
+        source = args.world_dir / f'{name}.log'
+        previous = None
+        if rolling:
+            offsets = metadata['retained_ranges'][name]
+            source = args.world_dir / f'{name}.tail.current'
+            if offsets['previous_bytes']:
+                previous = args.world_dir / f'{name}.tail.previous'
+            if (source.stat().st_size != offsets['current_bytes']
+                    or (previous and previous.stat().st_size != offsets['previous_bytes'])):
+                raise ValueError(f'{name} tail sizes do not match final receipt')
+        result[name] = render(source, args.output_dir / f'{name}.log', token, previous=previous)
+        if rolling:
+            result[name]['source_range'] = [offsets['start_offset'], offsets['end_offset']]
     (args.output_dir / 'view.json').write_text(json.dumps({
-        'kind': 'derived_marker_free_view', 'streams': result,
+        'kind': 'derived_marker_free_tail' if rolling else 'derived_marker_free_view',
+        'streams': result,
         'note': 'Raw World logs are unchanged and remain authoritative.'}, indent=2) + '\n')
     print(json.dumps(result))
 
