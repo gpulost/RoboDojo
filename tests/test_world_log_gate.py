@@ -18,10 +18,23 @@ def log_worker(channel, config, n_envs):
     if mode == 'startup_error':
         os.write(2, b'2026-12-05T00:00:00Z [2ms] [Error] [omni.start] boot failure\n')
         time.sleep(5)
+    if mode == 'startup_hang':
+        time.sleep(8)
+    if mode == 'startup_worker_failure':
+        channel.send((False, 'original startup failure'))
+        return
     channel.send((True, None))
     while True:
         request = channel.recv()
         method = request[0]
+        if method == 'step' and mode == 'worker_error_close_gate':
+            channel.send((False, 'original worker failure', {'version': 1, 'reset_safety': 'unknown'}))
+            continue
+        if method == 'close' and mode == 'worker_error_close_gate':
+            channel.send((True, None))
+            os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.close] secondary error\n')
+            time.sleep(.2)
+            return
         if method == 'step' and mode in ('step_error', 'ignore_term'):
             os.write(2, b'2026-12-05T00:00:00Z [3ms] [Error] [omni.test] injected step error\n')
             time.sleep(5)
@@ -1018,3 +1031,315 @@ def test_stuck_owned_tracker_is_bounded_and_force_stopped(monkeypatch):
         if child.poll() is None:
             child.kill()
             child.wait(timeout=2)
+
+
+def test_worker_failure_retains_same_world_kit_event_during_graceful_close(tmp_path):
+    config = cfg(tmp_path, 'worker_error_close_gate')
+    config['shared_world_initialization_timeout_s'] = 20
+    worker = SharedWorker(log_worker, config, 2)
+    try:
+        with pytest.raises(RuntimeError, match='original worker failure') as caught:
+            worker.call('step')
+        info = caught.value.robodojo_failure
+        assert info['category'] == 'worker_error'
+        assert info['cleanup_status'] == 'completed'
+        assert info['secondary_kit_events'] == [{
+            'category': 'kit_log_gate', 'world_index': None, 'phase': 'close',
+            'kit_severity': 'error', 'cleanup_status': 'completed'}]
+    finally:
+        worker.close(False)
+
+
+def test_group_preserves_same_world_and_peer_kit_events():
+    import threading
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    from robodojo_runtime.failure import record_failure
+    original = record_failure(RuntimeError('original worker failure'), phase='step', category='worker_error',
+                              state_invalid=True, cleanup_status='completed')
+    original.robodojo_failure['secondary_kit_events'] = [{
+        'category': 'kit_log_gate', 'world_index': None, 'phase': 'close',
+        'kit_severity': 'error', 'cleanup_status': 'completed'}]
+    peer = record_failure(KitLogGateError('event'), phase='close', category='kit_log_gate',
+                          state_invalid=True, cleanup_status='failed', kit_severity='fatal')
+    class Remote:
+        def close(self, _): raise peer
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [Remote()]
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = None
+    group._record_group_failure(original, 'step')
+    info = original.robodojo_failure
+    assert info['category'] == 'worker_error' and info['cleanup_status'] == 'failed'
+    assert [(e['world_index'], e['kit_severity'], e['cleanup_status'])
+            for e in info['secondary_kit_events']] == [
+                (None, 'error', 'completed'), (0, 'fatal', 'failed')]
+    cloudpickle = pytest.importorskip('ray.cloudpickle')
+    assert cloudpickle.loads(cloudpickle.dumps(original)).robodojo_failure == info
+
+
+@pytest.mark.parametrize('mode,expected', [('startup_error', 'kit_log_gate'),
+                                            ('startup_hang', 'initialization_timeout')])
+def test_initialization_deadline_and_gate_preserve_correct_failure(tmp_path, mode, expected):
+    config = cfg(tmp_path, mode)
+    config['shared_world_initialization_timeout_s'] = 1.5 if mode == 'startup_hang' else 5
+    with pytest.raises((TimeoutError, KitLogGateError)) as caught:
+        SharedWorker(log_worker, config, 2)
+    assert caught.value.robodojo_failure['category'] == expected
+    assert caught.value.robodojo_failure['state_invalid'] is True
+    assert caught.value.robodojo_failure['cleanup_status'] == 'completed'
+    if mode == 'startup_error':
+        assert caught.value.robodojo_failure['kit_severity'] == 'error'
+
+
+def test_startup_reported_failure_stays_primary_if_cleanup_finds_kit_event(tmp_path, monkeypatch):
+    import robodojo_runtime.worker_lifecycle as lifecycle
+    original_abort = lifecycle.SharedWorker._abort
+    def abort_with_event(self, error):
+        cleaned = original_abort(self, error)
+        self._log_failure = 'RoboDojo log gate: Kit Error on stderr: secondary'
+        return cleaned
+    monkeypatch.setattr(lifecycle.SharedWorker, '_abort', abort_with_event)
+    config = cfg(tmp_path, 'startup_worker_failure')
+    config['shared_world_initialization_timeout_s'] = 8
+    with pytest.raises(RuntimeError, match='original startup failure') as caught:
+        SharedWorker(log_worker, config, 2)
+    assert caught.value.robodojo_failure['category'] == 'worker_error'
+    assert caught.value.robodojo_failure['secondary_kit_events'] == [{
+        'category': 'kit_log_gate', 'world_index': None, 'phase': 'startup',
+        'kit_severity': 'error', 'cleanup_status': 'completed'}]
+
+
+def test_group_constructor_preserves_startup_secondary_event(monkeypatch):
+    import robodojo_runtime.bridge as bridge
+    from robodojo_runtime.failure import record_failure
+    primary = record_failure(RuntimeError('original startup failure'), phase='startup', category='worker_error',
+                             state_invalid=True, cleanup_status='completed')
+    primary.robodojo_failure['secondary_kit_events'] = [{
+        'category': 'kit_log_gate', 'world_index': None, 'phase': 'startup',
+        'kit_severity': 'error', 'cleanup_status': 'completed'}]
+    def fail(*args, **kwargs): raise primary
+    monkeypatch.setattr(bridge, '_RemoteEnv', fail)
+    with pytest.raises(RuntimeError, match='original startup failure') as caught:
+        bridge._SharedWorldGroup({}, 1, 1)
+    assert caught.value is primary
+    assert primary.robodojo_failure['secondary_kit_events'][0]['world_index'] == 0
+
+
+def test_group_collects_simultaneous_kit_events_without_losing_primary():
+    import threading
+    import numpy as np
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    from robodojo_runtime.failure import record_failure
+    barrier = threading.Barrier(2)
+    class World:
+        def __init__(self, severity): self.severity = severity
+        def call(self, method, *args):
+            barrier.wait(timeout=3)
+            raise record_failure(KitLogGateError(self.severity), phase='step', category='kit_log_gate',
+                                 state_invalid=True, cleanup_status='completed', kit_severity=self.severity)
+        def close(self, clear_cache): pass
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [World('error'), World('fatal')]
+    group.lanes_per_world = 1
+    group.reset_concurrency = 2
+    group._zero_delay_cold_capture_pending = False
+    group._lock, group._close_lock = threading.Lock(), threading.Lock()
+    group._failure_cleanup_error = group._failure_event_error = None
+    with pytest.raises(KitLogGateError) as caught:
+        group.call('step', np.zeros((2, 1, 1)))
+    info = caught.value.robodojo_failure
+    assert info['category'] == 'kit_log_gate' and info['cleanup_status'] == 'completed'
+    assert len(info['secondary_kit_events']) == 1
+    event = info['secondary_kit_events'][0]
+    assert {info['kit_severity'], event['kit_severity']} == {'error', 'fatal'}
+    assert event['world_index'] in (0, 1) and event['cleanup_status'] == 'completed'
+
+
+def test_group_failure_diagnostic_drain_does_not_wait_forever_for_peer():
+    import threading
+    import numpy as np
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    release, running = threading.Event(), threading.Event()
+    class World:
+        def __init__(self, stuck): self.stuck = stuck
+        def call(self, method, *args):
+            if self.stuck:
+                running.set()
+                release.wait(5)
+                return []
+            assert running.wait(2)
+            raise RuntimeError('primary')
+        def close(self, clear_cache): pass
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [World(False), World(True)]
+    group.lanes_per_world = 1
+    group.reset_concurrency = 2
+    group._zero_delay_cold_capture_pending = False
+    group._lock, group._close_lock = threading.Lock(), threading.Lock()
+    group._failure_cleanup_error = group._failure_event_error = None
+    start = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match='primary') as caught:
+            group.call('step', np.zeros((2, 1, 1)))
+        assert time.monotonic() - start < 3
+        assert caught.value.robodojo_failure['unobserved_peer_worlds'] == [1]
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize('interrupt_type', [KeyboardInterrupt, SystemExit])
+def test_group_close_continues_after_interrupt_and_retains_failed_handle(interrupt_type):
+    import threading
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    attempted = []
+    class World:
+        def __init__(self, name): self.name = name
+        def close(self, clear_cache):
+            attempted.append(self.name)
+            if self.name == 'first': raise interrupt_type('injected')
+    first, second = World('first'), World('second')
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [first, second]
+    group._close_lock = threading.Lock()
+    group._failure_cleanup_error = group._failure_event_error = None
+    with pytest.raises(interrupt_type):
+        group.close(False)
+    assert attempted == ['first', 'second']
+    assert group.worlds == []
+    assert group._failed_close_worlds == ((0, first),)
+    assert isinstance(group._failure_cleanup_error, interrupt_type)
+    with pytest.raises(RuntimeError, match='cleanup previously failed'):
+        group.close(False)
+    assert attempted == ['first', 'second']
+
+
+def test_group_interrupt_during_wait_closes_peers_without_unbounded_executor_wait(monkeypatch):
+    import threading
+    import numpy as np
+    import robodojo_runtime.bridge as bridge
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    release = threading.Event()
+    started = threading.Barrier(3)
+    finished = [threading.Event(), threading.Event()]
+    attempted = []
+    class World:
+        def __init__(self, index): self.index = index
+        def call(self, method, *args):
+            try:
+                started.wait(timeout=3)
+                release.wait(8)
+                return []
+            finally:
+                finished[self.index].set()
+        def close(self, clear_cache): attempted.append(self.index)
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [World(0), World(1)]
+    group.lanes_per_world = 1
+    group.reset_concurrency = 2
+    group._zero_delay_cold_capture_pending = False
+    group._lock, group._close_lock = threading.Lock(), threading.Lock()
+    group._failure_cleanup_error = group._failure_event_error = None
+    original_wait = bridge.wait
+    first = True
+    def interrupted_wait(*args, **kwargs):
+        nonlocal first
+        if first:
+            first = False
+            started.wait(timeout=3)
+            raise KeyboardInterrupt('injected while waiting')
+        return original_wait(*args, **kwargs)
+    monkeypatch.setattr(bridge, 'wait', interrupted_wait)
+    start = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt, match='injected while waiting') as caught:
+            group.call('step', np.zeros((2, 1, 1)))
+        assert time.monotonic() - start < 3
+        assert attempted == [0, 1]
+        assert caught.value.robodojo_failure['unobserved_peer_worlds'] == [0, 1]
+    finally:
+        release.set()
+        assert all(event.wait(3) for event in finished)
+
+
+@pytest.mark.parametrize('fail_at', [1, 2])
+def test_group_partial_thread_submission_failure_preserves_error(monkeypatch, fail_at):
+    import threading
+    import numpy as np
+    import robodojo_runtime.bridge as bridge
+    from robodojo_runtime.bridge import _SharedWorldGroup
+    release = threading.Event()
+    finished = threading.Event()
+    attempted = []
+    class World:
+        def __init__(self, index): self.index = index
+        def call(self, method, *args):
+            try: release.wait(8)
+            finally: finished.set()
+            return []
+        def close(self, clear_cache): attempted.append(self.index)
+    group = _SharedWorldGroup.__new__(_SharedWorldGroup)
+    group.worlds = [World(0), World(1)]
+    group.lanes_per_world = 1
+    group.reset_concurrency = 2
+    group._zero_delay_cold_capture_pending = False
+    group._lock, group._close_lock = threading.Lock(), threading.Lock()
+    group._failure_cleanup_error = group._failure_event_error = None
+    real_pool = bridge.ThreadPoolExecutor
+    class FailingPool(real_pool):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.submissions = 0
+        def submit(self, *args, **kwargs):
+            self.submissions += 1
+            if self.submissions == fail_at:
+                raise RuntimeError('injected thread creation failure')
+            return super().submit(*args, **kwargs)
+    monkeypatch.setattr(bridge, 'ThreadPoolExecutor', FailingPool)
+    try:
+        with pytest.raises(RuntimeError, match='injected thread creation failure') as caught:
+            group.call('step', np.zeros((2, 1, 1)))
+        assert attempted == [0, 1]
+        if fail_at == 2:
+            assert caught.value.robodojo_failure['unobserved_peer_worlds'] == [0]
+        else:
+            assert 'unobserved_peer_worlds' not in caught.value.robodojo_failure
+    finally:
+        release.set()
+        if fail_at == 2:
+            assert finished.wait(3)
+
+
+def test_startup_timeout_and_cleanup_kit_event_both_structured(tmp_path, monkeypatch):
+    import robodojo_runtime.worker_lifecycle as lifecycle
+    original_abort = lifecycle.SharedWorker._abort
+    def abort_with_event(self, error):
+        cleaned = original_abort(self, error)
+        self._log_failure = 'RoboDojo log gate: Kit Error on stderr: secondary'
+        return cleaned
+    monkeypatch.setattr(lifecycle.SharedWorker, '_abort', abort_with_event)
+    config = cfg(tmp_path, 'startup_hang')
+    config['shared_world_initialization_timeout_s'] = 1.5
+    with pytest.raises(KitLogGateError) as caught:
+        SharedWorker(log_worker, config, 2)
+    info = caught.value.robodojo_failure
+    assert info['category'] == 'kit_log_gate' and info['kit_severity'] == 'error'
+    assert info['secondary_failures'] == [{'phase': 'startup', 'category': 'initialization_timeout',
+                                           'cleanup_status': 'completed'}]
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    cloudpickle = pytest.importorskip('ray.cloudpickle')
+    assert cloudpickle.loads(cloudpickle.dumps(caught.value)).robodojo_failure == info
+
+
+def test_group_constructor_preserves_timeout_and_kit_metadata(monkeypatch):
+    import robodojo_runtime.bridge as bridge
+    from robodojo_runtime.failure import record_failure
+    primary = record_failure(KitLogGateError('gate'), phase='startup', category='kit_log_gate',
+                             state_invalid=True, cleanup_status='completed', kit_severity='error')
+    primary.robodojo_failure['secondary_failures'] = [
+        {'phase': 'startup', 'category': 'initialization_timeout', 'cleanup_status': 'completed'}]
+    def fail(*args, **kwargs): raise primary
+    monkeypatch.setattr(bridge, '_RemoteEnv', fail)
+    with pytest.raises(KitLogGateError) as caught:
+        bridge._SharedWorldGroup({}, 1, 1)
+    assert caught.value.robodojo_failure['secondary_failures'] == [
+        {'phase': 'startup', 'category': 'initialization_timeout', 'cleanup_status': 'completed'}]

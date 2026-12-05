@@ -60,6 +60,19 @@ class _ColdCaptureTimeout(TimeoutError):
     """The resident worker did not finish its first zero-delay capture on time."""
 
 
+class _InitializationTimeout(TimeoutError):
+    """The shared World's total initialization budget expired."""
+
+
+def initialization_timeout(config):
+    value = config.get("shared_world_initialization_timeout_s")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError("shared_world_initialization_timeout_s must be positive finite seconds or None")
+    return float(value)
+
+
 def camera_timeout(config):
     value = config.get("shared_world_camera_timeout_s", 30)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -598,6 +611,10 @@ class SharedWorker:
     """Own a shared world's RPC lifecycle and its dedicated process supervisor."""
 
     def __init__(self, worker, config, n_envs):
+        self._initialization_started = time.monotonic()
+        self._initialization_timeout = initialization_timeout(config)
+        self._initialization_deadline = (None if self._initialization_timeout is None else
+                                         self._initialization_started + self._initialization_timeout)
         self._timeouts = shared_timeouts(config)
         self._log_config = log_gate_config(config)
         self._log_failure = None
@@ -615,7 +632,8 @@ class SharedWorker:
         self._process = multiprocessing.get_context("spawn").Process(
             target=_supervise, args=(supervisor, live, worker, n_envs, self._log_config)
         )
-        deadline = self._deadline("startup")
+        deadline, init_limited = self._operation_deadline("startup")
+        self._initialization_progress("startup", "begin")
         with live, supervisor:
             try:
                 self._process.start()
@@ -624,33 +642,83 @@ class SharedWorker:
                 control.close()
                 raise
         self._finalizer = Finalize(self, _close_owner_sockets, (control, caller), exitpriority=10)
+        worker_reported_error = False
         try:
             self._rpc.send(config, deadline)
             ok, result = self._rpc.recv(deadline)
             if not ok:
+                worker_reported_error = True
                 raise RuntimeError(result)
         except BaseException as error:
             cleaned = self._abort(error)
-            if self._log_failure:
+            if self._log_failure and not worker_reported_error:
                 result = KitLogGateError(self._log_failure)
+            elif isinstance(error, TimeoutError) and init_limited:
+                result = self._initialization_error("startup")
             elif isinstance(error, TimeoutError):
                 result = TimeoutError("Timed out starting the RoboDojo shared world")
             elif isinstance(error, (EOFError, OSError)):
                 result = RuntimeError("RoboDojo shared worker exited during startup")
             else:
                 result = error
-            record_failure(result, phase="startup", category="kit_log_gate" if self._log_failure else failure_category(error),
-                           state_invalid=True, cleanup_status="completed" if cleaned else "failed",
-                           kit_severity=_gate_severity(self._log_failure))
+            self._note_initialization_limits(result)
+            category = ("kit_log_gate" if self._log_failure and not worker_reported_error else
+                        "initialization_timeout" if isinstance(result, _InitializationTimeout) else failure_category(error))
+            status = "completed" if cleaned else "failed"
+            record_failure(result, phase="startup", category=category, state_invalid=True,
+                           cleanup_status=status,
+                           kit_severity=_gate_severity(self._log_failure) if category == "kit_log_gate" else "unknown")
+            if category == "kit_log_gate" and isinstance(error, TimeoutError):
+                result.robodojo_failure["secondary_failures"] = [{
+                    "phase": "startup", "category": "initialization_timeout" if init_limited else "timeout",
+                    "cleanup_status": status,
+                }]
+            if self._log_failure and worker_reported_error:
+                result.robodojo_failure["secondary_kit_events"] = [{
+                    "category": "kit_log_gate", "world_index": None, "phase": "startup",
+                    "kit_severity": _gate_severity(self._log_failure), "cleanup_status": status,
+                }]
             if result is not error:
                 raise result from error
             raise
+        self._initialization_progress("startup", "end")
 
     def _deadline(self, name):
         return time.monotonic() + self._timeouts[name]
 
-    def _request(self, method, args, deadline):
-        request = (method, args, deadline) if self._pass_deadline else (method, args)
+    def _operation_deadline(self, name):
+        phase_deadline = self._deadline(name)
+        total = self._initialization_deadline
+        if total is not None and self._first_observation_pending and total <= phase_deadline:
+            return total, True
+        return phase_deadline, False
+
+    def _initialization_progress(self, phase, event):
+        if self._initialization_deadline is not None and self._first_observation_pending:
+            elapsed = time.monotonic() - self._initialization_started
+            logger.info("RoboDojo initialization phase=%s event=%s elapsed_s=%.3f budget_s=%.3f remaining_s=%.3f",
+                        phase, event, elapsed, self._initialization_timeout,
+                        max(0.0, self._initialization_deadline - time.monotonic()))
+
+    def _initialization_error(self, phase):
+        elapsed = time.monotonic() - self._initialization_started
+        return _InitializationTimeout(
+            f"RoboDojo shared world initialization timed out during {phase} "
+            f"(elapsed {elapsed:.3f}s; total budget {self._initialization_timeout:.3f}s); "
+            "existing phase and camera limits remain independent"
+        )
+
+    def _note_initialization_limits(self, error):
+        if self._initialization_deadline is not None and self._first_observation_pending:
+            error.add_note(
+                f"The {self._initialization_timeout:.3f}s initialization budget is an additional "
+                "upper limit; existing phase and camera timeouts can expire earlier."
+            )
+
+    def _request(self, method, args, deadline, init_limited=False):
+        pass_deadline = self._pass_deadline or (self._initialization_deadline is not None and self._first_observation_pending)
+        request = ((method, args, deadline, True) if init_limited else
+                   (method, args, deadline) if pass_deadline else (method, args))
         self._rpc.send(request, deadline)
         reply = self._rpc.recv(deadline)
         while reply[0] == _COLD_CAPTURE_DEADLINE:
@@ -658,6 +726,8 @@ class SharedWorker:
             try:
                 ended = self._rpc.recv(capture_deadline)
             except TimeoutError as error:
+                if init_limited and reply[1] == deadline:
+                    raise self._initialization_error("first_observation") from error
                 raise _ColdCaptureTimeout(
                     f"RoboDojo cold zero_delay camera capture exceeded its deadline during {method}"
                 ) from error
@@ -675,9 +745,11 @@ class SharedWorker:
             self._busy = True
         phase = ("first_observation" if method == "get_obs" and self._first_observation_pending else
                  "observation" if method == "get_obs" else method)
+        self._initialization_progress(phase, "begin")
+        init_limited = False
         try:
-            deadline = self._deadline("reset" if method == "reset" else "call")
-            reply = self._request(method, args, deadline)
+            deadline, init_limited = self._operation_deadline("reset" if method == "reset" else "call")
+            reply = self._request(method, args, deadline, init_limited)
             ok, result = reply[:2]
         except BaseException as error:
             with self._state:
@@ -688,11 +760,30 @@ class SharedWorker:
                 self._raise_closed_during_call(phase, error)
             if self._log_failure:
                 result = KitLogGateError(self._log_failure)
+                self._note_initialization_limits(result)
+                status = "completed" if cleaned else "failed"
                 record_failure(result, phase=phase, category="kit_log_gate", state_invalid=True,
-                               cleanup_status="completed" if cleaned else "failed",
-                               kit_severity=_gate_severity(self._log_failure))
+                               cleanup_status=status, kit_severity=_gate_severity(self._log_failure))
+                if isinstance(error, TimeoutError):
+                    category = ("cold_capture_timeout" if isinstance(error, _ColdCaptureTimeout) else
+                                "initialization_timeout" if init_limited else "timeout")
+                    result.robodojo_failure["secondary_failures"] = [{
+                        "phase": phase, "category": category, "cleanup_status": status,
+                    }]
                 raise result from error
+            initialization_expired = (
+                isinstance(error, _InitializationTimeout) or
+                (isinstance(error, TimeoutError) and not isinstance(error, _ColdCaptureTimeout) and init_limited)
+            )
+            if initialization_expired:
+                result = error if isinstance(error, _InitializationTimeout) else self._initialization_error(phase)
+                record_failure(result, phase=phase, category="initialization_timeout", state_invalid=True,
+                               cleanup_status="completed" if cleaned else "failed")
+                if result is not error:
+                    raise result from error
+                raise
             if isinstance(error, _ColdCaptureTimeout):
+                self._note_initialization_limits(error)
                 record_failure(error, phase=phase, category="cold_capture_timeout", state_invalid=True,
                                cleanup_status="completed" if cleaned else "failed")
                 raise
@@ -704,6 +795,7 @@ class SharedWorker:
                 result = RuntimeError(f"RoboDojo shared worker exited during {method}")
             else:
                 result = error
+            self._note_initialization_limits(result)
             record_failure(result, phase=phase, category=failure_category(error), state_invalid=True,
                            cleanup_status="completed" if cleaned else "failed")
             if result is not error:
@@ -720,6 +812,8 @@ class SharedWorker:
                 if not closing:
                     if invalid:
                         self._closed = True
+                    if ok:
+                        self._initialization_progress(phase, "end")
                     if ok and method in ("get_obs", "step"):
                         self._first_observation_pending = False
                     self._busy = False
@@ -728,12 +822,22 @@ class SharedWorker:
             if not ok:
                 error = RuntimeError(result)
                 if invalid:
-                    cleaned = self._abort(error)
+                    # The worker has returned an error, so its main thread is
+                    # responsive. Give it a bounded opportunity to release its
+                    # cameras before resorting to process-group termination.
+                    cleaned = self._close_after_worker_failure(error)
                     status = "completed" if cleaned else "failed"
                 else:
                     status = "not_attempted"
                 record_failure(error, phase=phase, category="worker_error", state_invalid=invalid,
                                cleanup_status=status)
+                if getattr(self, "_log_failure", None):
+                    # Preserve the completed worker failure as primary; a Kit
+                    # event observed while it was closing is additional evidence.
+                    error.robodojo_failure["secondary_kit_events"] = [{
+                        "category": "kit_log_gate", "world_index": None, "phase": "close",
+                        "kit_severity": _gate_severity(self._log_failure), "cleanup_status": status,
+                    }]
                 raise error
             return result
 
@@ -819,6 +923,30 @@ class SharedWorker:
             original_error.add_note(str(cleanup_error))
             return False
         return True
+
+    def _close_after_worker_failure(self, original_error):
+        """Try one bounded orderly close after a completed failure reply.
+
+        Do not call this for RPC timeout/disconnect: the worker may still be
+        executing a partial action. The original exception remains authoritative.
+        """
+        deadline = self._deadline("close")
+        try:
+            ok, result = self._request("close", (False,), deadline)
+            if not ok:
+                raise RuntimeError(result)
+            if not _wait_supervisor_exit(self._process, _remaining(deadline)):
+                raise TimeoutError("Timed out waiting for the failed World to close")
+            self._shutdown(force=False)
+            return True
+        except BaseException as cleanup_error:
+            original_error.add_note(f"Orderly close after worker failure failed: {cleanup_error}")
+            # _shutdown always sets _done and closes its control socket, even
+            # if it fails; a second shutdown would obscure that failure.
+            cleaned = self._abort(original_error) if not self._done.is_set() else False
+            if not isinstance(cleanup_error, Exception):
+                raise
+            return cleaned
 
     def _shutdown(self, *, force):
         try:

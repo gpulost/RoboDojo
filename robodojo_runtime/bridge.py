@@ -635,7 +635,8 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
         while True:
             request = connection.recv()
             method, args = request[:2]
-            rpc_deadline = request[2] if len(request) == 3 else None
+            rpc_deadline = request[2] if len(request) >= 3 else None
+            init_limited = request[3] if len(request) == 4 else False
             if method == "close" and n_envs is not None:
                 # Kit exits the owned process during fast shutdown. Let the
                 # caller receive the acknowledgement and reap the worker.
@@ -645,6 +646,7 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             try:
                 if n_envs is not None:
                     native._rpc_deadline = rpc_deadline
+                    native._rpc_initialization_limited = init_limited
                 result = getattr(native, method)(*args)
                 connection.send((True, result))
             except Exception as error:  # noqa: BLE001 - preserve native errors across the process boundary
@@ -662,6 +664,7 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             finally:
                 if n_envs is not None:
                     native._rpc_deadline = None
+                    native._rpc_initialization_limited = False
             if method == "close":
                 break
     except EOFError:
@@ -733,6 +736,7 @@ class _SharedWorldGroup:
         self._failure_event_error = None
         self._close_errors = ()
         self._close_error_metadata = ()
+        self._failed_close_worlds = ()
         output_root = Path(config.get("save_dir", os.getcwd())) / f"world_group_{uuid4().hex}"
         try:
             for index in range(n_envs // lanes_per_world):
@@ -752,6 +756,13 @@ class _SharedWorldGroup:
             record_failure(error, phase="startup", category=prior.get("category", failure_category(error)),
                            state_invalid=True, cleanup_status=cleanup,
                            kit_severity=prior.get("kit_severity", "unknown"))
+            if prior.get("secondary_failures"):
+                error.robodojo_failure["secondary_failures"] = list(prior["secondary_failures"])
+            if prior.get("secondary_kit_events"):
+                error.robodojo_failure["secondary_kit_events"] = [
+                    {**event, "world_index": index if event.get("world_index") is None else event["world_index"]}
+                    for event in prior["secondary_kit_events"]
+                ]
             self._attach_close_events(error)
             raise
 
@@ -797,16 +808,38 @@ class _SharedWorldGroup:
                 width = min(len(items), self.reset_concurrency) if method == "reset" or cold_capture else len(items)
                 results = []
                 for offset in range(0, len(items), width):
-                    with ThreadPoolExecutor(max_workers=width) as pool:
-                        pending = [pool.submit(worlds[i].call, method, *arguments)
-                                   for i, arguments in items[offset:offset + width]]
+                    pool = ThreadPoolExecutor(max_workers=width)
+                    failed = False
+                    submitted, pending = [], []
+                    try:
+                        for i, arguments in items[offset:offset + width]:
+                            future = pool.submit(worlds[i].call, method, *arguments)
+                            submitted.append((i, future))
+                            pending.append(future)
                         done, _ = wait(pending, return_when=FIRST_EXCEPTION)
-                        for future in done:
-                            if future.exception() is not None:
-                                # Wake peers still blocked on RPC before exiting the pool.
-                                self._close_after_failure()
-                                future.result()
+                        primary = next(((i, future.exception()) for i, future in submitted
+                                        if future in done and not future.cancelled() and future.exception() is not None), None)
+                        if primary is not None:
+                            failed = True
+                            # Cancel peers before a bounded drain; never block indefinitely
+                            # just to collect secondary diagnostics from a stuck caller.
+                            self._close_after_failure()
+                            wait(pending, timeout=1.0)
+                            self._collect_parallel_kit_events(primary[1], primary[0], submitted)
+                            raise primary[1]
                         results.extend(future.result() for future in pending)
+                    except BaseException as error:
+                        if not failed:
+                            # An interrupt while waiting must cancel the Worlds
+                            # before executor shutdown; a hung peer must not delay
+                            # propagation indefinitely.
+                            failed = True
+                            self._close_after_failure()
+                            wait(pending, timeout=1.0)
+                            self._collect_parallel_kit_events(error, None, submitted)
+                        raise
+                    finally:
+                        pool.shutdown(wait=not failed, cancel_futures=failed)
                 if cold_capture:
                     self._zero_delay_cold_capture_pending = False
                 if method != "reset":
@@ -817,6 +850,31 @@ class _SharedWorldGroup:
                 self._record_group_failure(error, method)
                 raise
 
+    @staticmethod
+    def _collect_parallel_kit_events(primary, primary_index, submitted):
+        prior = getattr(primary, "robodojo_failure", {})
+        events = []
+        for event in prior.get("secondary_kit_events", ()):
+            events.append({**event, "world_index": primary_index if event.get("world_index") is None else event["world_index"]})
+        unobserved = []
+        for index, future in submitted:
+            if index == primary_index:
+                continue
+            if not future.done() or future.cancelled():
+                unobserved.append(index)
+                continue
+            other = future.exception()
+            info = getattr(other, "robodojo_failure", {}) if other is not None else {}
+            if info.get("category") == "kit_log_gate":
+                events.append({"category": "kit_log_gate", "world_index": index,
+                               "phase": info.get("phase", "unknown"),
+                               "kit_severity": info.get("kit_severity", "unknown"),
+                               "cleanup_status": info.get("cleanup_status", "unknown")})
+            for event in info.get("secondary_kit_events", ()):
+                events.append({**event, "world_index": index if event.get("world_index") is None else event["world_index"]})
+        primary._robodojo_parallel_kit_events = events
+        primary._robodojo_unobserved_peer_worlds = unobserved
+
     def _record_group_failure(self, error, method):
         self._close_after_failure()
         prior = getattr(error, "robodojo_failure", {})
@@ -825,6 +883,14 @@ class _SharedWorldGroup:
                        state_invalid=True,
                        cleanup_status="failed" if self._failure_cleanup_error or prior.get("cleanup_status") == "failed" else "completed",
                        kit_severity=prior.get("kit_severity", "unknown"))
+        if prior.get("secondary_failures"):
+            error.robodojo_failure["secondary_failures"] = list(prior["secondary_failures"])
+        events = getattr(error, "_robodojo_parallel_kit_events", prior.get("secondary_kit_events", ()))
+        if events:
+            error.robodojo_failure["secondary_kit_events"] = list(events)
+        unobserved = getattr(error, "_robodojo_unobserved_peer_worlds", ())
+        if unobserved:
+            error.robodojo_failure["unobserved_peer_worlds"] = list(unobserved)
         self._attach_close_events(error)
 
     def _attach_close_events(self, primary):
@@ -849,18 +915,27 @@ class _SharedWorldGroup:
             if not isinstance(getattr(primary, "robodojo_failure", None), dict):
                 record_failure(primary, phase="close", category=failure_category(primary),
                                state_invalid=True, cleanup_status="failed", kit_severity="unknown")
-            primary.robodojo_failure["secondary_kit_events"] = events
+            existing = primary.robodojo_failure.setdefault("secondary_kit_events", [])
+            for event in events:
+                if event not in existing:
+                    existing.append(event)
 
     def _close_worlds(self, clear_cache):
         worlds, self.worlds = self.worlds, []
         errors = []
         indices = []
+        unresolved = []
         for index, world in enumerate(worlds):
             try:
                 world.close(clear_cache)
-            except Exception as error:
+            except BaseException as error:
                 errors.append(error)
                 indices.append(index)
+                if getattr(error, "robodojo_failure", {}).get("cleanup_status") != "completed":
+                    unresolved.append((index, world))
+        # A signal can interrupt one close, but every peer is still attempted.
+        # Retain handles whose cleanup did not complete for diagnosis/recovery.
+        self._failed_close_worlds = tuple(unresolved)
         self._close_error_indices = tuple(indices)
         return errors
 
@@ -901,11 +976,17 @@ class _SharedWorldGroup:
                     info = getattr(errors[0], "robodojo_failure", None)
                     if isinstance(info, dict):
                         info["cleanup_status"] = "failed"
-                if len(errors) > 1 and hasattr(errors[0], "add_note"):
-                    errors[0].add_note(f"{len(errors) - 1} additional World close error(s); "
-                                       f"{len(cleanup_errors)} cleanup failure(s)")
-                self._attach_close_events(errors[0])
-                raise errors[0]
+                # Propagate user/process interrupts after all peer closes have
+                # been attempted, even if an ordinary error preceded them.
+                primary = next((error for error in errors if not isinstance(error, Exception)), errors[0])
+                if primary is not errors[0] and cleanup_errors:
+                    record_failure(primary, phase="close", category=failure_category(primary),
+                                   state_invalid=True, cleanup_status="failed")
+                if len(errors) > 1 and hasattr(primary, "add_note"):
+                    primary.add_note(f"{len(errors) - 1} additional World close error(s); "
+                                     f"{len(cleanup_errors)} cleanup failure(s)")
+                self._attach_close_events(primary)
+                raise primary
 
 
 class VectorEnv:
