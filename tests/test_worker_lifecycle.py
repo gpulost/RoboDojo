@@ -114,7 +114,7 @@ def _cold_capture_worker(channel, config, n_envs):
         if config["stall"]:
             # PyDLL retains the GIL for the entire native call. Python signal
             # handlers and watchdog threads inside this process cannot rescue it.
-            ctypes.PyDLL(None).poll(None, 0, 10000)
+            ctypes.PyDLL(None).poll(None, 0, config.get("stall_ms", 10000))
         return {}
 
     shared_world.zero_delay.capture_once = render
@@ -145,6 +145,31 @@ def test_owner_enforces_only_the_cold_capture_budget(tmp_path, stall):
             assert worker.call("get_obs") == [0]
             assert (tmp_path / "stored-observation").is_file()
         assert (tmp_path / "native-render-entered").is_file()
+    finally:
+        worker.close(False)
+
+
+def test_default_camera_budget_enforced_during_gil_holding_native_capture(tmp_path):
+    """Omitting the camera override must still bound a blocked cold frame."""
+    from robodojo_runtime.worker_lifecycle import SharedWorker, camera_timeout
+
+    config = _config(tmp_path, stall=True, stall_ms=45000,
+                     shared_world_capture_mode="zero_delay",
+                     timeouts={"call": 60, "startup": 8})
+    assert "shared_world_camera_timeout_s" not in config
+    assert camera_timeout(config) == 30
+    worker = SharedWorker(_cold_capture_worker, config, 1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="cold zero_delay camera capture"):
+            worker.call("get_obs")
+        assert 29 <= time.monotonic() - started < 37
+        assert (tmp_path / "native-render-entered").is_file()
+        assert not (tmp_path / "stored-observation").exists()
+        _assert_reaped(_read_process(tmp_path / "live.pid"))
+        _assert_reaped(_read_process(tmp_path / "supervisor.pid"))
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.call("get_obs")
     finally:
         worker.close(False)
 
