@@ -126,6 +126,8 @@ def test_kit_severity_accepts_only_verified_shape():
     assert kit_severity(b'2026-12-05T00:00:00.123456789Z [1ms] [Fatal] [omni] x') == 'Fatal'
     assert kit_severity(b'2026-12-05T00:00:00.1234567890Z [1ms] [Error] [omni] x') is None
     assert kit_severity((b'Z [' * 300000) + b'2026-12-05T00:00:00.123456Z [1ms] [Error] [omni]') == 'Error'
+    assert kit_severity(b'2026-12-05T00:00:00Z [1ms] [Error] [' + b'x' * 1000) == 'Error'
+    assert kit_severity(b'2026-12-05T00:00:00Z [1ms] [Error] ') is None
 
 
 def test_spawn_pre_target_import_error_is_captured(tmp_path):
@@ -294,6 +296,25 @@ def test_fragmented_error_crossing_two_fences_is_detected_without_newline(tmp_pa
         assert gate.finish(None) is not None
 
 
+@pytest.mark.parametrize('channel', [b'', b'x' * 513, b'x' * 1000])
+def test_known_error_prefix_with_open_or_long_channel_fails_closed(tmp_path, channel):
+    import socket
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    gate = WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        os.write(err, b'2026-12-05T00:00:00Z [3ms] [Error] [' + channel)
+        os.write(out, _marker(gate, 1)); os.write(err, _marker(gate, 1))
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert 'Kit Error' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+
+
 def test_repeated_fences_do_not_rescan_entire_unterminated_line(tmp_path, monkeypatch):
     import struct
     import robodojo_runtime.world_log_gate as module
@@ -316,6 +337,32 @@ def test_repeated_fences_do_not_rescan_entire_unterminated_line(tmp_path, monkey
         for _, writefd in gate._pipes.values():
             os.close(writefd)
         assert gate.finish(None) is None
+
+
+def test_overlong_line_completed_after_fence_fails_closed(tmp_path, monkeypatch):
+    import socket
+    import struct
+    import robodojo_runtime.world_log_gate as module
+    monkeypatch.setattr(module, '_MAX_LINE', 128)
+    gate = module.WorldLogGate(str(tmp_path))
+    try:
+        out, err = gate._pipes['stdout'][1], gate._pipes['stderr'][1]
+        os.write(err, b'x' * 118)
+        os.write(out, _marker(gate, 1)); os.write(err, _marker(gate, 1))
+        gate.fence_child.settimeout(2)
+        assert gate.fence_child.recv(8) == struct.pack('!Q', 1)
+        os.write(err, b'x' * 20 + b'\n')
+        os.write(out, _marker(gate, 2)); os.write(err, _marker(gate, 2))
+        gate.fence_child.settimeout(.3)
+        with pytest.raises(socket.timeout):
+            gate.fence_child.recv(8)
+        assert 'log line exceeded' in gate.failure
+    finally:
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is not None
+    raw = (gate.directory / 'stderr.log').read_bytes()
+    assert raw == b'x' * 118 + _marker(gate, 1) + b'x' * 20 + b'\n' + _marker(gate, 2)
 
 
 def test_overlong_unterminated_line_fails_closed(tmp_path):

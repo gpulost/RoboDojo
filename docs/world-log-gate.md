@@ -106,7 +106,9 @@ external sinks or supervisor failure paths were visible.
 
 The stream parser accepts ISO UTC timestamps with no fractional seconds or
 one to nine fractional digits. Its elapsed-time field is limited to 32 bytes
-and its channel field to 512 bytes; other shapes are unknown. The fractional
+and its ordinary channel field to 512 bytes; other shapes are unknown. A
+recognized Error/Fatal prefix through the channel's opening `[` fails closed
+even if the channel is incomplete or exceeds that bound. The fractional
 formats have synthetic CPU coverage but have not been observed in this GPU
 run. A matching string in ordinary application text is indistinguishable from
 a genuine Kit record and is handled conservatively as such.

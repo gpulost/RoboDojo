@@ -31,6 +31,11 @@ _KIT_RECORD = re.compile(
     rb'(?:\.[0-9]{1,9})?Z \[[0-9][0-9,]{0,31}ms\] '
     rb'\[(Verbose|Info|Warning|Error|Fatal)\] \[[^\]\r\n]{1,512}\]'
 )
+_KIT_ERROR_PREFIX = re.compile(
+    rb'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+    rb'(?:\.[0-9]{1,9})?Z \[[0-9][0-9,]{0,31}ms\] '
+    rb'\[(Error|Fatal)\] \['
+)
 
 
 def kit_severity(line):
@@ -41,6 +46,12 @@ def kit_severity(line):
     from a genuine Kit record in stdout/stderr and can conservatively fail closed.
     """
     found = None
+    # A recognized Error/Fatal prefix is sufficient; otherwise a very long
+    # or partially written channel could make a known error appear unknown at
+    # a fence. Like complete records, quoted prefixes can be false positives.
+    error = _KIT_ERROR_PREFIX.search(line)
+    if error:
+        return error.group(1).decode('ascii')
     # All variable-length fields are bounded, making each candidate's work
     # bounded even for adversarial native progress output with many 'Z ['s.
     for match in _KIT_RECORD.finditer(line):
@@ -244,6 +255,8 @@ class WorldLogGate:
                             continue
                         if newline < 0:
                             break
+                        if newline + 1 > _MAX_LINE:
+                            self._fail(f'{name} log line exceeded {_MAX_LINE} bytes')
                         line = bytes(buf[:newline + 1])
                         del buf[:newline + 1]
                         fence_scan_start[name] = max(0, fence_scan_start[name] - newline - 1)
