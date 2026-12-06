@@ -674,6 +674,11 @@ class SharedWorld(NativeEnv):
                 "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
                 "pooled_geometry": _pooled_geometry(self.task_config),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
+        if self.task_config.get("shared_world_rigid_cpu_dynamics", False) and getattr(self.env, "sim", None) is not None:
+            override = self.env.physics_interface.get_overwrite_gpu_setting()
+            if override != 0:
+                raise RuntimeError("PhysX CPU rigid dynamics override changed")
+            info["physx_dynamics_override"] = override
         if getattr(self, "_zero_delay_settings", None):
             info.update(capture_mode="zero_delay", **self._zero_delay_settings)
         if self.task_config.get("task_name"):
@@ -734,6 +739,8 @@ class SharedWorld(NativeEnv):
                 if env.sim is None:
                     self._catalog = SavedLayoutPool(env.seed_manager.get_seed_scene_info(index)
                                                     for index in env.seed_manager.seed_info)
+                    if self.task_config.get("shared_world_rigid_cpu_dynamics", False):
+                        self._catalog.require_rigid_dynamics()
                 for layout in layouts:
                     self._catalog.validate(layout)
                 states, fixtures = None, None

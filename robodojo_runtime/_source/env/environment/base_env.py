@@ -192,9 +192,12 @@ class BaseEnv(gym.Env):
         Setup the physics for the simulation.
         This function will be called after simulation context is created
         """
-        # enable cpu garment and deformable
+        # RoboDojo normally uses GPU dynamics even with a CPU tensor frontend.
         self.physics_interface = acquire_physx_interface()
-        self.physics_interface.overwrite_gpu_setting(1)
+        cpu_dynamics = self.config.get("rigid_cpu_dynamics", False)
+        self.physics_interface.overwrite_gpu_setting(0 if cpu_dynamics else 1)
+        if cpu_dynamics and self.physics_interface.get_overwrite_gpu_setting() != 0:
+            raise RuntimeError("PhysX did not apply the requested CPU dynamics override")
 
         # expose physics context
         self.physics_context = sim.sim.get_physics_context()
@@ -244,7 +247,9 @@ class BaseEnv(gym.Env):
         pass
 
     def _post_setup_scene(self, sim: IsaacRLEnv):
-        pass
+        if self.config.get("rigid_cpu_dynamics", False):
+            from robodojo_runtime.layout_pool import require_rigid_stage
+            require_rigid_stage(self.stage)
 
     def _configure_seed_config(self, seed_cfg: Any):
         if seed_cfg is None:

@@ -38,6 +38,15 @@ def iter_slots(layout):
                 yield slot, record
 
 
+def require_rigid_stage(stage):
+    """Check native schemas too, since referenced USD can author embedded physics."""
+    from pxr import Usd
+    for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()):
+        schemas = [prim.GetTypeName(), *prim.GetAppliedSchemas()]
+        if any(s.startswith(("PhysxParticle", "PhysxDeformable", "OmniPhysicsDeformable")) for s in schemas):
+            raise ValueError(f"CPU rigid dynamics cannot simulate GPU-only physics at {prim.GetPath()}")
+
+
 class SavedLayoutPool:
     """Cold scene topology and deterministic native-wrapper bindings for later resets."""
 
@@ -54,6 +63,11 @@ class SavedLayoutPool:
             for kind in FIXTURE_TYPES:
                 if kind in layout:
                     self.fixtures[kind].setdefault(fixture_key(layout[kind]), layout[kind])
+
+    def require_rigid_dynamics(self):
+        for kind, category, *_ in self.objects:
+            if kind in {"Fluid", "Garment"}:
+                raise ValueError(f"CPU rigid dynamics cannot simulate {kind} object {category}")
 
     def _check_layout(self, layout):
         unknown = layout.keys() - set(OBJECT_TYPES + FIXTURE_TYPES + ("Background",))
