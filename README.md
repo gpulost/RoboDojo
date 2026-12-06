@@ -224,6 +224,13 @@ remain in the task; `world_topology()` additionally reports `task_name` and
 
 ### Layout and simulation seeds
 
+With `reset_dr_fast` and `random=True`, each selected lane draws its layout and
+simulation seed from its RNG, overriding the value passed in `env_seeds`. With
+`random=False`, that value is both the saved layout index and the simulation
+seed. To replay the random draws, start with the same layout inventory,
+`layout_rng_seed` and `layout_rng_lane_offset`, then repeat the same sequence
+of resets for each lane.
+
 For repeatable random workloads, optionally set nonnegative integer
 `layout_rng_seed` and `layout_rng_lane_offset`; the latter is the globally
 unique index of this vector's first lane. Each lane receives a SHA-256-derived
