@@ -617,7 +617,7 @@ def _prepare_pickup_catalog(env, fixtures):
 class SharedWorld(NativeEnv):
     """Batch one control frame at a time and latch terminal lane observations."""
 
-    def __init__(self, config, n_envs, *, fast_shutdown=False):
+    def __init__(self, config, n_envs, *, fast_shutdown=False, startup_rpc_closed=None):
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Isaac shared world must run on the main thread")
         if not config.get("headless", True):
@@ -639,11 +639,13 @@ class SharedWorld(NativeEnv):
         _pooled_geometry(config)
         _warm_reset_extra_captures(config)
         _step_extra_captures(config)
+        startup_options = {} if startup_rpc_closed is None else {"startup_rpc_closed": startup_rpc_closed}
         super().__init__(
             config,
             n_envs=n_envs,
             fast_shutdown=fast_shutdown,
             per_camera_render_products=_shared_world_camera_mode(config) == "per_camera",
+            **startup_options,
         )
         self._per_camera = _shared_world_camera_mode(config) == "per_camera"
         # RTX may report a ready image before cold-start materials finish rendering.

@@ -44,6 +44,13 @@ _COLD_CAPTURE_DEADLINE = "cold_capture_deadline"
 logger = logging.getLogger(__name__)
 
 
+def _add_exception_note(error, note):
+    if hasattr(error, "add_note"):
+        error.add_note(note)
+    else:  # Python 3.10 can retain notes on the exception without replacing it.
+        error.__dict__.setdefault("__notes__", []).append(note)
+
+
 class KitLogGateError(RuntimeError):
     """Inherited World log stream reported an error or became unreliable."""
 
@@ -190,6 +197,18 @@ class _FencedFramedSocket(FramedSocket):
         self._timeout = timeout
         self._sequence = 0
         self._broken = False
+
+    def startup_rpc_closed(self):
+        """Inspect the startup RPC endpoint without reading data or changing its timeout."""
+        import select
+
+        poller = select.poll()
+        hangup = select.POLLRDHUP | select.POLLHUP
+        poller.register(self.socket, hangup)
+        events = poller.poll(0)
+        if events and events[0][1] & (select.POLLERR | select.POLLNVAL):
+            raise OSError("Could not inspect RoboDojo startup RPC endpoint")
+        return bool(events and events[0][1] & hangup)
 
     def recv(self, deadline=None):
         value = super().recv(deadline)
@@ -794,7 +813,8 @@ class SharedWorker:
 
     def _note_initialization_limits(self, error):
         if self._initialization_deadline is not None and self._first_observation_pending:
-            error.add_note(
+            _add_exception_note(
+                error,
                 f"The {self._initialization_timeout:.3f}s initialization budget is an additional "
                 "upper limit; existing phase and camera timeouts can expire earlier."
             )
@@ -1016,7 +1036,7 @@ class SharedWorker:
             self._shutdown(force=True)
         except Exception as cleanup_error:
             self._cleanup_failure = cleanup_error
-            original_error.add_note(str(cleanup_error))
+            _add_exception_note(original_error, str(cleanup_error))
             return False
         return True
 
@@ -1036,7 +1056,7 @@ class SharedWorker:
             self._shutdown(force=False)
             return True
         except BaseException as cleanup_error:
-            original_error.add_note(f"Orderly close after worker failure failed: {cleanup_error}")
+            _add_exception_note(original_error, f"Orderly close after worker failure failed: {cleanup_error}")
             # _shutdown always sets _done and closes its control socket, even
             # if it fails; a second shutdown would obscure that failure.
             cleaned = self._abort(original_error) if not self._done.is_set() else False

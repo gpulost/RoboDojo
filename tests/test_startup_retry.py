@@ -35,6 +35,7 @@ def cpu_world(channel, config, n_envs):
                        if arg.startswith("--/log/file=")))
     assert native.parent.stat().st_mode & 0o777 == 0o700
     first = "attempt_1" in directory.parts
+    assert config["_cancel_initial_launch"] is first
     banner = f"[Info] [carb] Logging to file: {native}"
     os.write(1, (banner + "\n").encode())
     if first and config["fault"] == "extra_banner":

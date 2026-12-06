@@ -26,6 +26,7 @@ import logging
 import multiprocessing
 import os
 import random
+import signal
 import sys
 import threading
 import time
@@ -359,6 +360,7 @@ class NativeEnv:
         per_camera_render_products: bool = False,
         prestarted_app=None,
         state_only_candidate: bool = False,
+        startup_rpc_closed=None,
     ):
         self._closed = False
         self.env = None
@@ -422,6 +424,18 @@ class NativeEnv:
             args.kit_args += zero_delay.KIT_ARGS
         self.app = prestarted_app if prestarted_app is not None else AppLauncher(args).app
         try:
+            if startup_rpc_closed is not None and startup_rpc_closed():
+                # Only the app exists. AppLauncher's SIGTERM handler calls app.close()
+                # too; escalation during this close must terminate, not reenter Kit.
+                self._closed = True
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                if self.app.is_exiting():
+                    raise RuntimeError("Kit was already exiting at the startup cancellation check")
+                try:
+                    self.app.close(wait_for_replicator=False)
+                except Exception as error:
+                    raise RuntimeError("Kit close after startup cancellation failed") from error
+                raise EOFError("RoboDojo startup RPC closed during app launch")
             from robodojo_runtime.isaac_mdl_cache import install_mdl_cache
             self._mdl_cache_aliases = install_mdl_cache()
             if sync_capture:
@@ -639,7 +653,13 @@ def _worker(connection, task_config: dict, n_envs: int | None = None) -> None:
             )
 
             verify_exec_allocator("world")
-            native = SharedWorld(task_config, n_envs, fast_shutdown=True)
+            # This config was deserialized in the child. Keep the launcher
+            # control field out of both the task config and simulator state.
+            initial_launch = task_config.pop("_cancel_initial_launch", False)
+            startup_options = {}
+            if initial_launch is True and task_config.get("shared_world_startup_retry") is True:
+                startup_options["startup_rpc_closed"] = connection.startup_rpc_closed
+            native = SharedWorld(task_config, n_envs, fast_shutdown=True, **startup_options)
             if task_config.get("shared_world_capture_mode") == "zero_delay":
                 native._watch_cold_capture = connection.watch_cold_capture
         connection.send((True, None))
@@ -1135,7 +1155,8 @@ class VectorEnv:
             first_logs = InitialWorldLogs()
 
             def create(attempt):
-                current = {**deepcopy(config), "save_dir": str(root / f"attempt_{attempt}")}
+                current = {**deepcopy(config), "save_dir": str(root / f"attempt_{attempt}"),
+                           "_cancel_initial_launch": attempt == 1}
                 logs = first_logs if attempt == 1 else InitialWorldLogs()
                 if lanes_per_world == n_envs:
                     return _open_shared_world(logs.prepare(current), n_envs, deadline)
