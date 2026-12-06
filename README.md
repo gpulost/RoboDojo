@@ -418,6 +418,9 @@ A World uses the existing requested name when the module exports it. If the
 requested name is missing, scene creation reports the file and visible exports.
 Supply an explicit name to select a preset. Kit validates overrides and the
 World caches the selection. The worker logs the file SHA256 and selected export.
+Keep MDL files and their symlink targets unchanged for the lifetime of the World.
+After editing or replacing a file or retargeting a symlink, create a new World
+to resolve the exports again.
 An explicit selection changes the caller's scene configuration. The published
 layouts that specify only a multi-material directory do not establish which
 preset to use when their default name is absent.
