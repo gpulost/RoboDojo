@@ -244,7 +244,9 @@ class BaseEnv(gym.Env):
         pass
 
     def _post_setup_scene(self, sim: IsaacRLEnv):
-        pass
+        if self.config.get("keep_articulations_awake", False):
+            from robodojo_runtime.articulation_drives import disable_articulation_sleep
+            self.articulation_sleep_attributes = disable_articulation_sleep(self.stage)
 
     def _configure_seed_config(self, seed_cfg: Any):
         if seed_cfg is None:

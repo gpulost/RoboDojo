@@ -450,6 +450,11 @@ class NativeEnv:
             config = _build_env_cfg(args)
             if shared and config.sim.get("device", "cpu") != "cpu":
                 raise ValueError("shared_world requires RoboDojo CPU PhysX")
+            keep_awake = task_config.get("shared_world_keep_articulations_awake", False)
+            if type(keep_awake) is not bool or (keep_awake and not shared):
+                raise ValueError("shared_world_keep_articulations_awake requires a shared World and a boolean")
+            if keep_awake:
+                config.sim.keep_articulations_awake = True
             kwargs = {"shared_world": True} if shared else {}
             if state_only_candidate:
                 kwargs["capture_images"] = False

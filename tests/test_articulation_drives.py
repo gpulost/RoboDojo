@@ -32,3 +32,34 @@ def test_restore_nonzero_articulation_commands_without_touching_the_peer():
         torch.testing.assert_close(commands[field], initial[field])
         torch.testing.assert_close(peer_commands[field], running_peer[field])
     torch.testing.assert_close(commands["actuation_forces"], torch.tensor([[2.25, 1.5]]))
+
+
+def test_disable_sleep_only_authors_articulation_roots(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import pytest
+    pxr = pytest.importorskip("pxr")
+    from pxr import Sdf, Usd, UsdPhysics
+    from robodojo_runtime.articulation_drives import disable_articulation_sleep
+
+    stage = Usd.Stage.CreateInMemory()
+    rigid = stage.DefinePrim("/World/rigid", "Xform")
+    UsdPhysics.RigidBodyAPI.Apply(rigid)
+    class FakePhysxArticulation:
+        @staticmethod
+        def Apply(prim):
+            return SimpleNamespace(CreateSleepThresholdAttr=lambda: prim.CreateAttribute(
+                "physxArticulation:sleepThreshold", Sdf.ValueTypeNames.Float))
+    module = SimpleNamespace(PhysxArticulationAPI=FakePhysxArticulation)
+    monkeypatch.setattr(pxr, "PhysxSchema", module, raising=False)
+    monkeypatch.setitem(sys.modules, "pxr.PhysxSchema", module)
+    with pytest.raises(RuntimeError, match="no native articulation roots"):
+        disable_articulation_sleep(stage)
+    for name in ["arm", "object"]:
+        root = stage.DefinePrim("/World/" + name, "Xform")
+        UsdPhysics.ArticulationRootAPI.Apply(root)
+        root.CreateAttribute("physxArticulation:sleepThreshold", Sdf.ValueTypeNames.Float).Set(0.25)
+    result = disable_articulation_sleep(stage)
+    assert len(result) == 2
+    assert all(old == 0.25 and attr.Get() == 0.0 for attr, old in result.items())
+    assert not rigid.GetAttribute("physxArticulation:sleepThreshold")

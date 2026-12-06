@@ -674,6 +674,15 @@ class SharedWorld(NativeEnv):
                 "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
                 "pooled_geometry": _pooled_geometry(self.task_config),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
+        if self.task_config.get("shared_world_keep_articulations_awake", False) and getattr(self.env, "sim", None):
+            attrs = self.env.articulation_sleep_attributes
+            if not attrs or any(attr.Get() != 0 for attr in attrs):
+                raise RuntimeError("A shared World articulation sleep threshold changed")
+            info["articulation_sleep_thresholds"] = [
+                {"path": str(attr.GetPrimPath()), "original": old, "current": attr.Get()}
+                for attr, old in attrs.items()
+            ]
+            info["physx_dynamics_override"] = self.env.physics_interface.get_overwrite_gpu_setting()
         if getattr(self, "_zero_delay_settings", None):
             info.update(capture_mode="zero_delay", **self._zero_delay_settings)
         if self.task_config.get("task_name"):
