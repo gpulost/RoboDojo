@@ -678,6 +678,17 @@ class SharedWorld(NativeEnv):
             attrs = self.env.articulation_sleep_attributes
             if not attrs or any(attr.Get() != 0 for attr in attrs):
                 raise RuntimeError("A shared World articulation sleep threshold changed")
+            from omni.physx import get_physx_simulation_interface
+            import omni.usd
+            stage_id = omni.usd.get_context().get_stage_id()
+            interface = get_physx_simulation_interface()
+            if not hasattr(self, "_articulation_sleep_links") and self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
+                from .articulation_drives import native_articulation_links
+                self._articulation_sleep_links = native_articulation_links(self.env)
+            info["articulation_sleep_samples"] = {
+                path: {"link": link, "is_sleeping": interface.is_sleeping(stage_id, key)}
+                for path, (link, key) in getattr(self, "_articulation_sleep_links", {}).items()
+            }
             info["articulation_sleep_thresholds"] = [
                 {"path": str(attr.GetPrimPath()), "original": old, "current": attr.Get()}
                 for attr, old in attrs.items()

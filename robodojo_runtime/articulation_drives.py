@@ -29,3 +29,19 @@ def disable_articulation_sleep(stage):
     if not attrs:
         raise RuntimeError("Shared World has no native articulation roots")
     return attrs
+
+
+def native_articulation_links(env):
+    """Resolve one simulated link per articulation from the existing PhysX tensor views."""
+    from pxr import PhysicsSchemaTools
+    views = [actor.root_physx_view for actor in env.robot_manager.robot_key]
+    for pool in env.scene_manager.shared_layouts.objects:
+        for slot, (_, obj, _) in pool.items():
+            if slot[0] == "Articulation":
+                views.append(obj._articulation_view._physics_view)
+    links = {}
+    for view in views:
+        for root, bodies in zip(view.prim_paths, view.link_paths, strict=True):
+            first = bodies[0]
+            links[str(root)] = (str(first), PhysicsSchemaTools.sdfPathToInt(first))
+    return links
