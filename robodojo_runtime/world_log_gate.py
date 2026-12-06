@@ -21,6 +21,7 @@ from contextlib import contextmanager, suppress
 _CHUNK = 65536
 _MAX_LINE = 1048576
 _QUEUE_CHUNKS = 256
+_QUEUE_WAIT_SECONDS = 0.2
 _DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 _MIN_ROLLING_BYTES = 4 * 4096  # Two segments per stream.
 # Longer than the largest accepted timestamp/elapsed/severity/channel header.
@@ -160,6 +161,9 @@ class WorldLogGate:
             raise OSError(f'World log directory creation failed: {errors[0]}')
         self.directory = created[0]
         self._events = queue.Queue(maxsize=_QUEUE_CHUNKS)
+        self._queue_waits = 0
+        self._queue_wait_seconds = 0.0
+        self._queue_max_wait = 0.0
         self._fault_in, self._fault_out = socket.socketpair()
         self._fence_parent, self.fence_child = socket.socketpair()
         self.fence_token = secrets.token_hex(16).encode('ascii')
@@ -251,6 +255,22 @@ class WorldLogGate:
         if not found:
             self.unknown_lines[name] += 1
 
+    def _enqueue(self, item):
+        """Give a stalled writer one bounded wait before marking a stream gap."""
+        try:
+            self._events.put_nowait(item)
+        except queue.Full:
+            if self.failure is not None:
+                raise
+            started = time.monotonic()
+            self._queue_waits += 1
+            try:
+                self._events.put(item, timeout=_QUEUE_WAIT_SECONDS)
+            finally:
+                elapsed = time.monotonic() - started
+                self._queue_wait_seconds += elapsed
+                self._queue_max_wait = max(self._queue_max_wait, elapsed)
+
     def _read(self):
         selector = selectors.DefaultSelector()
         buffers = {}
@@ -292,7 +312,7 @@ class WorldLogGate:
                     self.discarded[name] += dropped
                     if accepted:
                         try:
-                            self._events.put_nowait((name, accepted))
+                            self._enqueue((name, accepted))
                         except queue.Full:
                             self._first_queue_gap.setdefault(name, self.observed[name] - len(data))
                             self._fail('log writer queue overflow; stream evidence incomplete')
@@ -335,7 +355,7 @@ class WorldLogGate:
                             seen.add(name)
                             if len(seen) == 2:
                                 try:
-                                    self._events.put_nowait(('fence', sequence))
+                                    self._enqueue(('fence', sequence))
                                 except queue.Full:
                                     self._fail('log writer queue overflow while fencing')
                                 del self._fences[sequence]
@@ -425,6 +445,9 @@ class WorldLogGate:
             )
         return {**retention, 'live_pid': self.live_pid, 'live_start_ticks': self.live_start_ticks,
                 'elapsed_s': elapsed, 'observed_bytes_per_s': (sum(self.observed.values()) / elapsed if elapsed else None),
+                'writer_queue': {'max_chunks': self._events.maxsize, 'waits': self._queue_waits,
+                                 'total_wait_s': self._queue_wait_seconds, 'longest_wait_s': self._queue_max_wait,
+                                 'wait_limit_s': _QUEUE_WAIT_SECONDS},
                 'fence_token': self.fence_token.decode('ascii'),
                 'supervisor_pid': os.getpid(), 'world_save_dir': self.world_save_dir,
                 'max_bytes': self.max_bytes, 'observed': dict(self.observed),
