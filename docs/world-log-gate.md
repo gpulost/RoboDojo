@@ -117,6 +117,12 @@ holds up to 256 items with raw pipe reads of up to 64 KiB each. The names are `s
 segment first. Queue overruns, write or rotation failures, broken fences
 and World deadlines continue to invalidate the World.
 
+When the 256-chunk queue fills, the reader waits up to 200 ms for the writer
+to make room. The OS pipes apply backpressure to native writers during this
+wait. A timeout still fails the World, records the first missing byte offset
+and invalidates any later fence. The `writer_queue` fields in `monitor.json`
+report the queue capacity, wait count, total time and longest wait.
+
 In a completed rolling-mode `monitor.json`, `retained_ranges` gives each
 stream's half-open byte interval `[start_offset, end_offset)` from process
 startup. `start_offset` counts bytes deliberately evicted. `observed`,

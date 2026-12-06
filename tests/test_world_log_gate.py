@@ -359,6 +359,48 @@ def test_spawn_pre_target_import_error_is_captured(tmp_path):
     assert 'earliest spawn import' in next(tmp_path.glob('world-*/stderr.log')).read_text()
 
 
+def test_transient_writer_backpressure_preserves_all_bytes(tmp_path, monkeypatch):
+    import threading
+    import robodojo_runtime.world_log_gate as module
+
+    entered = threading.Event()
+    release = threading.Event()
+    original = module._write_all
+
+    def delayed_write(file, data, stored, stream):
+        entered.set()
+        assert release.wait(2)
+        original(file, data, stored, stream)
+
+    monkeypatch.setattr(module, '_QUEUE_CHUNKS', 1)
+    monkeypatch.setattr(module, '_write_all', delayed_write)
+    gate = module.WorldLogGate(str(tmp_path), max_bytes=16384, retention='rolling')
+    fd = gate._pipes['stdout'][1]
+    try:
+        os.write(fd, b'begin\n')
+        assert entered.wait(2)
+        os.write(fd, b'queued\n')
+        deadline = time.monotonic() + 1
+        while gate._events.empty() and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert gate._events.full()
+        os.write(fd, b'burst\n')
+        while not gate._queue_waits and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert gate._queue_waits == 1
+    finally:
+        release.set()
+        for _, writefd in gate._pipes.values():
+            os.close(writefd)
+        assert gate.finish(None) is None
+    assert (gate.directory / 'stdout.tail.current').read_bytes() == b'begin\nqueued\nburst\n'
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert receipt['full_raw_history_available']
+    assert receipt['observed'] == receipt['stored']
+    assert receipt['writer_queue']['waits'] == 1
+    assert receipt['writer_queue']['longest_wait_s'] > 0
+
+
 def test_bounded_writer_overflow_marks_monitor_unreliable(tmp_path, monkeypatch):
     import threading
     import robodojo_runtime.world_log_gate as module
