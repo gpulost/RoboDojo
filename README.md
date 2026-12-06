@@ -112,13 +112,80 @@ By default one slot runs on the caller's main thread and multiple slots use
 one spawned Isaac application per slot. Partial resets take a full, globally
 indexed seed list.
 
-Set `task_config.shared_world = True` for the ARX-X5
-`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. The
-`general_pickup` task is additionally implemented as an experimental candidate;
-its shared-world GPU physics, cameras and scaling have not yet been validated.
-By default one
-live application advances all the lanes. To schedule several worlds behind one
-RLinf rollout stage, set `rollout.pipeline_stage_num=1` in RLinf and set
+### Fast reset for the 54 ARX-X5 tasks
+
+Set `shared_world=True` and `shared_world_reset_mode="reset_dr_fast"` on
+Isaac Sim 5.1 with CPU PhysX, headless rendering and one visible NVIDIA GPU.
+One vector has one `task_name`. Every lane in its World runs
+that task, with its own layout, simulation seed, reward state and episode
+counter. To run different tasks concurrently, create a vector for each task.
+
+Point `ROBODOJO_ASSETS_ROOT` at the directory containing `Assets/`. This
+example runs two lanes of `stack_blocks` in one World, takes a hold action
+from each lane's observed state, then resets only lane 1. Change `task_name`
+to select another task. Three tasks use the additional asset settings below.
+
+```python
+import numpy as np
+from robodojo_runtime.bridge import VectorEnv
+
+
+if __name__ == "__main__":
+    task_config = {
+        "task_name": "stack_blocks",
+        "env_cfg_type": "arx_x5",
+        "shared_world": True,
+        "shared_world_lanes_per_world": 2,
+        "shared_world_reset_mode": "reset_dr_fast",
+        "shared_world_pooled_geometry": "native_instance",
+        "shared_world_capture_mode": "zero_delay",
+        "shared_world_camera_timeout_s": 900,
+        "shared_world_timeouts": {"startup": 900, "call": 930, "reset": 1800},
+        "random": True,
+        "eval_seed": 0,
+        "layout_rng_seed": 20261204,
+    }
+    env = VectorEnv(task_config, n_envs=2, env_seeds=[0, 0])
+    try:
+        env.reset()
+        observations = env.get_obs()
+        actions = np.stack([obs["state"] for obs in observations])[:, None, :]
+        env.step(actions)
+        env.reset(env_idx=[1])
+    finally:
+        env.close()
+```
+
+On first reset the runtime inventories the task's saved layouts and
+preallocates the object and fixture variants for each lane. A warm reset
+applies the selected layout, restores robot and object state, and rebuilds the
+selected lane's instruction and reward checks at the current physics tick.
+This path skips the native settling steps and the layout-stability check.
+
+RoboDojo `905080c` and RLinf `f649672` ran all 54 tasks with one World and two
+lanes per task on a PRO6K. In the scored runs, 51 tasks passed on the first
+World, two passed after a startup replacement, and `stack_bowls` failed during
+startup. An independent run of `stack_bowls` with the same inputs then passed.
+Together the 54 passing samples exercised 270 of the 2,690 saved layouts,
+216 resets and 540 executed lane actions. The checks covered observations,
+selective resets and the lane's return to action after its three-step time
+limit. [Per-task results and original failure](https://github.com/gpulost/dexmalharness/blob/185ac6f52ade1a2428c1f5a4d0ef1af49d7ec62d/operations/robodojo-kit-readiness-20261206/cooperative-matrix-52/RESULTS.md)
+
+51 tasks used the official inputs directly. The other three used the settings
+below and `layout_rng_seed=20261309` to exercise the relevant assets during
+the short rollout. [Asset preparation, configuration and verification](https://github.com/gpulost/dexmalharness/blob/185ac6f52ade1a2428c1f5a4d0ef1af49d7ec62d/operations/robodojo-phase1-task-matrix-20261204/conditional-inputs.md)
+
+| Task | Inputs for the validated run |
+| --- | --- |
+| `fold_clothes_random` | Use the verified derived colliders for `card/00001` and `office_mail/00000` and supply their matching `rigid_mass_profiles`. |
+| `sort_nesting_dolls_by_size_random` | Set `mdl_export_overrides["Assets/Material/material_0291/Rug_Carpet.mdl"]` to `"Rug_Carpet_Lines"`. |
+| `pack_objects_into_box_random` | Set `mdl_export_overrides["Assets/Material/material_0508/Caoutchouc.mdl"]` to `"Rubber_Black_Matte"`. |
+
+### World grouping and candidate resets
+
+By default one live application advances all the lanes in a shared vector.
+To schedule several worlds behind one RLinf rollout stage, set
+`rollout.pipeline_stage_num=1` in RLinf and set
 `task_config.shared_world_lanes_per_world` to a positive divisor of the number
 of local slots. For example, 32 local slots with 8 lanes per world create four
 Isaac processes. A step advances the four worlds concurrently and returns their
@@ -132,11 +199,12 @@ It can increase reset latency and has not been shown to prevent GPU OOM.
 each running world. If a group step or reset fails, recreate the vector because
 a peer may have already advanced.
 
-Each lane keeps its own episode counters,
-reward state and terminal observation while shared physics continues. Once the world is running, reset
-settles the requested layouts in a temporary Isaac process on the same GPU
-then installs the selected lane states without advancing shared physics.
-The live scene preallocates the ten official bottle models and static fixtures
+With `shared_world=True`, omitting `shared_world_reset_mode` selects the
+`candidate` mode. It accepts `put_bottles_into_dustbin` and `general_pickup`.
+Once the World is running, a candidate reset settles the requested layouts in
+a temporary Isaac process on the same GPU, then installs the selected lane
+states without advancing shared physics. For `put_bottles_into_dustbin`,
+the live scene preallocates the ten official bottle models and static fixtures
 per lane before physics starts, preserving actor identities across resets.
 Inactive bottles are hidden and have simulation disabled. Shared mode requires
 `headless=True` and scene-query support disabled, because disabled actors can
@@ -154,6 +222,8 @@ No assets are included. The native 200-step limit and target-lift success check
 remain in the task; `world_topology()` additionally reports `task_name` and
 `native_step_limit` for this task.
 
+### Layout and simulation seeds
+
 For repeatable random workloads, optionally set nonnegative integer
 `layout_rng_seed` and `layout_rng_lane_offset`; the latter is the globally
 unique index of this vector's first lane. Each lane receives a SHA-256-derived
@@ -163,8 +233,7 @@ candidate by advancing only the affected lane's stream. Every step's info
 includes that episode's actual `layout_id` and `sim_seed`, including after a
 retry; these are committed only after a successful reset. Identical streams do
 not by themselves guarantee identical physical outcomes or matching episodes
-after policies cause different reset schedules. Other tasks and robot configurations should
-use isolated slots.
+after policies cause different reset schedules.
 
 The optional `task_config.eval_seed` selects the **dataset layout directory**
 `Assets/Eval_Layout/RoboDojo/<config_name>/<eval_seed>/` and defaults to `0`.
@@ -189,6 +258,8 @@ those other seeds does not change the eval layout directory. Pin the asset
 revision and full source SHA alongside these settings for replay. Accepting a
 configuration is not evidence that all layouts, tasks, or robot types in an
 additional dataset seed have passed GPU validation.
+
+### Cameras and worker lifecycle
 
 The public VectorEnv currently rejects `shared_world_camera_mode="per_camera"`:
 warm reset can leave pending pose synchronization that interferes with later
