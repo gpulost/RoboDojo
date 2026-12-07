@@ -132,6 +132,9 @@ It can increase reset latency and has not been shown to prevent GPU OOM.
 each running world. If a group step or reset fails, recreate the vector because
 a peer may have already advanced.
 
+GPU dynamics 下 Articulation sleep 控制的使用方法和验证边界见
+[shared-world-articulation-sleep.md](docs/shared-world-articulation-sleep.md)。
+
 Each lane keeps its own episode counters,
 reward state and terminal observation while shared physics continues. Once the world is running, reset
 settles the requested layouts in a temporary Isaac process on the same GPU
