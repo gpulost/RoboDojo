@@ -147,6 +147,9 @@ class SceneManager:
                     exclude_types=list(set(self.spawnable_object_types) - {"articulation"}),
                 )
 
+        if getattr(self, "_native_benchmark_toaster_pool", None) is not None:
+            self._native_benchmark_toaster_pool.spawn_before_play(self, 0)
+
         self.setup_scene = True
 
     @traced("startup.preallocate")
@@ -267,6 +270,9 @@ class SceneManager:
             ]:
                 for obj in obj_dict.values():
                     obj.initialize()
+        pool = getattr(self, "_native_benchmark_toaster_pool", None)
+        if pool is not None and pool.phase == "spawned":
+            pool.finish_initialization(self)
 
     def _set_env_seed(self, env_id: int):
         if self._seeds_per_env is None:
@@ -457,7 +463,9 @@ class SceneManager:
             env_id: ID of the environment to reset
         """
         if not self.setup_scene:
-            if getattr(self, "_native_benchmark_toaster_rebind", None):
+            if getattr(self, "_native_benchmark_toaster_pool", None) is not None:
+                self._native_benchmark_toaster_pool.bind_layout(self, env_id)
+            elif getattr(self, "_native_benchmark_toaster_rebind", None):
                 from robodojo_runtime.native_toaster_rebind import apply, plan
                 task = self._native_benchmark_toaster_rebind
                 paths, obj = plan(self.config[f"env{env_id}"], self.layout_manager.saved_layouts[env_id],
