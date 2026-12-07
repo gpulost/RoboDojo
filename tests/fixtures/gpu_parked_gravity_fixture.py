@@ -88,6 +88,17 @@ def main(args):
         world.reset()
         for obj in actors.values():
             obj.initialize(update_app=False)
+        # The two controls must not touch the ground before the reset, otherwise
+        # their PhysX contact history differs from the parked candidate's.
+        setup_tick = int(world.current_time_step_index)
+        for name, x in (("candidate", -4.), ("control", 0.), ("peer", 4.)):
+            obj = actors[name]
+            obj.set_local_pose((x, 0., 10.), (1., 0., 0., 0.))
+            obj.set_linear_velocity(torch.zeros(3))
+            obj.set_angular_velocity(torch.zeros(3))
+            obj.set_joint_velocities(torch.zeros_like(torch.as_tensor(obj.initial_joint_positions)))
+        sim.flush_changes()
+        require(int(world.current_time_step_index) == setup_tick, "High-start setup advanced physics")
 
         candidate, control, peer = (actors[k] for k in ("candidate", "control", "peer"))
         def pose(obj):
@@ -124,6 +135,7 @@ def main(args):
         peer_before = state(peer)
         candidate_before = state(candidate)
         control_before = state(control)
+        require(all(abs(state(obj)["p"][2] - 10.) < 1e-5 for obj in actors.values()), "High-start pose differs")
         native_view = candidate._articulation_view._physics_view
         drive_before = {name: read_drives(obj._articulation_view._physics_view) for name, obj in actors.items()}
         helper = ParkedArticulationGravity()
@@ -134,12 +146,16 @@ def main(args):
                 and same(control_before, state(control)), "Parking advanced physics or mutated a peer")
         require([x["current"] for x in helper.audit(candidate, active=False)] == [True, True],
                 "Parked link gravity readback differs")
+        park_contact_offset = len(contact_events)
         for _ in range(120):
             world.step(render=False)
         parked_z = float(pose(candidate)[0][2])
         control_z = float(pose(control)[0][2])
+        park_contacts = contact_events[park_contact_offset:]
         diagnostic("parked", initial_candidate_z=float(candidate_before["p"][2]),
-                   initial_control_z=float(control_before["p"][2]), parked_z=parked_z, control_z=control_z)
+                   initial_control_z=float(control_before["p"][2]), parked_z=parked_z, control_z=control_z,
+                   park_contact_events=park_contacts, contact_errors=contact_errors)
+        require(not park_contacts and not contact_errors, "Contact occurred or contact capture failed during the parking interval")
         require(abs(parked_z - candidate_before["p"][2]) < 0.05
                 and control_before["p"][2] - control_z > 0.20,
                 "GPU simulation did not distinguish disabled gravity from the falling control")
@@ -196,8 +212,15 @@ def main(args):
                                 "max_joint_delta": float(np.max(np.abs(a["joint"] - b["joint"]))),
                                 "aa_max_joint_delta": float(np.max(np.abs(p["joint"] - b["joint"]))),
                                 "candidate_state": serial(a), "control_state": serial(b), "peer_state": serial(p)})
-        diagnostic("active_samples", samples=samples, contact_events=contact_events[active_contact_offset:], contact_errors=contact_errors,
+        active_contacts = contact_events[active_contact_offset:]
+        ground_contact_actors = [name for name, obj in actors.items() if any(
+            (e["actor0"].startswith(obj.usd_prim_path + "/") and e["actor1"].startswith("/World/defaultGroundPlane/")) or
+            (e["actor1"].startswith(obj.usd_prim_path + "/") and e["actor0"].startswith("/World/defaultGroundPlane/"))
+            for e in active_contacts)]
+        diagnostic("active_samples", samples=samples, contact_events=active_contacts, contact_errors=contact_errors,
+                   ground_contact_actors=ground_contact_actors,
                    contact_event_absence_is_not_proof_of_no_contact=True)
+        require(not contact_errors and sorted(ground_contact_actors) == sorted(actors), "Ground contact reporting incomplete")
         require(max(abs(v["peer_z"] - v["control_z"]) for v in samples) < 0.02
                 and max(v["aa_max_joint_delta"] for v in samples) < 0.05,
                 "Independent A/A control motion diverged")
@@ -212,7 +235,8 @@ def main(args):
                   "peer_state_unchanged_without_tick": True, "native_view_unchanged": True,
                   "drive_commands_restored": True, "parked_z": parked_z, "falling_control_z": control_z,
                   "active_collision_motion_samples": samples, "contact_events": contact_events,
-                  "contact_errors": contact_errors, "aa_control_included": True}
+                  "contact_errors": contact_errors, "park_contact_count": len(park_contacts),
+                  "ground_contact_actors": ground_contact_actors, "aa_control_included": True}
         world.stop()
         World.clear_instance()
         app.close(wait_for_replicator=False, skip_cleanup=False)
