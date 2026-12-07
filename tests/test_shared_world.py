@@ -144,6 +144,7 @@ def test_pool_audit_rejects_foreign_stage(args):
 def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):
     world = _stability_world(monkeypatch, random_mode=True)
     world.task_config.update(task_name="general_pickup", shared_world_reset_mode="reset_dr_fast")
+    world._verify_reset_state = True
     world._catalog = SimpleNamespace(validate=lambda layout: None)
     monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *a, **k: pytest.fail("candidate invoked"))
     world.env.num_envs = 4
@@ -152,9 +153,9 @@ def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):
     expected.setstate(world._layout_rngs[2].getstate())
     layout, seed = expected.randrange(1000), expected.randrange(1_000_000_000)
     calls = []
-    world._apply_reset = lambda *args, layout_ids: calls.append((*args, layout_ids))
+    world._apply_reset = lambda *args, layout_ids, verify_selected: calls.append((*args, layout_ids, verify_selected))
     world.reset([2], [77])
-    assert calls == [([2], [layout], [seed], None, [layout])]
+    assert calls == [([2], [layout], [seed], None, [layout], True)]
     assert world._episode_metadata == [None, None, {"layout_id": layout, "sim_seed": seed}, None]
     world.env.sim = SimpleNamespace(sim=SimpleNamespace(current_time_step_index=7))
     world.env.take_action_cnt = [4, 8, 0, 0]
@@ -164,6 +165,43 @@ def test_direct_pickup_accepts_first_draw_without_candidate(monkeypatch):
     assert info["lane_episodes"][2] == {"layout_id": layout, "sim_seed": seed}
     assert info["reset_mode"] == "reset_dr_fast"
     assert info["candidate_processes"] == 0
+
+
+def test_direct_reset_failure_still_requires_recreation_with_readback_disabled(monkeypatch):
+    world = _stability_world(monkeypatch, random_mode=False)
+    world.task_config.update(shared_world_reset_mode="reset_dr_fast", shared_world_verify_reset_state=False)
+    world._verify_reset_state = False
+    world._catalog = SimpleNamespace(validate=lambda layout: None)
+    def fail(*args, **kwargs):
+        raise RuntimeError("restore failed")
+    world._apply_reset = fail
+    with pytest.raises(RuntimeError, match="restore failed"):
+        world.reset([1], [7])
+    assert not world._usable
+
+
+def test_topology_audit_forces_full_selected_lane_readback(monkeypatch):
+    world = _stability_world(monkeypatch, random_mode=False)
+    world.task_config.update(shared_world_reset_mode="reset_dr_fast", shared_world_verify_reset_state=False)
+    world._verify_reset_state = False
+    world._catalog = SimpleNamespace(validate=lambda layout: None)
+    world.env.num_envs = 4
+    calls = []
+    world._apply_reset = lambda *args, **kwargs: calls.append(kwargs["verify_selected"])
+    fake_audit = SimpleNamespace(global_rng_state=lambda: {}, lane_state=lambda *args: {},
+                                 finish_reset=lambda *args: {"restored_verified": True})
+    monkeypatch.setenv("ROBODOJO_WORLD_TOPOLOGY_AUDIT", "1")
+    monkeypatch.setitem(sys.modules, "robodojo_runtime.topology_audit", fake_audit)
+    world.reset([1], [7])
+    assert calls == [True]
+    assert world._last_reset_audit["restored_verified"]
+    world.env.sim = SimpleNamespace(sim=SimpleNamespace(current_time_step_index=7))
+    world.env.take_action_cnt = [0] * 4
+    info, = world.world_topology()
+    assert info["verify_reset_state"] is False
+    assert info["verify_reset_state_effective"] is True
+    monkeypatch.delenv("ROBODOJO_WORLD_TOPOLOGY_AUDIT")
+    assert world.world_topology()[0]["verify_reset_state_effective"] is False
 
 
 def test_direct_lane_state_uses_layout_and_robot_defaults_without_peer_changes(monkeypatch):

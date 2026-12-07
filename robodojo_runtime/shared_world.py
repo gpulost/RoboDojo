@@ -46,6 +46,15 @@ _candidate_processes_started = 0
 logger = logging.getLogger(__name__)
 
 
+def _direct_reset_verification(config):
+    enabled = config.get("shared_world_verify_reset_state", True)
+    if type(enabled) is not bool:
+        raise ValueError("shared_world_verify_reset_state must be boolean")
+    if not enabled and config.get("shared_world_reset_mode", "candidate") != "reset_dr_fast":
+        raise ValueError("Disabling reset readback requires reset_dr_fast")
+    return enabled
+
+
 class _CandidateCleanupError(RuntimeError):
     pass
 
@@ -636,6 +645,7 @@ class SharedWorld(NativeEnv):
             raise ValueError("shared_world_prestart_candidate must be boolean")
         if type(config.get("shared_world_candidate_state_only", False)) is not bool:
             raise ValueError("shared_world_candidate_state_only must be boolean")
+        verify_reset_state = _direct_reset_verification(config)
         _pooled_geometry(config)
         _warm_reset_extra_captures(config)
         _step_extra_captures(config)
@@ -656,6 +666,7 @@ class SharedWorld(NativeEnv):
         self._truncated = [False] * n_envs
         self._last_obs = [None] * n_envs
         self._initialized = [False] * n_envs
+        self._verify_reset_state = verify_reset_state
         self._usable = True
         self._layout_rngs = _layout_rngs(config, n_envs)
         self._episode_metadata = [None] * n_envs
@@ -708,6 +719,9 @@ class SharedWorld(NativeEnv):
                 info["pool_audit"] = self._cold_pool_audit
         if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
             info.update(reset_mode="reset_dr_fast", candidate_processes=_candidate_processes_started)
+            info["verify_reset_state"] = getattr(self, "_verify_reset_state", True)
+            info["verify_reset_state_effective"] = (info["verify_reset_state"] or
+                                                      os.environ.get("ROBODOJO_WORLD_TOPOLOGY_AUDIT") == "1")
             if getattr(self.env, "sim", None) is not None and any(self._initialized):
                 info.update(physics_tick=int(self.env.sim.sim.current_time_step_index),
                             lane_action_counts=[int(n) for n in self.env.take_action_cnt],
@@ -807,7 +821,8 @@ class SharedWorld(NativeEnv):
                           if i not in lanes and self._initialized[i]}
         self._usable = False
         if states is None:
-            self._apply_reset(lanes, layouts, seeds, states, layout_ids=layout_ids)
+            self._apply_reset(lanes, layouts, seeds, states, layout_ids=layout_ids,
+                              verify_selected=audit or self._verify_reset_state)
         else:
             self._apply_reset(lanes, layouts, seeds, states)
         for lane, rng in pending_rngs.items():
@@ -845,7 +860,7 @@ class SharedWorld(NativeEnv):
             super().close(clear_cache)
 
     @traced("world.apply_reset")
-    def _apply_reset(self, lanes, layouts, seeds, states, *, layout_ids=None):
+    def _apply_reset(self, lanes, layouts, seeds, states, *, layout_ids=None, verify_selected=True):
         env = self.env
         scene = env.scene_manager
         direct = states is None
@@ -931,10 +946,13 @@ class SharedWorld(NativeEnv):
             env.end_flag[lane] = False
             env.take_action_cnt[lane] = 0
         _publish_reset_transforms(env, lanes)
-        if direct:
-            scene.shared_layouts.verify_saved_poses(lanes)
-        for lane, (state, _) in zip(lanes, states, strict=True):
-            _verify_state(env, lane, state)
+        if verify_selected:
+            if direct:
+                with phase("world.verify_saved_poses"):
+                    scene.shared_layouts.verify_saved_poses(lanes)
+            with phase("world.verify_selected_state"):
+                for lane, (state, _) in zip(lanes, states, strict=True):
+                    _verify_state(env, lane, state)
         env.robot_manager.control_manager.reset_selected(lanes)
         env.robot_manager.set_origin_endpose(lanes)
         env.robot_manager.set_robot_init_state(lanes)

@@ -134,6 +134,8 @@ a peer may have already advanced.
 
 GPU dynamics 下 Articulation sleep 控制的使用方法和验证边界见
 [shared-world-articulation-sleep.md](docs/shared-world-articulation-sleep.md)。
+实验性 reset readback 开关及验证计划见
+[shared-world-reset-readback.md](docs/shared-world-reset-readback.md)。
 
 Each lane keeps its own episode counters,
 reward state and terminal observation while shared physics continues. Once the world is running, reset
