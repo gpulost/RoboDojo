@@ -698,6 +698,11 @@ class SharedWorld(NativeEnv):
                 for attr, old in attrs.items()
             ]
             info["physx_dynamics_override"] = self.env.physics_interface.get_overwrite_gpu_setting()
+        if "physx_dynamics_override" not in info and getattr(self.env, "sim", None) is not None:
+            physics = getattr(self.env, "physics_interface", None)
+            read_override = getattr(physics, "get_overwrite_gpu_setting", None)
+            if callable(read_override):
+                info["physx_dynamics_override"] = read_override()
         if getattr(self, "_zero_delay_settings", None):
             info.update(capture_mode="zero_delay", **self._zero_delay_settings)
         if self.task_config.get("task_name"):

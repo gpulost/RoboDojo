@@ -104,6 +104,21 @@ def test_topology_reports_capture_mode(mode):
         assert "hydra_wait_idle" not in topology
 
 
+def test_topology_reports_actual_physx_override_without_keep_awake():
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = {"task_name": "general_pickup"}
+    calls = []
+    physics = SimpleNamespace(get_overwrite_gpu_setting=lambda: calls.append(True) or 1)
+    world.env = SimpleNamespace(num_envs=1, step_lim=200, sim=None, physics_interface=physics)
+    assert "physx_dynamics_override" not in world.world_topology()[0]
+    assert calls == []
+    world.env.sim = object()
+    assert world.world_topology()[0]["physx_dynamics_override"] == 1
+    assert calls == [True]
+    world.env.physics_interface = object()
+    assert "physx_dynamics_override" not in world.world_topology()[0]
+
+
 def test_native_instance_is_explicit_and_pickup_only():
     pickup = {"task_name": "general_pickup"}
     assert shared_world._pooled_geometry(pickup) == "reference"
