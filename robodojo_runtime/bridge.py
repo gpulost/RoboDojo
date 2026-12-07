@@ -60,6 +60,10 @@ def _native_benchmark_stream(config, n_envs):
     enabled = config.get("native_benchmark_episode_stream", False)
     if type(enabled) is not bool:
         raise ValueError("native_benchmark_episode_stream must be a boolean")
+    articulation_rebind = config.get("native_benchmark_articulation_rebind", False)
+    if type(articulation_rebind) is not bool or (articulation_rebind and (
+            not enabled or n_envs != 1 or config.get("task_name") != "fill_egg_holder")):
+        raise ValueError("native_benchmark_articulation_rebind requires the isolated fill_egg_holder benchmark")
     fast_close = config.get("native_benchmark_fast_close", False)
     if type(fast_close) is not bool or (fast_close and not enabled):
         raise ValueError("native_benchmark_fast_close requires native_benchmark_episode_stream and a boolean")
@@ -517,6 +521,8 @@ class NativeEnv:
             if "rigid_mass_profiles" in task_config:
                 config.task_env.rigid_mass_profiles = task_config["rigid_mass_profiles"]
             self.env = create_collect_env(config, self.app, **kwargs)
+            if task_config.get("native_benchmark_articulation_rebind", False):
+                self.env.scene_manager._native_benchmark_articulation_rebind = True
             if state_only_candidate and self.env.capture_manager is not None:
                 raise ValueError("RoboDojo source created render products for a state-only candidate")
             if per_camera_render_products and not getattr(
@@ -613,6 +619,8 @@ class NativeEnv:
             "pid": os.getpid(), "lanes": int(env.num_envs), "reset_mode": "native_task_reset",
             "capture_mode": "render", "task_name": self.task_config.get("task_name"),
             "native_step_limit": int(env.step_lim), "physics_tick": tick,
+            "native_articulation_binding": ("fill-egg-existing-holder-v1" if self.task_config.get(
+                "native_benchmark_articulation_rebind", False) else "native-default"),
             "native_teardown_policy": ("benchmark-fast-close-v1"
                                        if self.task_config.get("native_benchmark_fast_close", False)
                                        else "native-default"),

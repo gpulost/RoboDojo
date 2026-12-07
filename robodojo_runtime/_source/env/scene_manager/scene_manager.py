@@ -457,7 +457,15 @@ class SceneManager:
             env_id: ID of the environment to reset
         """
         if not self.setup_scene:
-            self.config[f"env{env_id}"] = self.layout_manager.load_saved_layout(env_id)
+            if getattr(self, "_native_benchmark_articulation_rebind", False):
+                from robodojo_runtime.native_articulation_rebind import apply, plan
+                paths, obj = plan(self.config[f"env{env_id}"], self.layout_manager.saved_layouts[env_id],
+                                  self._articulation_objects[env_id])
+                config = self.layout_manager.load_saved_layout(env_id, articulation_paths=paths)
+                apply(obj, config)
+                self.config[f"env{env_id}"] = config
+            else:
+                self.config[f"env{env_id}"] = self.layout_manager.load_saved_layout(env_id)
         self.reload_lights(env_id)
         self.reload_ground(env_id)
 
