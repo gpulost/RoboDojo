@@ -562,6 +562,7 @@ class NativeEnv:
         self._native_benchmark_usable = False
         self._native_benchmark_episode = None
         self._native_benchmark_attempts = []
+        self._native_benchmark_retry_snapshots = []
         limit = _native_benchmark_attempt_limit(self.task_config)
         for attempt_index in range(limit):
             start = time.monotonic()
@@ -583,6 +584,18 @@ class NativeEnv:
                     "error": f"{type(error).__name__}: {error}",
                 })
                 if retryable:
+                    if self.task_config.get("native_benchmark_articulation_rebind", False):
+                        # Diagnostic-only readback after native stability rejects this draw.
+                        # A readback failure must not change native retry behavior.
+                        started = time.monotonic()
+                        evidence = {**attempted, "snapshot": None, "error": None}
+                        try:
+                            from robodojo_runtime.native_articulation_rebind import snapshot
+                            evidence["snapshot"] = snapshot(env)
+                        except Exception as observation_error:
+                            evidence["error"] = f"{type(observation_error).__name__}: {observation_error}"
+                        evidence["observer_elapsed_seconds"] = time.monotonic() - started
+                        self._native_benchmark_retry_snapshots.append(evidence)
                     # The benchmark owns this generator: every observed rejection
                     # consumes its draw just as every accepted attempt does.
                     self._native_benchmark_rng.setstate(pending.getstate())
@@ -631,6 +644,8 @@ class NativeEnv:
         if self.task_config.get("native_benchmark_articulation_rebind", False):
             from robodojo_runtime.native_articulation_rebind import snapshot
             info["native_articulation_snapshot"] = snapshot(env)
+            info["native_articulation_retry_snapshots"] = deepcopy(
+                getattr(self, "_native_benchmark_retry_snapshots", []))
         seed_manager = getattr(env, "seed_manager", None)
         if seed_manager is not None and hasattr(seed_manager, "eval_seed"):
             info["eval_seed"] = seed_manager.eval_seed

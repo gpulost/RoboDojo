@@ -23,3 +23,9 @@ local pose, target pose, joint positions, joint velocities, and reinitialized
 joint positions. Readback must not advance the physics tick. These observations
 are outside the timed reset/step interval but make the run diagnostic-only;
 they do not prove identical contacts or task success.
+
+For every native stability rejection in this candidate, a separate diagnostic
+snapshot records the bound holder and elapsed readback time before the existing
+retry continues. Snapshot errors are recorded and never alter the retry
+sequence. These readbacks are part of diagnostic reset time and must not be
+used as throughput results.

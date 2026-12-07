@@ -692,3 +692,33 @@ def test_worker_reports_errors_and_closes_on_eof(monkeypatch):
         thread.join(5)
     assert not thread.is_alive()
     assert events == [{"task_name": "pick"}, ("close", False)]
+
+
+@pytest.mark.parametrize('readback_fails', [False, True])
+def test_holder_retry_readback_never_changes_native_retry(native, monkeypatch, readback_fails):
+    from robodojo_runtime import native_articulation_rebind
+    unstable = install_unstable_error(monkeypatch)
+    config = {'random': True, 'task_name': 'fill_egg_holder', 'native_benchmark_episode_stream': True,
+              'layout_rng_seed': 128, 'native_benchmark_stability_attempts': 8,
+              'native_benchmark_articulation_rebind': True}
+    _enable_native_benchmark(native, config)
+    calls = []
+    def setup_scene():
+        calls.append(1)
+        if len(calls)==1: raise unstable('settle failed')
+    def snapshot(env):
+        if readback_fails: raise ValueError('readback incomplete')
+        return {'prim_path':'/holder','physics_tick':12}
+    monkeypatch.setattr(native_articulation_rebind, 'snapshot', snapshot)
+    native.env.setup_scene=setup_scene
+    native.reset()
+    assert len(calls)==2
+    assert [x['status'] for x in native._native_benchmark_attempts]==['rejected','accepted']
+    assert len(native._native_benchmark_retry_snapshots)==1
+    item=native._native_benchmark_retry_snapshots[0]
+    assert item['layout_id']==native._native_benchmark_attempts[0]['layout_id']
+    assert item['observer_elapsed_seconds']>=0
+    if readback_fails:
+        assert item['snapshot'] is None and 'readback incomplete' in item['error']
+    else:
+        assert item['snapshot']['prim_path']=='/holder' and item['error'] is None
