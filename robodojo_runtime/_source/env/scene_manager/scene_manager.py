@@ -457,7 +457,14 @@ class SceneManager:
             env_id: ID of the environment to reset
         """
         if not self.setup_scene:
-            if getattr(self, "_native_benchmark_articulation_rebind", False):
+            if getattr(self, "_native_benchmark_button_rebind", False):
+                from robodojo_runtime.native_button_rebind import apply, plan
+                paths, bindings = plan(self.config[f"env{env_id}"], self.layout_manager.saved_layouts[env_id],
+                                       self._articulation_objects[env_id])
+                config = self.layout_manager.load_saved_layout(env_id, articulation_paths=paths)
+                apply(bindings, config)
+                self.config[f"env{env_id}"] = config
+            elif getattr(self, "_native_benchmark_articulation_rebind", False):
                 from robodojo_runtime.native_articulation_rebind import apply, plan
                 paths, obj = plan(self.config[f"env{env_id}"], self.layout_manager.saved_layouts[env_id],
                                   self._articulation_objects[env_id])
