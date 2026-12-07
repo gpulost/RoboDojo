@@ -149,6 +149,8 @@ class SceneManager:
 
         if getattr(self, "_native_benchmark_toaster_pool", None) is not None:
             self._native_benchmark_toaster_pool.spawn_before_play(self, 0)
+        if getattr(self, "_native_benchmark_laptop_pool", None) is not None:
+            self._native_benchmark_laptop_pool.spawn_before_play(self, 0)
 
         self.setup_scene = True
 
@@ -271,6 +273,9 @@ class SceneManager:
                 for obj in obj_dict.values():
                     obj.initialize()
         pool = getattr(self, "_native_benchmark_toaster_pool", None)
+        if pool is not None and pool.phase == "spawned":
+            pool.finish_initialization(self)
+        pool = getattr(self, "_native_benchmark_laptop_pool", None)
         if pool is not None and pool.phase == "spawned":
             pool.finish_initialization(self)
 
@@ -465,6 +470,8 @@ class SceneManager:
         if not self.setup_scene:
             if getattr(self, "_native_benchmark_toaster_pool", None) is not None:
                 self._native_benchmark_toaster_pool.bind_layout(self, env_id)
+            elif getattr(self, "_native_benchmark_laptop_pool", None) is not None:
+                self._native_benchmark_laptop_pool.bind_layout(self, env_id)
             elif getattr(self, "_native_benchmark_toaster_rebind", None):
                 from robodojo_runtime.native_toaster_rebind import apply, plan
                 task = self._native_benchmark_toaster_rebind

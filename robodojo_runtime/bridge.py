@@ -74,6 +74,11 @@ def _native_benchmark_stream(config, n_envs):
             not enabled or n_envs != 1 or config.get("task_name") not in ("make_toast", "make_toast_random")
             or articulation_rebind or toaster_rebind)):
         raise ValueError("native_benchmark_toaster_pool requires the isolated toaster benchmark")
+    laptop_pool = config.get("native_benchmark_laptop_pool", False)
+    if type(laptop_pool) is not bool or (laptop_pool and (
+            not enabled or n_envs != 1 or config.get("task_name") != "store_laptop_and_headphones_random"
+            or articulation_rebind or toaster_rebind or toaster_pool)):
+        raise ValueError("native_benchmark_laptop_pool requires the isolated random laptop benchmark")
     fast_close = config.get("native_benchmark_fast_close", False)
     if type(fast_close) is not bool or (fast_close and not enabled):
         raise ValueError("native_benchmark_fast_close requires native_benchmark_episode_stream and a boolean")
@@ -540,6 +545,11 @@ class NativeEnv:
                 manager = self.env.seed_manager
                 layouts = [manager.get_seed_scene_info(index) for index in manager.seed_info]
                 self.env.scene_manager._native_benchmark_toaster_pool = NativeToasterPool(task_config["task_name"], layouts)
+            if task_config.get("native_benchmark_laptop_pool", False):
+                from robodojo_runtime.native_laptop_pool import NativeLaptopPool
+                manager = self.env.seed_manager
+                layouts = [manager.get_seed_scene_info(index) for index in manager.seed_info]
+                self.env.scene_manager._native_benchmark_laptop_pool = NativeLaptopPool(task_config["task_name"], layouts)
             if state_only_candidate and self.env.capture_manager is not None:
                 raise ValueError("RoboDojo source created render products for a state-only candidate")
             if per_camera_render_products and not getattr(
@@ -603,13 +613,16 @@ class NativeEnv:
                 if retryable:
                     if (self.task_config.get("native_benchmark_articulation_rebind", False)
                             or self.task_config.get("native_benchmark_toaster_rebind", False)
-                            or self.task_config.get("native_benchmark_toaster_pool", False)):
+                            or self.task_config.get("native_benchmark_toaster_pool", False)
+                            or self.task_config.get("native_benchmark_laptop_pool", False)):
                         # Diagnostic-only readback after native stability rejects this draw.
                         # A readback failure must not change native retry behavior.
                         started = time.monotonic()
                         evidence = {**attempted, "snapshot": None, "error": None}
                         try:
-                            if self.task_config.get("native_benchmark_toaster_pool", False):
+                            if self.task_config.get("native_benchmark_laptop_pool", False):
+                                snapshot = env.scene_manager._native_benchmark_laptop_pool.snapshot
+                            elif self.task_config.get("native_benchmark_toaster_pool", False):
                                 snapshot = env.scene_manager._native_benchmark_toaster_pool.snapshot
                             elif self.task_config.get("native_benchmark_toaster_rebind", False):
                                 from robodojo_runtime.native_toaster_rebind import snapshot
@@ -656,7 +669,8 @@ class NativeEnv:
             "pid": os.getpid(), "lanes": int(env.num_envs), "reset_mode": "native_task_reset",
             "capture_mode": "render", "task_name": self.task_config.get("task_name"),
             "native_step_limit": int(env.step_lim), "physics_tick": tick,
-            "native_articulation_binding": ("two-model-toaster-pool-v1" if self.task_config.get(
+            "native_articulation_binding": ("three-model-laptop-pool-v1" if self.task_config.get(
+                "native_benchmark_laptop_pool", False) else "two-model-toaster-pool-v1" if self.task_config.get(
                 "native_benchmark_toaster_pool", False) else "same-model-existing-toaster-v1" if self.task_config.get(
                 "native_benchmark_toaster_rebind", False) else "fill-egg-existing-holder-v1" if self.task_config.get(
                 "native_benchmark_articulation_rebind", False) else "native-default"),
@@ -669,8 +683,11 @@ class NativeEnv:
         }
         if (self.task_config.get("native_benchmark_articulation_rebind", False)
                 or self.task_config.get("native_benchmark_toaster_rebind", False)
-                or self.task_config.get("native_benchmark_toaster_pool", False)):
-            if self.task_config.get("native_benchmark_toaster_pool", False):
+                or self.task_config.get("native_benchmark_toaster_pool", False)
+                or self.task_config.get("native_benchmark_laptop_pool", False)):
+            if self.task_config.get("native_benchmark_laptop_pool", False):
+                snapshot = env.scene_manager._native_benchmark_laptop_pool.snapshot
+            elif self.task_config.get("native_benchmark_toaster_pool", False):
                 snapshot = env.scene_manager._native_benchmark_toaster_pool.snapshot
             elif self.task_config.get("native_benchmark_toaster_rebind", False):
                 from robodojo_runtime.native_toaster_rebind import snapshot
