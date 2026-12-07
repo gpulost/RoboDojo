@@ -95,10 +95,19 @@ def test_changed_identity_or_pool_scope_fails_closed(monkeypatch):
 
 def test_snapshot_rejects_an_inactive_actor_that_left_the_parked_area(monkeypatch):
     scene,pool,_=fixture(monkeypatch);pool.spawn_before_play(scene,0);pool.finish_initialization(scene)
+    scene.stage=SimpleNamespace(GetPrimAtPath=lambda path:path)
+    monkeypatch.setitem(sys.modules,'pxr',SimpleNamespace(UsdGeom=SimpleNamespace(
+        Imageable=lambda path:SimpleNamespace(ComputeVisibility=lambda:'invisible' if path.endswith('-1') else 'inherited'))))
     sim=SimpleNamespace(current_time_step_index=123)
     env=SimpleNamespace(scene_manager=scene,sim=SimpleNamespace(sim=sim))
     snap=pool.snapshot(env)
     assert snap['physics_tick']==123 and snap['active']['model']==0 and snap['pool']['1']['active'] is False
+    assert snap['pool']['1']['visibility']=='invisible'
+    monkeypatch.setitem(sys.modules,'pxr',SimpleNamespace(UsdGeom=SimpleNamespace(
+        Imageable=lambda path:SimpleNamespace(ComputeVisibility=lambda:'inherited'))))
+    with pytest.raises(ValueError,match='visible'):pool.snapshot(env)
+    monkeypatch.setitem(sys.modules,'pxr',SimpleNamespace(UsdGeom=SimpleNamespace(
+        Imageable=lambda path:SimpleNamespace(ComputeVisibility=lambda:'invisible' if path.endswith('-1') else 'inherited'))))
     pool.objects[1][2].pos=np.array([0.,0.,1.])
     with pytest.raises(ValueError,match='not parked'):pool.snapshot(env)
 
