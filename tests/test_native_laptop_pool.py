@@ -24,7 +24,11 @@ class Actor:
         self.initial_joint_positions=np.array([0.]);self.env_origin=SimpleNamespace(detach=lambda:SimpleNamespace(
             cpu=lambda:SimpleNamespace(numpy=lambda:np.zeros(3))))
         self.pos=np.asarray(row['default_pos'],dtype=float)
+        self.linear=np.array([1.,2.,3.]);self.angular=np.array([1.,2.,3.]);self.joint_velocity=np.array([1.])
     def set_world_pose(self,position):self.pos=np.asarray(position)
+    def set_linear_velocity(self,value):self.linear=np.asarray(value)
+    def set_angular_velocity(self,value):self.angular=np.asarray(value)
+    def set_joint_velocities(self,value):self.joint_velocity=np.asarray(value)
     def get_local_pose(self):return self.pos,np.array([1.,0.,0.,0.])
     def get_joint_positions(self):return np.array([0.])
     def get_joint_velocities(self):return np.array([0.])
@@ -94,6 +98,22 @@ def test_snapshot_requires_inactive_visibility_and_position(monkeypatch):
         Imageable=lambda path:SimpleNamespace(ComputeVisibility=lambda:'inherited' if path.endswith('-1') else 'invisible'))))
     pool.objects[2][2].pos=np.array([0.,0.,1.])
     with pytest.raises(ValueError,match='not parked'):pool.snapshot(env)
+
+
+def test_initial_and_subsequent_reset_explicitly_park_inactive_actors(monkeypatch):
+    scene,pool,_=fixture(monkeypatch);pool.spawn_before_play(scene,0)
+    for model in (2,3):pool.objects[model][2].pos=np.array([0.,0.,1.])
+    pool.finish_initialization(scene)
+    for model in (2,3):
+        actor=pool.objects[model][2]
+        assert actor.pos[2]<-900 and np.all(actor.linear==0) and np.all(actor.angular==0)
+        assert np.all(actor.joint_velocity==0)
+        actor.pos=np.array([0.,0.,1.]);actor.linear=np.array([1.,2.,3.])
+    pool.repark_inactive(scene)
+    for model in (2,3):
+        actor=pool.objects[model][2]
+        assert actor.pos[2]<-900 and np.all(actor.linear==0)
+    assert set(scene._articulation_objects[0])=={'laptop-1'}
 
 
 def test_catalog_rejects_changed_identity_and_incomplete_inventory():
