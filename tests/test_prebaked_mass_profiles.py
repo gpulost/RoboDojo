@@ -130,6 +130,35 @@ def test_dual_profiles_accept_only_exact_verified_instance_modes(candidate, monk
         registry.apply(body)
 
 
+def test_explicit_baked_mass_requires_the_independently_verified_loader_value(candidate, monkeypatch):
+    root, config, bake, applied = candidate
+    make_false_receipt(root, config)
+    bake.update(schema='robodojo-prebaked-mass-v2-explicit-mass', baked_mass_kg=.125,
+                explicit_mass_only_usd_delta=True, predecessor_baked_sha256='a'*64,
+                predecessor_receipt_sha256='b'*64)
+    (root/'bake.json').write_text(json.dumps(bake))
+    registry=profiles.RigidMassProfiles(root,config)
+    monkeypatch.setattr(profiles, '_read_body_identity', lambda *args: (np.ones(3), False, applied))
+    monkeypatch.setattr(profiles, '_write', lambda *args: pytest.fail('explicit baked path wrote physics attributes'))
+    body=SimpleNamespace(usd_path='baked.usdz',mass=.125,usd_prim_path='/Body',
+                         stage=SimpleNamespace(GetPrimAtPath=lambda _: object()))
+    registry.apply(body)
+    for invalid in (None, True, .126, float('nan')):
+        bake['baked_mass_kg']=invalid
+        (root/'bake.json').write_text(json.dumps(bake))
+        with pytest.raises(ValueError, match='Explicit baked mass'):
+            profiles.RigidMassProfiles(root,config)
+    bake['baked_mass_kg']=.125
+    for key,value in (('explicit_mass_only_usd_delta',False),('predecessor_baked_sha256','bad'),
+                      ('predecessor_receipt_sha256','bad')):
+        original=bake[key]
+        bake[key]=value
+        (root/'bake.json').write_text(json.dumps(bake))
+        with pytest.raises(ValueError, match='Explicit baked mass'):
+            profiles.RigidMassProfiles(root,config)
+        bake[key]=original
+
+
 @pytest.mark.parametrize('change', [
     lambda r: r['identity']['instance_specs'][0].update(instanceable=True),
     lambda r: r['identity']['instance_specs'][0].update(scale=[2,1,1]),

@@ -6,12 +6,14 @@ and validates every instantiated body using read-only USD composition.
 """
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 
 from .rigid_mass_profiles import _digest, _verify_receipt
 
 SCHEMA = "robodojo-prebaked-mass-v1"
+EXPLICIT_MASS_SCHEMA = "robodojo-prebaked-mass-v2-explicit-mass"
 FIELDS = {"centerOfMass", "principalAxes", "diagonalInertia"}
 
 
@@ -35,7 +37,7 @@ def verify_prebaked_receipt(mass_receipt, source, derived, baked, bake_receipt, 
         original = json.load(stream)
     if _digest(bake_receipt) != (bake_sha, bake_stamp) or _digest(mass_receipt) != (mass_sha, mass_stamp):
         raise ValueError("Mass or bake receipt changed while reading")
-    if (record.get("schema") != SCHEMA or record.get("condition") != "fold_baked"
+    if (record.get("schema") not in (SCHEMA, EXPLICIT_MASS_SCHEMA) or record.get("condition") != "fold_baked"
             or record.get("source_sha256") != fingerprints[source][0]
             or record.get("derived_sha256") != fingerprints[derived][0]
             or record.get("baked_sha256") != baked_sha or baked_sha in {fingerprints[source][0], fingerprints[derived][0]}
@@ -48,6 +50,17 @@ def verify_prebaked_receipt(mass_receipt, source, derived, baked, bake_receipt, 
     if len(cases) != 1 or original["identity"].get("instance_specs") != [record.get("instance_spec")]:
         raise ValueError("Baked mass requires exactly one calibrated instance profile")
     scale, _, instanced, authored, corrections = cases[0]
+    baked_mass = record.get("baked_mass_kg")
+    if record["schema"] == SCHEMA:
+        if "baked_mass_kg" in record:
+            raise ValueError("Legacy prebake receipt cannot declare an explicit mass")
+    elif (type(baked_mass) not in (int, float) or not np.isfinite(baked_mass)
+          or float(np.float32(baked_mass)) != cases[0][1]
+          or record.get("explicit_mass_only_usd_delta") is not True
+          or any(not re.fullmatch(r"[0-9a-f]{64}", str(record.get(k, ""))) for k in
+                 ("predecessor_baked_sha256", "predecessor_receipt_sha256"))
+          or record["predecessor_baked_sha256"] == baked_sha):
+        raise ValueError("Explicit baked mass differs from the verified loader mass")
     if (not np.array_equal(scale, np.ones(3)) or instanced is not True or authored != {}
             or set(corrections) != FIELDS or record.get("original_authored") != authored
             or not _same_fields(record.get("baked_fields"), corrections)):
