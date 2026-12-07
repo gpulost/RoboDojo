@@ -102,3 +102,44 @@ def test_rejects_post_validation_changes(candidate, name):
     body = SimpleNamespace(usd_path="baked.usdz")
     with pytest.raises(ValueError, match="SHA256 changed"):
         registry.apply(body)
+
+
+def make_false_receipt(root, config):
+    false = json.loads((root/'mass.json').read_text())
+    false['identity']['instance_specs'][0]['instanceable'] = False
+    path = root/'mass-false.json'
+    path.write_text(json.dumps(false))
+    config['baked.usdz']['false_receipt'] = str(path)
+    return false, path
+
+
+def test_dual_profiles_accept_only_exact_verified_instance_modes(candidate, monkeypatch):
+    root, config, _, applied = candidate
+    make_false_receipt(root, config)
+    registry = profiles.RigidMassProfiles(root, config)
+    state = {'instance': False}
+    monkeypatch.setattr(profiles, '_read_body_identity', lambda *args: (np.ones(3), state['instance'], applied))
+    monkeypatch.setattr(profiles, '_write', lambda *args: pytest.fail('dual baked path wrote physics attributes'))
+    body = SimpleNamespace(usd_path='baked.usdz', mass=.125, usd_prim_path='/Body',
+                           stage=SimpleNamespace(GetPrimAtPath=lambda _: object()))
+    registry.apply(body)
+    state['instance'] = True
+    registry.apply(body)
+    (root/'mass-false.json').write_text('changed')
+    with pytest.raises(ValueError, match='SHA256 changed'):
+        registry.apply(body)
+
+
+@pytest.mark.parametrize('change', [
+    lambda r: r['identity']['instance_specs'][0].update(instanceable=True),
+    lambda r: r['identity']['instance_specs'][0].update(scale=[2,1,1]),
+    lambda r: r['identity'].update(source_sha256='0'*64),
+    lambda r: r['cases'][0]['restored']['overrides']['centerOfMass'].__setitem__(0, .3),
+])
+def test_dual_profiles_reject_mismatched_independent_receipt(candidate, change):
+    root, config, _, _ = candidate
+    false, path = make_false_receipt(root, config)
+    change(false)
+    path.write_text(json.dumps(false))
+    with pytest.raises(ValueError):
+        profiles.RigidMassProfiles(root, config)

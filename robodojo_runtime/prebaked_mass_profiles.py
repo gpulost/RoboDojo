@@ -22,8 +22,9 @@ def _same_fields(left, right):
     )
 
 
-def verify_prebaked_receipt(mass_receipt, source, derived, baked, bake_receipt, versions):
-    """Verify all original/baked identities and exactly one validated case."""
+def verify_prebaked_receipt(mass_receipt, source, derived, baked, bake_receipt, versions,
+                            false_mass_receipt=None):
+    """Verify a true profile and, optionally, its independently measured false profile."""
     mass_sha, mass_stamp = _digest(mass_receipt)
     cases, fingerprints = _verify_receipt(mass_receipt, source, derived, versions)
     baked_sha, baked_stamp = _digest(baked)
@@ -51,6 +52,22 @@ def verify_prebaked_receipt(mass_receipt, source, derived, baked, bake_receipt, 
             or set(corrections) != FIELDS or record.get("original_authored") != authored
             or not _same_fields(record.get("baked_fields"), corrections)):
         raise ValueError("Baked mass fields differ from the validated profile")
+    if false_mass_receipt is not None:
+        false_mass_receipt = Path(false_mass_receipt)
+        if false_mass_receipt == mass_receipt:
+            raise ValueError("False instance calibration must be independent")
+        false_sha, false_stamp = _digest(false_mass_receipt)
+        false_cases, false_files = _verify_receipt(false_mass_receipt, source, derived, versions)
+        if _digest(false_mass_receipt) != (false_sha, false_stamp) or len(false_cases) != 1:
+            raise ValueError("False instance receipt changed or has ambiguous cases")
+        false_scale, false_mass, false_instance, false_authored, false_corrections = false_cases[0]
+        if (false_instance is not False or not np.array_equal(false_scale, scale)
+                or false_mass != cases[0][1] or false_authored != authored
+                or not _same_fields(false_corrections, corrections)
+                or any(false_files.get(path) != fingerprints[path] for path in (source, derived))):
+            raise ValueError("False instance calibration does not match baked fields")
+        cases = [*cases, *false_cases]
+        fingerprints[false_mass_receipt] = (false_sha, false_stamp)
     fingerprints.update({baked: (baked_sha, baked_stamp), mass_receipt: (mass_sha, mass_stamp),
                          bake_receipt: (bake_sha, bake_stamp)})
     return cases, fingerprints

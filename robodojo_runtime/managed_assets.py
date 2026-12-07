@@ -62,7 +62,8 @@ def validate_managed_asset_profiles(assets_root: str | Path | None, task_config:
             f"Incomplete managed asset tree at {root}: expected provenance and asset config"
         )
     if "schema" in config:
-        if config["schema"] not in {"robodojo.asset-profiles.v1", "robodojo.asset-profiles.v2-prebaked"} or set(config) != {
+        if config["schema"] not in {"robodojo.asset-profiles.v1", "robodojo.asset-profiles.v2-prebaked",
+                                     "robodojo.asset-profiles.v3-dual-prebaked"} or set(config) != {
             "schema",
             "rigid_mass_profiles",
         }:
@@ -90,9 +91,12 @@ def validate_managed_asset_profiles(assets_root: str | Path | None, task_config:
             f"Managed asset tree {root} requires task_config.rigid_mass_profiles "
             "to match asset-config.json. Supply its explicit source and receipt paths."
         )
-    prebaked = config.get("schema") == "robodojo.asset-profiles.v2-prebaked"
+    dual = config.get("schema") == "robodojo.asset-profiles.v3-dual-prebaked"
+    prebaked = dual or config.get("schema") == "robodojo.asset-profiles.v2-prebaked"
     for logical, pair in expected.items():
         required = {"receipt", "source", "derived", "bake_receipt"} if prebaked else {"receipt", "source"}
+        if dual:
+            required.add("false_receipt")
         if (
             not isinstance(pair, dict)
             or set(pair) != required
@@ -117,3 +121,5 @@ def validate_managed_asset_profiles(assets_root: str | Path | None, task_config:
                                 ("source_sha256", "derived_sha256", "baked_sha256", "mass_receipt_sha256"))
                     or not isinstance(row.get("baked_sha256"), str)):
                 raise ValueError(f"Managed bake receipt differs from provenance for {logical} in {root}")
+            if dual and hashlib.sha256(Path(pair["false_receipt"]).read_bytes()).hexdigest() != row.get("false_mass_receipt_sha256"):
+                raise ValueError(f"Managed false mass receipt differs from provenance for {logical} in {root}")

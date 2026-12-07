@@ -182,7 +182,8 @@ class RigidMassProfiles:
         versions = _versions()
         for asset, entry in options.items():
             if not isinstance(entry, Mapping) or set(entry) not in (
-                    {"source", "receipt"}, {"source", "receipt", "derived", "bake_receipt"}):
+                    {"source", "receipt"}, {"source", "receipt", "derived", "bake_receipt"},
+                    {"source", "receipt", "derived", "bake_receipt", "false_receipt"}):
                 raise ValueError("Each rigid mass profile requires valid calibration paths")
             if not all(isinstance(v, str) and v for v in (asset, *entry.values())):
                 raise ValueError("Rigid mass profile paths must be nonempty strings")
@@ -194,7 +195,9 @@ class RigidMassProfiles:
                 from .prebaked_mass_profiles import verify_prebaked_receipt
                 previous = (self._root / entry["derived"]).resolve(strict=True)
                 bake_receipt = (self._root / entry["bake_receipt"]).resolve(strict=True)
-                cases, fingerprints = verify_prebaked_receipt(receipt, source, previous, current, bake_receipt, versions)
+                alternate = (self._root / entry["false_receipt"]).resolve(strict=True) if "false_receipt" in entry else None
+                cases, fingerprints = verify_prebaked_receipt(receipt, source, previous, current, bake_receipt, versions,
+                                                               false_mass_receipt=alternate)
                 self._cases[current] = (cases, fingerprints, "prebaked")
             else:
                 cases, fingerprints = _verify_receipt(receipt, source, current, versions)

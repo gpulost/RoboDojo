@@ -92,3 +92,24 @@ def test_prebaked_manifest_binds_both_receipts_and_exact_config(tmp_path):
     bake.write_bytes(b"other")
     with pytest.raises(ValueError, match="bake receipt differs"):
         validate_managed_asset_profiles(tmp_path, {"task_name": "task", "rigid_mass_profiles": profiles})
+
+
+def test_dual_manifest_requires_independent_receipt_hash(tmp_path):
+    mass,bake,false=[tmp_path/name for name in ('mass.json','bake.json','false.json')]
+    mass.write_bytes(b'mass')
+    false.write_bytes(b'false')
+    sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    key='Assets/Object/body/object.usdz'
+    data={'source_sha256':'2'*64,'derived_sha256':'3'*64,'baked_sha256':'1'*64,'mass_receipt_sha256':sha(mass)}
+    bake.write_text(json.dumps(data))
+    provenance={key:{**data,'bake_receipt_sha256':sha(bake),'false_mass_receipt_sha256':sha(false),
+                     'authorization':{'mass_receipt_sha256':sha(mass)}}}
+    profile={key:{'source':str(tmp_path/'source'),'derived':str(tmp_path/'derived'),'receipt':str(mass),
+                  'bake_receipt':str(bake),'false_receipt':str(false)}}
+    (tmp_path/'asset-config.json').write_text(json.dumps({'schema':'robodojo.asset-profiles.v3-dual-prebaked',
+                                                          'rigid_mass_profiles':profile}))
+    (tmp_path/'derived-provenance.json').write_text(json.dumps(provenance))
+    validate_managed_asset_profiles(tmp_path,{'rigid_mass_profiles':profile})
+    false.write_bytes(b'wrong')
+    with pytest.raises(ValueError,match='false mass receipt differs'):
+        validate_managed_asset_profiles(tmp_path,{'rigid_mass_profiles':profile})
