@@ -450,9 +450,11 @@ def test_close_order_even_if_capture_fails(native, monkeypatch):
 
 
 @pytest.mark.parametrize("fail_capture", [False, True])
-def test_native_benchmark_opt_in_fast_close_still_cleans_scene(native, monkeypatch, fail_capture):
+@pytest.mark.parametrize("headless", [False, True])
+def test_native_benchmark_opt_in_fast_close_still_cleans_scene(native, monkeypatch, fail_capture, headless):
     events = []
-    native.task_config = {"native_benchmark_episode_stream": True, "native_benchmark_fast_close": True}
+    native.task_config = {"native_benchmark_episode_stream": True, "native_benchmark_fast_close": True,
+                          "headless": headless}
     native._native_benchmark_rng = object()
     native.env.sim = SimpleNamespace(close=lambda: events.append("scene"))
     native.app = SimpleNamespace(close=lambda **kw: events.append(("app", kw)))
@@ -462,13 +464,14 @@ def test_native_benchmark_opt_in_fast_close_still_cleans_scene(native, monkeypat
             raise RuntimeError("capture failed")
     monkeypatch.setattr(native, "_close_capture_manager", capture)
     monkeypatch.setattr(native, "_stop_replicator", lambda **kw: events.append(("replicator", kw)))
+    monkeypatch.setattr(native, "_close_headless_stage_window", lambda: events.append("stage_window"))
     if fail_capture:
         with pytest.raises(RuntimeError, match="capture failed"):
             native.close(False)
     else:
         native.close(False)
     native.close(False)
-    assert events == ["capture", ("replicator", {"wait": False}), "scene",
+    assert events == ["capture", ("replicator", {"wait": False})] + (["stage_window"] if headless else []) + ["scene",
                       ("app", {"wait_for_replicator": False})]
 
 
