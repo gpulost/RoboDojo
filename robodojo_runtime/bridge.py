@@ -628,6 +628,9 @@ class NativeEnv:
             "lane_episodes": [deepcopy(self._native_benchmark_episode)],
             "native_reset_attempts": deepcopy(getattr(self, "_native_benchmark_attempts", [])),
         }
+        if self.task_config.get("native_benchmark_articulation_rebind", False):
+            from robodojo_runtime.native_articulation_rebind import snapshot
+            info["native_articulation_snapshot"] = snapshot(env)
         seed_manager = getattr(env, "seed_manager", None)
         if seed_manager is not None and hasattr(seed_manager, "eval_seed"):
             info["eval_seed"] = seed_manager.eval_seed

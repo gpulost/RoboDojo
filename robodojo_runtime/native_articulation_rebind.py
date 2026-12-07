@@ -65,3 +65,38 @@ def apply(obj, expanded_config):
     obj.instance_config = new
     obj.default_pos = new['default_pos']
     obj.default_ori = new['default_ori']
+
+
+def snapshot(env):
+    """Read candidate holder state without stepping, rendering, or consuming RNG."""
+    import numpy as np
+
+    manager = env.scene_manager.layout_manager
+    name = manager.get_instance_name(0, 'egg_holder')
+    obj = manager.get_scene_object(0, name)
+    if obj is None:
+        raise ValueError('Active native holder missing during readback')
+    tick_before = int(env.sim.sim.current_time_step_index)
+
+    def values(value, size=None):
+        if hasattr(value, 'detach'):
+            value = value.detach().cpu().numpy()
+        array = np.asarray(value, dtype=float).reshape(-1)
+        if (size is not None and array.size != size) or not np.isfinite(array).all():
+            raise ValueError('Invalid native holder readback')
+        return array.tolist()
+
+    pos, ori = obj.get_local_pose()
+    result = {'name': name, 'prim_path': obj.usd_prim_path,
+              'target_pos': values(obj.default_pos, 3), 'target_ori': values(obj.default_ori, 4),
+              'pos': values(pos, 3), 'ori': values(ori, 4),
+              'joint_initial': values(obj.initial_joint_positions),
+              'joint_pos': values(obj.get_joint_positions()), 'joint_velocity': values(obj.get_joint_velocities())}
+    tick_after = int(env.sim.sim.current_time_step_index)
+    if tick_before != tick_after:
+        raise ValueError('Native holder readback advanced the physics tick')
+    if not result['joint_pos'] or len(result['joint_pos']) != len(result['joint_velocity']) or len(
+            result['joint_initial']) != len(result['joint_pos']):
+        raise ValueError('Native holder joint readback is incomplete')
+    result['physics_tick'] = tick_after
+    return result

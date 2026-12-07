@@ -167,3 +167,21 @@ def test_real_task_reset_retains_300_steps_and_reloads():
     task.reset(seed=37, options={'test': 1})
     assert task.steps == 300
     assert task.calls == [('base', 37, {'test': 1}), 'scene', 'robot', 'camera', 'capture']
+
+
+def test_snapshot_reads_finite_holder_without_advancing_tick():
+    import numpy as np
+    from robodojo_runtime.native_articulation_rebind import snapshot
+    sim = SimpleNamespace(current_time_step_index=900)
+    obj = SimpleNamespace(usd_prim_path='/holder', default_pos=[0., 1., 2.], default_ori=[1., 0., 0., 0.],
+                          initial_joint_positions=np.array([0.2]),
+                          get_local_pose=lambda: (np.array([0., 1., 2.]), np.array([1., 0., 0., 0.])),
+                          get_joint_positions=lambda: np.array([0.1]), get_joint_velocities=lambda: np.array([0.]))
+    manager = SimpleNamespace(get_instance_name=lambda lane, label: 'holder', get_scene_object=lambda lane, name: obj)
+    env = SimpleNamespace(scene_manager=SimpleNamespace(layout_manager=manager), sim=SimpleNamespace(sim=sim))
+    result = snapshot(env)
+    assert result['physics_tick'] == 900 and result['joint_pos'] == [0.1] and result['prim_path'] == '/holder'
+    obj.get_joint_positions = lambda: np.array([float('nan')])
+    with pytest.raises(ValueError): snapshot(env)
+    obj.get_joint_positions = lambda: (setattr(sim, 'current_time_step_index', 901) or np.array([0.]))
+    with pytest.raises(ValueError, match='advanced'): snapshot(env)

@@ -17,3 +17,9 @@ for reset equivalence require GPU observations. CPU tests exercise the binding
 and real source methods with scene doubles; they cannot validate PhysX,
 contact, visuals or full episode behavior. Production use and performance
 claims require independent single-GPU runtime verification.
+
+When this condition is enabled, the topology diagnostic reads the holder's
+local pose, target pose, joint positions, joint velocities, and reinitialized
+joint positions. Readback must not advance the physics tick. These observations
+are outside the timed reset/step interval but make the run diagnostic-only;
+they do not prove identical contacts or task success.
