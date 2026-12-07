@@ -14,3 +14,7 @@ probe must validate binding, joint state, reward and Kit logs before any paired
 rollout is claimed. In particular, the original scene `post_init` reinitializes
 articulation wrappers and can capture a current joint state as initial state;
 the observations must check this behavior rather than assume cold equivalence.
+
+After a separately accepted readback probe, a formal paired benchmark may set
+`native_benchmark_button_readback: false` to remove diagnostic joint reads and
+their overhead while retaining the same binding and the topology identity.

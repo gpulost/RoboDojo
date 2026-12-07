@@ -73,6 +73,24 @@ def test_flag_is_task_scoped_and_opt_in():
                           ({'native_benchmark_button_rebind':'yes'},1),({},2)):
         with pytest.raises(ValueError,match='native_benchmark_button_rebind'):
             bridge._native_benchmark_stream(config | changes,lanes)
+    assert bridge._native_benchmark_stream(config | {'native_benchmark_button_readback':False},1) is not None
+    with pytest.raises(ValueError,match='native_benchmark_button_readback'):
+        bridge._native_benchmark_stream(config | {'native_benchmark_button_readback':'false'},1)
+    with pytest.raises(ValueError,match='native_benchmark_button_readback'):
+        bridge._native_benchmark_stream(config | {'native_benchmark_button_rebind':False,
+                                                  'native_benchmark_button_readback':False},1)
+
+
+def test_formal_benchmark_disables_joint_observer_but_reports_binding():
+    native=bridge.NativeEnv.__new__(bridge.NativeEnv)
+    native._native_benchmark_rng=object();native._native_benchmark_usable=True
+    native._native_benchmark_episode={'layout_id':1,'sim_seed':2};native._native_benchmark_attempts=[]
+    native.task_config={'task_name':'press_by_number','native_benchmark_button_rebind':True,
+                        'native_benchmark_button_readback':False}
+    native.env=SimpleNamespace(num_envs=1,step_lim=700,take_action_cnt=[0],sim=None)
+    topology,=native.world_topology()
+    assert topology['native_articulation_binding']=='press-existing-buttons-v1'
+    assert 'native_articulation_snapshot' not in topology and 'native_articulation_retry_snapshots' not in topology
 
 
 def test_snapshot_reads_three_distinct_actors_without_stepping():

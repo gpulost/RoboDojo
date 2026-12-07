@@ -68,6 +68,9 @@ def _native_benchmark_stream(config, n_envs):
     if type(button_rebind) is not bool or (button_rebind and (
             not enabled or n_envs != 1 or config.get("task_name") != "press_by_number" or articulation_rebind)):
         raise ValueError("native_benchmark_button_rebind requires the isolated press_by_number benchmark")
+    button_readback = config.get("native_benchmark_button_readback", True)
+    if type(button_readback) is not bool or ("native_benchmark_button_readback" in config and not button_rebind):
+        raise ValueError("native_benchmark_button_readback requires the button benchmark")
     fast_close = config.get("native_benchmark_fast_close", False)
     if type(fast_close) is not bool or (fast_close and not enabled):
         raise ValueError("native_benchmark_fast_close requires native_benchmark_episode_stream and a boolean")
@@ -591,7 +594,8 @@ class NativeEnv:
                 })
                 if retryable:
                     if (self.task_config.get("native_benchmark_articulation_rebind", False)
-                            or self.task_config.get("native_benchmark_button_rebind", False)):
+                            or (self.task_config.get("native_benchmark_button_rebind", False)
+                                and self.task_config.get("native_benchmark_button_readback", True))):
                         # Diagnostic-only readback after native stability rejects this draw.
                         # A readback failure must not change native retry behavior.
                         started = time.monotonic()
@@ -653,7 +657,8 @@ class NativeEnv:
             "native_reset_attempts": deepcopy(getattr(self, "_native_benchmark_attempts", [])),
         }
         if (self.task_config.get("native_benchmark_articulation_rebind", False)
-                or self.task_config.get("native_benchmark_button_rebind", False)):
+                or (self.task_config.get("native_benchmark_button_rebind", False)
+                    and self.task_config.get("native_benchmark_button_readback", True))):
             if self.task_config.get("native_benchmark_button_rebind", False):
                 from robodojo_runtime.native_button_rebind import snapshot
             else:
