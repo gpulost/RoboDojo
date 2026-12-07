@@ -104,12 +104,20 @@ def _verify_receipt(path, source, derived, versions):
 def _body_identity(prim, derived, declared_mass):
     import omni.timeline
     from omni.physx import get_physx_simulation_interface
-    from pxr import Ar, UsdGeom, UsdPhysics, UsdUtils
+    from pxr import UsdUtils
 
     stage = prim.GetStage()
     stage_id = UsdUtils.StageCache.Get().GetId(stage).ToLongInt()
     if stage_id <= 0 or not omni.timeline.get_timeline_interface().is_stopped() or get_physx_simulation_interface().get_attached_stage() == stage_id:
         raise ValueError("Rigid mass calibration must run before the stage attaches to PhysX")
+    return _read_body_identity(prim, derived, declared_mass)
+
+
+def _read_body_identity(prim, derived, declared_mass):
+    """Read composition and mass fields without editing the stage."""
+    from pxr import Ar, UsdGeom, UsdPhysics
+
+    stage = prim.GetStage()
     if not prim.HasAPI(UsdPhysics.RigidBodyAPI) or UsdGeom.GetStageMetersPerUnit(stage) != 1 or UsdPhysics.GetStageKilogramsPerUnit(stage) != 1:
         raise ValueError("Rigid mass calibration requires a metre/kilogram rigid body")
     # Verify what the live stage composed as well as the loader's file argument.
@@ -173,16 +181,25 @@ class RigidMassProfiles:
             return
         versions = _versions()
         for asset, entry in options.items():
-            if not isinstance(entry, Mapping) or set(entry) != {"source", "receipt"}:
-                raise ValueError("Each rigid mass profile requires source and receipt paths")
-            if not all(isinstance(v, str) and v for v in (asset, entry["source"], entry["receipt"])):
+            if not isinstance(entry, Mapping) or set(entry) not in (
+                    {"source", "receipt"}, {"source", "receipt", "derived", "bake_receipt"}):
+                raise ValueError("Each rigid mass profile requires valid calibration paths")
+            if not all(isinstance(v, str) and v for v in (asset, *entry.values())):
                 raise ValueError("Rigid mass profile paths must be nonempty strings")
-            derived, source, receipt = ((self._root / p).resolve(strict=True) for p in (asset, entry["source"], entry["receipt"]))
-            if derived in self._cases:
-                raise ValueError(f"Duplicate rigid mass profile for {derived}")
-            self._configured_paths[Path(os.path.abspath(self._root / asset))] = derived
-            self._cases[derived] = _verify_receipt(receipt, source, derived, versions)
-            logger.info("Verified rigid mass calibration for %s from %s", derived, receipt)
+            current, source, receipt = ((self._root / p).resolve(strict=True) for p in (asset, entry["source"], entry["receipt"]))
+            if current in self._cases:
+                raise ValueError(f"Duplicate rigid mass profile for {current}")
+            self._configured_paths[Path(os.path.abspath(self._root / asset))] = current
+            if "bake_receipt" in entry:
+                from .prebaked_mass_profiles import verify_prebaked_receipt
+                previous = (self._root / entry["derived"]).resolve(strict=True)
+                bake_receipt = (self._root / entry["bake_receipt"]).resolve(strict=True)
+                cases, fingerprints = verify_prebaked_receipt(receipt, source, previous, current, bake_receipt, versions)
+                self._cases[current] = (cases, fingerprints, "prebaked")
+            else:
+                cases, fingerprints = _verify_receipt(receipt, source, current, versions)
+                self._cases[current] = (cases, fingerprints, "pre-attach")
+            logger.info("Verified rigid mass calibration for %s from %s", current, receipt)
 
     def apply(self, body):
         if not body.usd_path:
@@ -195,15 +212,21 @@ class RigidMassProfiles:
         profile = self._cases.get(derived)
         if profile is None:
             return
-        candidates, fingerprints = profile
+        candidates, fingerprints, mode = profile
         for path, (digest, stamp) in fingerprints.items():
-            if _stamp(path.stat()) != stamp:
+            # A prebaked live stage must not silently accept a same-size rewrite
+            # whose filesystem timestamp resolution hides the change.
+            if mode == "prebaked" or _stamp(path.stat()) != stamp:
                 current_digest, current_stamp = _digest(path)
                 if current_digest != digest:
                     raise ValueError(f"Rigid asset SHA256 changed after verification: {path}")
                 fingerprints[path] = (digest, current_stamp)
         prim = body.stage.GetPrimAtPath(body.usd_prim_path)
         mass = float(np.float32(body.mass))
+        if mode == "prebaked":
+            from .prebaked_mass_profiles import verify_prebaked_body
+            verify_prebaked_body(prim, derived, mass, candidates, _read_body_identity)
+            return
         scale, instanceable, authored = _body_identity(prim, derived, mass)
         matches = [corrections for dims, kg, native, original, corrections in candidates
                    if kg == mass and native == instanceable and original == authored

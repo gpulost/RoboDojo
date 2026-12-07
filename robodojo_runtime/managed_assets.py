@@ -62,7 +62,7 @@ def validate_managed_asset_profiles(assets_root: str | Path | None, task_config:
             f"Incomplete managed asset tree at {root}: expected provenance and asset config"
         )
     if "schema" in config:
-        if config["schema"] != "robodojo.asset-profiles.v1" or set(config) != {
+        if config["schema"] not in {"robodojo.asset-profiles.v1", "robodojo.asset-profiles.v2-prebaked"} or set(config) != {
             "schema",
             "rigid_mass_profiles",
         }:
@@ -90,10 +90,12 @@ def validate_managed_asset_profiles(assets_root: str | Path | None, task_config:
             f"Managed asset tree {root} requires task_config.rigid_mass_profiles "
             "to match asset-config.json. Supply its explicit source and receipt paths."
         )
+    prebaked = config.get("schema") == "robodojo.asset-profiles.v2-prebaked"
     for logical, pair in expected.items():
+        required = {"receipt", "source", "derived", "bake_receipt"} if prebaked else {"receipt", "source"}
         if (
             not isinstance(pair, dict)
-            or set(pair) != {"receipt", "source"}
+            or set(pair) != required
             or any(
                 not isinstance(path, str) or not Path(path).is_absolute() for path in pair.values()
             )
@@ -105,3 +107,13 @@ def validate_managed_asset_profiles(assets_root: str | Path | None, task_config:
             raise ValueError(
                 f"Managed mass receipt differs from provenance for {logical} in {root}"
             )
+        if prebaked:
+            bake_receipt = Path(pair["bake_receipt"])
+            row = provenance[logical]
+            if hashlib.sha256(bake_receipt.read_bytes()).hexdigest() != row.get("bake_receipt_sha256"):
+                raise ValueError(f"Managed bake receipt differs from provenance for {logical} in {root}")
+            bake = _read_asset_manifest(bake_receipt)
+            if (not bake or any(bake.get(field) != row.get(field) for field in
+                                ("source_sha256", "derived_sha256", "baked_sha256", "mass_receipt_sha256"))
+                    or not isinstance(row.get("baked_sha256"), str)):
+                raise ValueError(f"Managed bake receipt differs from provenance for {logical} in {root}")

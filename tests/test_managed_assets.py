@@ -63,3 +63,32 @@ def test_official_and_partial_trees(tmp_path):
     (tmp_path / "asset-config.json").write_text('{"schema":"robodojo.asset-profiles.v1"}')
     with pytest.raises(ValueError, match="Incomplete managed asset tree"):
         validate_managed_asset_profiles(tmp_path, {})
+
+
+def test_prebaked_manifest_binds_both_receipts_and_exact_config(tmp_path):
+    mass, bake = tmp_path / "mass.json", tmp_path / "bake.json"
+    mass.write_bytes(b"mass")
+    key = "Assets/Object/body/object.usdz"
+    profiles = {key: {"source": str(tmp_path / "source.usdz"), "derived": str(tmp_path / "derived.usdz"),
+                      "receipt": str(mass), "bake_receipt": str(bake)}}
+    mass_sha = hashlib.sha256(mass.read_bytes()).hexdigest()
+    bake_data = {"source_sha256": "2" * 64, "derived_sha256": "3" * 64,
+                 "baked_sha256": "1" * 64, "mass_receipt_sha256": mass_sha}
+    bake.write_text(json.dumps(bake_data))
+    data = {key: {**bake_data, "bake_receipt_sha256": hashlib.sha256(bake.read_bytes()).hexdigest(),
+                  "authorization": {"mass_receipt_sha256": mass_sha}}}
+    (tmp_path / "asset-config.json").write_text(json.dumps({"schema": "robodojo.asset-profiles.v2-prebaked",
+                                                            "rigid_mass_profiles": profiles}))
+    (tmp_path / "derived-provenance.json").write_text(json.dumps(data))
+    validate_managed_asset_profiles(tmp_path, {"task_name": "task", "rigid_mass_profiles": profiles})
+    with pytest.raises(ValueError, match="requires task_config.rigid_mass_profiles"):
+        validate_managed_asset_profiles(tmp_path, {"task_name": "task", "rigid_mass_profiles": {}})
+    data[key]["baked_sha256"] = "4" * 64
+    (tmp_path / "derived-provenance.json").write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="bake receipt differs"):
+        validate_managed_asset_profiles(tmp_path, {"task_name": "task", "rigid_mass_profiles": profiles})
+    data[key]["baked_sha256"] = bake_data["baked_sha256"]
+    (tmp_path / "derived-provenance.json").write_text(json.dumps(data))
+    bake.write_bytes(b"other")
+    with pytest.raises(ValueError, match="bake receipt differs"):
+        validate_managed_asset_profiles(tmp_path, {"task_name": "task", "rigid_mass_profiles": profiles})
