@@ -26,6 +26,11 @@ def require(value, message):
         raise RuntimeError(message)
 
 
+def fixture_prim_path(index, name):
+    # ArticulationObject requires an env_<integer> component in each prim path.
+    return f"/World/envs/env_{index}/laptop/{name}"
+
+
 def main(args):
     app = SimulationApp({"headless": True})
     try:
@@ -49,8 +54,8 @@ def main(args):
         world.scene.add_default_ground_plane()
         stage = world.stage
         actors = {}
-        for name, x in (("candidate", -4.), ("control", 0.), ("peer", 4.)):
-            path = "/World/" + name
+        for index, (name, x) in enumerate((("candidate", -4.), ("control", 0.), ("peer", 4.))):
+            path = fixture_prim_path(index, name)
             actors[name] = ArticulationObject(
                 prim_path=path, usd_path=str(args.asset), inst_config={}, env_origin=torch.zeros(3),
                 default_pos=(x, 0., 2.), default_ori=(1., 0., 0., 0.), scale=(1., 1., 1.))
