@@ -16,9 +16,16 @@ from utils.path import deep_resolve_paths
 
 
 class SharedLayoutBindings:
-    def __init__(self, scene, catalog):
+    def __init__(self, scene, catalog, *, pause_parked_articulation_gravity=False):
         self.scene = scene
         self.catalog = catalog
+        if type(pause_parked_articulation_gravity) is not bool:
+            raise ValueError("pause_parked_articulation_gravity must be boolean")
+        if pause_parked_articulation_gravity:
+            from robodojo_runtime.parked_articulation_gravity import ParkedArticulationGravity
+            self.parked_articulation_gravity = ParkedArticulationGravity()
+        else:
+            self.parked_articulation_gravity = None
         self.objects = [{} for _ in range(scene.num_envs)]
         self.fixtures = [{} for _ in range(scene.num_envs)]
         self.active = [set() for _ in range(scene.num_envs)]
@@ -129,8 +136,7 @@ class SharedLayoutBindings:
             get_physx_simulation_interface().flush_changes()
             self.reset_dynamic_bodies(lanes)
 
-    @staticmethod
-    def _park(kind, obj, index):
+    def _park(self, kind, obj, index):
         if kind == "Rigid":
             obj.park_for_reset()
             return
@@ -138,6 +144,8 @@ class SharedLayoutBindings:
         if kind in ("Garment", "Fluid"):
             obj.set_particle_simulation(False)
         elif kind == "Articulation":
+            if self.parked_articulation_gravity is not None:
+                self.parked_articulation_gravity.park(obj)
             obj.set_world_pose(position=far + obj.env_origin.detach().cpu().numpy())
         else:
             obj.set_local_pose(translation=far)
@@ -187,6 +195,18 @@ class SharedLayoutBindings:
             active_count = sum(body["active"] for body in bodies)
             states.append(dict(active_count=active_count, parked_count=len(bodies) - active_count, bodies=bodies))
         return states
+
+    def articulation_gravity_states(self):
+        if self.parked_articulation_gravity is None:
+            return []
+        result = []
+        for lane, pool in enumerate(self.objects):
+            for slot, (_, obj, _) in pool.items():
+                if slot[0] == "Articulation":
+                    active = slot in self.active[lane]
+                    result.append({"lane": lane, "root": obj.usd_prim_path, "active": active,
+                                   "links": self.parked_articulation_gravity.audit(obj, active=active)})
+        return result
 
     def verify_saved_poses(self, lanes):
         """Check placed native wrappers after USD and PhysX publish the reset."""
@@ -312,6 +332,8 @@ class SharedLayoutBindings:
             for slot in selected:
                 kind, category = slot[:2]
                 (_, name), obj, _ = pool[slot]
+                if kind == "Articulation" and slot not in active and self.parked_articulation_gravity is not None:
+                    self.parked_articulation_gravity.activate(obj)
                 record = config[kind][category][offsets[kind, category]]
                 offsets[kind, category] += 1
                 deep_resolve_paths(record)

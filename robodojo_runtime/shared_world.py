@@ -626,6 +626,9 @@ class SharedWorld(NativeEnv):
         reset_mode = config.get("shared_world_reset_mode", "candidate")
         if reset_mode not in ("candidate", "reset_dr_fast"):
             raise ValueError(f"Unknown shared_world_reset_mode {reset_mode!r}")
+        pause_gravity = config.get("shared_world_pause_parked_articulation_gravity", False)
+        if type(pause_gravity) is not bool or (pause_gravity and reset_mode != "reset_dr_fast"):
+            raise ValueError("Parked articulation gravity suspension requires direct reset and a boolean flag")
         if config.get("env_cfg_type", "arx_x5") != "arx_x5":
             raise ValueError("shared_world requires the arx_x5 environment configuration")
         if reset_mode == "reset_dr_fast" and enabled:
@@ -715,6 +718,8 @@ class SharedWorld(NativeEnv):
                 bindings = getattr(getattr(self.env, "scene_manager", None), "shared_layouts", None)
                 if bindings is not None:
                     info["dynamic_child_bodies"] = bindings.dynamic_child_states()
+                    if self.task_config.get("shared_world_pause_parked_articulation_gravity", False):
+                        info["articulation_gravity_states"] = bindings.articulation_gravity_states()
                     if os.environ.get("ROBODOJO_WORLD_TOPOLOGY_AUDIT") == "1":
                         from .topology_audit import lane_state
                         info["lane_state_audit"] = [lane_state(self, lane) for lane in range(self.env.num_envs)]
@@ -870,7 +875,9 @@ class SharedWorld(NativeEnv):
             representatives = self._catalog
             if direct:
                 from env.scene_manager.shared_layout import SharedLayoutBindings
-                scene.shared_layouts = SharedLayoutBindings(scene, self._catalog)
+                scene.shared_layouts = SharedLayoutBindings(
+                    scene, self._catalog, pause_parked_articulation_gravity=self.task_config.get(
+                        "shared_world_pause_parked_articulation_gravity", False))
             pickup = self.task_config.get("task_name") == "general_pickup"
             for lane in range(env.num_envs):
                 if direct:
