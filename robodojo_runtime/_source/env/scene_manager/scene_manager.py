@@ -273,6 +273,8 @@ class SceneManager:
         pool = getattr(self, "_native_benchmark_toaster_pool", None)
         if pool is not None and pool.phase == "spawned":
             pool.finish_initialization(self)
+        elif pool is not None and pool.phase == "ready":
+            pool.repark_inactive(self)
 
     def _set_env_seed(self, env_id: int):
         if self._seeds_per_env is None:

@@ -22,7 +22,11 @@ class Actor:
         self.initial_joint_positions=np.array([0.]);self.env_origin=SimpleNamespace(detach=lambda:SimpleNamespace(
             cpu=lambda:SimpleNamespace(numpy=lambda:np.zeros(3))))
         self.pos=np.asarray(row['default_pos'],dtype=float)
+        self.linear=np.array([1.,2.,3.]);self.angular=np.array([1.,2.,3.]);self.joint_velocity=np.array([1.])
     def set_world_pose(self,position):self.pos=np.asarray(position)
+    def set_linear_velocity(self,value):self.linear=np.asarray(value)
+    def set_angular_velocity(self,value):self.angular=np.asarray(value)
+    def set_joint_velocities(self,value):self.joint_velocity=np.asarray(value)
     def get_local_pose(self):return self.pos,np.array([1.,0.,0.,0.])
     def get_joint_positions(self):return np.array([0.])
     def get_joint_velocities(self):return np.array([0.])
@@ -91,6 +95,22 @@ def test_changed_identity_or_pool_scope_fails_closed(monkeypatch):
     with pytest.raises(ValueError):pool.bind_layout(scene,0)
     assert pool.active==0 and set(scene._articulation_objects[0])=={'toaster-0'}
     with pytest.raises(ValueError):pool.spawn_before_play(scene,0)
+
+
+def test_initial_and_subsequent_reset_explicitly_park_inactive_actor(monkeypatch):
+    scene,pool,_=fixture(monkeypatch);pool.spawn_before_play(scene,0)
+    inactive=pool.objects[1][2]
+    # Physics initialization need not retain the authored pre-play translation.
+    inactive.pos=np.array([0.,0.,1.])
+    pool.finish_initialization(scene)
+    assert inactive.pos[2] < -900
+    assert np.all(inactive.linear==0) and np.all(inactive.angular==0)
+    assert np.all(inactive.joint_velocity==0)
+    # A later simulation reset can also restore an inactive actor's pose.
+    inactive.pos=np.array([0.,0.,1.]);inactive.linear=np.array([1.,2.,3.])
+    pool.repark_inactive(scene)
+    assert inactive.pos[2] < -900 and np.all(inactive.linear==0)
+    assert set(scene._articulation_objects[0])=={'toaster-0'}
 
 
 def test_snapshot_rejects_an_inactive_actor_that_left_the_parked_area(monkeypatch):
