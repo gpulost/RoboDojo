@@ -200,9 +200,24 @@ scenes physically or visually equivalent. It requires render capture and one
 lane. Native `world_topology()` and each step info report the committed episode
 metadata; `layout_id` is the inventory index and `layout_file_id` is its numeric
 file suffix. The topology also reports the native step limit and physics tick.
-After a failed reset the scene is invalid and must be closed and recreated;
-the original error carries `robodojo_failure` with any attempted draw and is
-marked `state_invalid=True`. A failed draw does not advance the stream.
+By default a failed reset invalidates the scene and does not commit its draw.
+For a benchmark that needs the native stability retry policy, explicitly set
+`native_benchmark_stability_attempts=8`. Only the source's unchained
+`UnStableError` is retried, using the next independent draw and the same native
+scene reset. Each rejected attempt commits its draw; no other exception is
+retried. The successful native topology reports `native_reset_attempts`, with
+each attempted index, file ID, simulation seed, status, elapsed seconds and
+error. If the bound is exhausted or another error occurs, the scene is invalid
+and the original exception carries the attempt list in `robodojo_failure`.
+Fast reset naturally consumes its own stream and does not skip rejected native
+draws, so accepted episodes need not match after a rejection. The opt-in retry
+path reproduces the native retry mechanism, not the original global Python RNG
+sequence. It requires real-GPU validation for a particular task and asset.
+The separate opt-in `native_benchmark_fast_close=True` uses the shared World's
+non-waiting Replicator and app teardown after measurement. The native topology
+reports `native_teardown_policy`; a successful rollout alone does not prove
+cleanup, so callers must also verify process exit and GPU resource release.
+Neither option changes the default NativeEnv behavior.
 
 The public VectorEnv currently rejects `shared_world_camera_mode="per_camera"`:
 warm reset can leave pending pose synchronization that interferes with later

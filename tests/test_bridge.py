@@ -210,6 +210,7 @@ def test_native_benchmark_draws_match_real_direct_reset_and_metadata(native, mon
     assert topology["layout_inventory_size"] == 23 and topology["eval_seed"] == 4
     assert topology["physx_dynamics_override"] == 1
     assert topology["reset_mode"] == "native_task_reset" and topology["capture_mode"] == "render"
+    assert topology["native_teardown_policy"] == "native-default"
 
 
 def test_native_benchmark_failed_reset_is_not_retried_or_committed(native):
@@ -236,6 +237,130 @@ def test_native_benchmark_failed_reset_is_not_retried_or_committed(native):
                       lambda: native.step(np.zeros((1, 14)))):
         with pytest.raises(RuntimeError, match="invalid after a failed reset"):
             operation()
+
+
+def install_unstable_error(monkeypatch):
+    from types import ModuleType
+
+    class UnStableError(Exception):
+        pass
+
+    package = ModuleType("utils")
+    package.__path__ = []
+    module = ModuleType("utils.cluttered_generator")
+    module.UnStableError = UnStableError
+    monkeypatch.setitem(sys.modules, "utils", package)
+    monkeypatch.setitem(sys.modules, "utils.cluttered_generator", module)
+    return UnStableError
+
+
+def test_native_benchmark_retries_unstable_with_full_draw_ledger(native, monkeypatch):
+    from robodojo_runtime.shared_world import _layout_rngs
+
+    unstable = install_unstable_error(monkeypatch)
+    config = {"random": True, "native_benchmark_episode_stream": True,
+              "layout_rng_seed": 128, "native_benchmark_stability_attempts": 8}
+    _enable_native_benchmark(native, config)
+    reference = _layout_rngs(config, 1)[0]
+    draws = [(reference.randrange(23), reference.randrange(1_000_000_000)) for _ in range(4)]
+    calls = []
+
+    def setup_scene():
+        calls.append((native.env.env_seeds[0], list(native.env.end_flag), list(native.env.take_action_cnt)))
+        if len(calls) < 3:
+            native.env.end_flag[0] = True
+            native.env.take_action_cnt[0] = 20
+            raise unstable("settle failed")
+
+    native.env.setup_scene = setup_scene
+    native.reset()
+    top = native.world_topology()[0]
+    attempts = top["native_reset_attempts"]
+    assert [row["status"] for row in attempts] == ["rejected", "rejected", "accepted"]
+    assert [(row["layout_id"], row["sim_seed"]) for row in attempts] == draws[:3]
+    assert [row["layout_file_id"] for row in attempts] == [3 * row[0] + 7 for row in draws[:3]]
+    assert [row["error"] for row in attempts] == ["UnStableError: settle failed"] * 2 + [None]
+    assert all(row["elapsed_seconds"] >= 0 for row in attempts)
+    assert all(flags == [False] and count == [0] for _, flags, count in calls)
+    assert top["lane_episodes"][0]["layout_id"] == draws[2][0]
+    assert top["lane_episodes"][0]["sim_seed"] == draws[2][1]
+    assert top["lane_episodes"][0]["episode_index"] == 0
+    expected = _layout_rngs(config, 1)[0]
+    for _ in range(3):
+        expected.randrange(23)
+        expected.randrange(1_000_000_000)
+    assert native._native_benchmark_rng.getstate() == expected.getstate()
+    native.reset()
+    top = native.world_topology()[0]
+    assert len(top["native_reset_attempts"]) == 1
+    assert top["lane_episodes"][0]["episode_index"] == 1
+    assert (top["lane_episodes"][0]["layout_id"], top["lane_episodes"][0]["sim_seed"]) == draws[3]
+
+
+def test_native_benchmark_retry_exhaustion_preserves_original_failure(native, monkeypatch):
+    from robodojo_runtime.shared_world import _layout_rngs
+
+    unstable = install_unstable_error(monkeypatch)
+    config = {"random": True, "native_benchmark_episode_stream": True,
+              "layout_rng_seed": 10, "native_benchmark_stability_attempts": 8}
+    _enable_native_benchmark(native, config)
+    calls = []
+    def setup_scene():
+        calls.append(native.env.env_seeds[0])
+        raise unstable("settle failed")
+    native.env.setup_scene = setup_scene
+    with pytest.raises(unstable, match="settle failed") as exc:
+        native.reset()
+    attempts = exc.value.robodojo_failure["native_reset_attempts"]
+    assert len(calls) == len(attempts) == 8
+    assert all(row["status"] == "rejected" and row["error"] == "UnStableError: settle failed"
+               for row in attempts)
+    expected = _layout_rngs(config, 1)[0]
+    draws = [(expected.randrange(23), expected.randrange(1_000_000_000)) for _ in range(8)]
+    assert [(r["layout_id"], r["sim_seed"]) for r in attempts] == draws
+    assert native._native_benchmark_rng.getstate() == expected.getstate()
+    assert exc.value.robodojo_failure["state_invalid"] is True
+    assert native._native_benchmark_episode is None
+    with pytest.raises(RuntimeError, match="invalid after a failed reset"):
+        native.reset()
+
+
+@pytest.mark.parametrize("kind", ["other", "lookalike", "chained"])
+def test_native_benchmark_never_retries_other_exceptions(native, monkeypatch, kind):
+    unstable = install_unstable_error(monkeypatch)
+    config = {"random": True, "native_benchmark_episode_stream": True,
+              "layout_rng_seed": 10, "native_benchmark_stability_attempts": 8}
+    _enable_native_benchmark(native, config)
+    before = native._native_benchmark_rng.getstate()
+    calls = []
+    other_unstable = type("UnStableError", (Exception,), {})
+    def setup_scene():
+        calls.append(1)
+        if kind == "other":
+            raise ValueError("other failure")
+        if kind == "lookalike":
+            raise other_unstable("not source type")
+        try:
+            raise ValueError("underlying failure")
+        except ValueError as cause:
+            raise unstable("chained failure") from cause
+    native.env.setup_scene = setup_scene
+    with pytest.raises(Exception) as exc:
+        native.reset()
+    assert len(calls) == 1 and native._native_benchmark_rng.getstate() == before
+    attempts = exc.value.robodojo_failure["native_reset_attempts"]
+    assert len(attempts) == 1 and attempts[0]["status"] == "error"
+    assert exc.value.robodojo_failure["state_invalid"] is True
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 9, 1.0, None, "8"])
+def test_native_benchmark_invalid_attempt_limits_are_rejected(value):
+    config = {"random": True, "native_benchmark_episode_stream": True, "layout_rng_seed": 1,
+              "native_benchmark_stability_attempts": value}
+    with pytest.raises(ValueError, match="native_benchmark_stability_attempts"):
+        bridge._native_benchmark_stream(config, 1)
+    with pytest.raises(ValueError, match="requires native_benchmark_episode_stream"):
+        bridge._native_benchmark_stream({"native_benchmark_stability_attempts": 8}, 1)
 
 
 @pytest.mark.parametrize("changes, lanes", [
@@ -322,6 +447,46 @@ def test_close_order_even_if_capture_fails(native, monkeypatch):
         native.close(False)
     native.close()
     assert events == ["capture", "replicator", "app"]
+
+
+@pytest.mark.parametrize("fail_capture", [False, True])
+def test_native_benchmark_opt_in_fast_close_still_cleans_scene(native, monkeypatch, fail_capture):
+    events = []
+    native.task_config = {"native_benchmark_episode_stream": True, "native_benchmark_fast_close": True}
+    native._native_benchmark_rng = object()
+    native.env.sim = SimpleNamespace(close=lambda: events.append("scene"))
+    native.app = SimpleNamespace(close=lambda **kw: events.append(("app", kw)))
+    def capture():
+        events.append("capture")
+        if fail_capture:
+            raise RuntimeError("capture failed")
+    monkeypatch.setattr(native, "_close_capture_manager", capture)
+    monkeypatch.setattr(native, "_stop_replicator", lambda **kw: events.append(("replicator", kw)))
+    if fail_capture:
+        with pytest.raises(RuntimeError, match="capture failed"):
+            native.close(False)
+    else:
+        native.close(False)
+    native.close(False)
+    assert events == ["capture", ("replicator", {"wait": False}), "scene",
+                      ("app", {"wait_for_replicator": False})]
+
+
+def test_native_benchmark_topology_reports_fast_close(native):
+    config = {"random": True, "native_benchmark_episode_stream": True, "layout_rng_seed": 10,
+              "native_benchmark_fast_close": True}
+    _enable_native_benchmark(native, config)
+    native.reset()
+    assert native.world_topology()[0]["native_teardown_policy"] == "benchmark-fast-close-v1"
+
+
+@pytest.mark.parametrize("config", [
+    {"native_benchmark_fast_close": True},
+    {"native_benchmark_episode_stream": True, "native_benchmark_fast_close": "true"},
+])
+def test_native_benchmark_fast_close_requires_explicit_mode(config):
+    with pytest.raises(ValueError, match="native_benchmark_fast_close"):
+        bridge._native_benchmark_stream(config, 1)
 
 
 @pytest.mark.parametrize("eval_seed", [None, 0, 1, 2])

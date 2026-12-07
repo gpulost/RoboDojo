@@ -60,7 +60,12 @@ def _native_benchmark_stream(config, n_envs):
     enabled = config.get("native_benchmark_episode_stream", False)
     if type(enabled) is not bool:
         raise ValueError("native_benchmark_episode_stream must be a boolean")
+    fast_close = config.get("native_benchmark_fast_close", False)
+    if type(fast_close) is not bool or (fast_close and not enabled):
+        raise ValueError("native_benchmark_fast_close requires native_benchmark_episode_stream and a boolean")
     if not enabled:
+        if "native_benchmark_stability_attempts" in config:
+            raise ValueError("native_benchmark_stability_attempts requires native_benchmark_episode_stream")
         return None
     if config.get("shared_world", False) is not False or n_envs != 1:
         raise ValueError("native_benchmark_episode_stream requires one isolated lane")
@@ -70,10 +75,31 @@ def _native_benchmark_stream(config, n_envs):
         raise ValueError("native_benchmark_episode_stream requires render capture")
     if config.get("layout_rng_seed") is None:
         raise ValueError("native_benchmark_episode_stream requires layout_rng_seed")
+    _native_benchmark_attempt_limit(config)
     # Reuse the shared implementation to avoid drift in seed derivation.
     from robodojo_runtime.shared_world import _layout_rngs
 
     return _layout_rngs(config, 1)[0]
+
+
+def _native_benchmark_attempt_limit(config):
+    """Keep the experimental retry bound explicit and no larger than RLinf's eight."""
+    attempts = config.get("native_benchmark_stability_attempts", 1)
+    if type(attempts) is not int or not 1 <= attempts <= 8:
+        raise ValueError("native_benchmark_stability_attempts must be an integer between 1 and 8")
+    return attempts
+
+
+def _native_benchmark_unstable(error):
+    """Only the source's own unchained stability exception is retryable."""
+    if (type(error).__name__ != "UnStableError" or error.__cause__ is not None
+            or error.__context__ is not None):
+        return False
+    try:
+        from utils.cluttered_generator import UnStableError
+    except ImportError:
+        return False
+    return type(error) is UnStableError
 
 
 JOINT_KEYS = (
@@ -392,6 +418,7 @@ class NativeEnv:
         self._native_benchmark_usable = True
         self._native_benchmark_episode = None
         self._native_benchmark_episode_count = 0
+        self._native_benchmark_attempts = []
         eval_seed = _validate_eval_seed(task_config.get("eval_seed", 0))
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         if len(self.action_dims) != 4 or any(
@@ -520,7 +547,7 @@ class NativeEnv:
         self._last_obs = None
 
     def _reset_benchmark_episode(self):
-        """Match direct-reset draws while retaining the original task reset path."""
+        """Use an independent stream while retaining the native reset and settle check."""
         if not self._native_benchmark_usable:
             raise RuntimeError("Native benchmark scene is invalid after a failed reset; recreate it")
         env = self.env
@@ -528,27 +555,50 @@ class NativeEnv:
         pending.setstate(self._native_benchmark_rng.getstate())
         self._native_benchmark_usable = False
         self._native_benchmark_episode = None
-        attempted = {}
-        try:
-            index = pending.randrange(len(env.seed_manager.seed_info))
-            sim_seed = pending.randrange(1_000_000_000)
-            attempted.update(layout_id=int(index), sim_seed=int(sim_seed))
-            template = env.seed_manager.get_seed_scene_info(index)
-            file_id = env.seed_manager.get_layout_file_id(index)
-            attempted["layout_file_id"] = int(file_id)
-            env._episode_layout_ids = {0: file_id}
-            _reset_layouts(env, [template], [sim_seed])
-        except Exception as error:
-            record_failure(error, phase="native_benchmark_reset", category=failure_category(error),
-                           state_invalid=True, cleanup_status="required")
-            error.robodojo_failure.update(attempted)
-            raise
-        self._native_benchmark_rng.setstate(pending.getstate())
-        self._native_benchmark_episode = {
-            **attempted, "episode_index": self._native_benchmark_episode_count
-        }
-        self._native_benchmark_episode_count += 1
-        self._native_benchmark_usable = True
+        self._native_benchmark_attempts = []
+        limit = _native_benchmark_attempt_limit(self.task_config)
+        for attempt_index in range(limit):
+            start = time.monotonic()
+            attempted = {"layout_id": None, "sim_seed": None, "layout_file_id": None}
+            try:
+                index = pending.randrange(len(env.seed_manager.seed_info))
+                sim_seed = pending.randrange(1_000_000_000)
+                attempted.update(layout_id=int(index), sim_seed=int(sim_seed))
+                template = env.seed_manager.get_seed_scene_info(index)
+                file_id = env.seed_manager.get_layout_file_id(index)
+                attempted["layout_file_id"] = int(file_id)
+                env._episode_layout_ids = {0: file_id}
+                _reset_layouts(env, [template], [sim_seed])
+            except Exception as error:
+                retryable = limit > 1 and _native_benchmark_unstable(error)
+                status = "rejected" if retryable else "error"
+                self._native_benchmark_attempts.append({
+                    **attempted, "status": status, "elapsed_seconds": time.monotonic() - start,
+                    "error": f"{type(error).__name__}: {error}",
+                })
+                if retryable:
+                    # The benchmark owns this generator: every observed rejection
+                    # consumes its draw just as every accepted attempt does.
+                    self._native_benchmark_rng.setstate(pending.getstate())
+                    if attempt_index + 1 < limit:
+                        logger.warning("Native benchmark rejected unstable layout %s, sim seed %s (%s/%s)",
+                                       index, sim_seed, attempt_index + 1, limit)
+                        continue
+                record_failure(error, phase="native_benchmark_reset", category=failure_category(error),
+                               state_invalid=True, cleanup_status="required")
+                error.robodojo_failure.update(attempted, native_reset_attempts=deepcopy(self._native_benchmark_attempts))
+                raise
+            self._native_benchmark_attempts.append({
+                **attempted, "status": "accepted", "elapsed_seconds": time.monotonic() - start, "error": None,
+            })
+            self._native_benchmark_rng.setstate(pending.getstate())
+            self._native_benchmark_episode = {
+                **attempted, "episode_index": self._native_benchmark_episode_count
+            }
+            self._native_benchmark_episode_count += 1
+            self._native_benchmark_usable = True
+            return
+        raise AssertionError("Native benchmark reset exhausted without an outcome")
 
     def world_topology(self):
         """Report the isolated scene only when paired benchmarking is enabled."""
@@ -563,8 +613,12 @@ class NativeEnv:
             "pid": os.getpid(), "lanes": int(env.num_envs), "reset_mode": "native_task_reset",
             "capture_mode": "render", "task_name": self.task_config.get("task_name"),
             "native_step_limit": int(env.step_lim), "physics_tick": tick,
+            "native_teardown_policy": ("benchmark-fast-close-v1"
+                                       if self.task_config.get("native_benchmark_fast_close", False)
+                                       else "native-default"),
             "lane_action_counts": [int(n) for n in env.take_action_cnt],
             "lane_episodes": [deepcopy(self._native_benchmark_episode)],
+            "native_reset_attempts": deepcopy(getattr(self, "_native_benchmark_attempts", [])),
         }
         seed_manager = getattr(env, "seed_manager", None)
         if seed_manager is not None and hasattr(seed_manager, "eval_seed"):
@@ -676,6 +730,9 @@ class NativeEnv:
             raise RuntimeError("Isaac teardown must run on the main thread")
         self._closed = True
         shared = self.task_config.get("shared_world", False)
+        benchmark_fast_close = (getattr(self, "_native_benchmark_rng", None) is not None
+                                and self.task_config.get("native_benchmark_fast_close", False))
+        nonblocking = shared or benchmark_fast_close
         try:
             try:
                 self._close_capture_manager()
@@ -684,14 +741,14 @@ class NativeEnv:
                 raise
             finally:
                 if self.app is not None:
-                    if shared:
+                    if nonblocking:
                         self._stop_replicator(wait=False)
                     else:
                         self._stop_replicator()
         finally:
             if self.app is not None:
                 try:
-                    if shared:
+                    if nonblocking:
                         # Unsubscribe before the app closes its stage.
                         scene = getattr(self.env, "sim", None)
                         if scene is not None:
@@ -701,7 +758,7 @@ class NativeEnv:
                         if getattr(self, "_mdl_cache_aliases", None) is not None:
                             self._mdl_cache_aliases.close()
                     finally:
-                        if shared:
+                        if nonblocking:
                             self.app.close(wait_for_replicator=False)
                         else:
                             self.app.close()
