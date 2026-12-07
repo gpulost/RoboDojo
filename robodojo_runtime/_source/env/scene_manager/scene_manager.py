@@ -275,6 +275,8 @@ class SceneManager:
         pool = getattr(self, "_native_benchmark_toaster_pool", None)
         if pool is not None and pool.phase == "spawned":
             pool.finish_initialization(self)
+        elif pool is not None and pool.phase == "ready":
+            pool.repark_inactive(self)
         pool = getattr(self, "_native_benchmark_laptop_pool", None)
         if pool is not None and pool.phase == "spawned":
             pool.finish_initialization(self)

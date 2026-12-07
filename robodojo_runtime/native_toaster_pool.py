@@ -7,6 +7,7 @@ condition and requires GPU isolation and joint/readback validation.
 from copy import deepcopy
 
 import numpy as np
+import torch
 
 from robodojo_runtime.native_articulation_rebind import _identity
 from robodojo_runtime.native_toaster_catalog import ToasterCatalog, record
@@ -86,10 +87,29 @@ class NativeToasterPool:
         for model,(_,name,obj) in self.objects.items():
             if model==self.active:continue
             self.gravity.park(obj);self.ever_parked.add(model)
+            self._place_parked(model,obj)
             self._visibility(scene,obj,False)
             if collection.pop(name,None) is not obj:raise ValueError('Inactive toaster registry changed')
             scene.pending_initialization[:]=[x for x in scene.pending_initialization if x is not obj]
         self.phase='ready'
+
+    @staticmethod
+    def _place_parked(model,obj):
+        """Keep an inactive live articulation outside the working scene."""
+        far=np.array([0.,0.,-1000.-10.*model],dtype=np.float32)
+        obj.set_world_pose(position=far+obj.env_origin.detach().cpu().numpy())
+        obj.set_linear_velocity(torch.zeros(3,dtype=torch.float32))
+        obj.set_angular_velocity(torch.zeros(3,dtype=torch.float32))
+        obj.set_joint_velocities(torch.zeros_like(torch.as_tensor(obj.initial_joint_positions)))
+
+    def repark_inactive(self,scene):
+        """Reassert parking after the native simulation reset, without stepping."""
+        if self.phase!='ready':raise ValueError('Native toaster pool is not ready')
+        for model,(_,_,obj) in self.objects.items():
+            if model==self.active:continue
+            self.gravity.audit(obj,active=False)
+            self._place_parked(model,obj)
+            self._visibility(scene,obj,False)
 
     def bind_layout(self,scene,lane):
         if self.phase!='ready' or lane!=0:raise ValueError('Native toaster pool is not ready')
@@ -108,8 +128,7 @@ class NativeToasterPool:
         if target!=old:
             old_obj=self.objects[old][2]
             self.gravity.park(old_obj);self.ever_parked.add(old)
-            far=np.array([0.,0.,-1000.-10.*old],dtype=np.float32)
-            old_obj.set_world_pose(position=far+old_obj.env_origin.detach().cpu().numpy())
+            self._place_parked(old,old_obj)
             self._visibility(scene,old_obj,False)
             self.gravity.activate(obj)
             self._visibility(scene,obj,obj.visual_cfg.get('visible',True))
