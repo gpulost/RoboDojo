@@ -24,3 +24,13 @@ def test_fixture_paths_satisfy_articulation_env_id_contract():
     paths = [path_for(i, name) for i, name in enumerate(('candidate', 'control', 'peer'))]
     assert len(set(paths)) == 3
     assert [extract(SimpleNamespace(_prim_path=path)) for path in paths] == [0, 1, 2]
+
+
+def test_success_evidence_is_only_written_after_app_close():
+    tree = ast.parse((ROOT / 'tests/fixtures/gpu_parked_gravity_fixture.py').read_text())
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+    calls = [n for n in ast.walk(main) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+    close, = [n for n in calls if n.func.attr == 'close' and isinstance(n.func.value, ast.Name) and n.func.value.id == 'app']
+    output, = [n for n in calls if n.func.attr == 'write_text' and isinstance(n.func.value, ast.Attribute)
+               and n.func.value.attr == 'output']
+    assert output.lineno > close.lineno

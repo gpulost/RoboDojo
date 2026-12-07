@@ -158,10 +158,10 @@ def main(args):
                   "peer_state_unchanged_without_tick": True, "native_view_unchanged": True,
                   "drive_commands_restored": True, "parked_z": parked_z, "falling_control_z": control_z,
                   "active_collision_motion_samples": samples}
-        args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
         world.stop()
         World.clear_instance()
         app.close(wait_for_replicator=False, skip_cleanup=False)
+        args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     except Exception:
         traceback.print_exc()
         sys.stderr.flush()
