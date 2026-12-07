@@ -55,6 +55,27 @@ def _validate_eval_seed(value):
     return value
 
 
+def _native_benchmark_stream(config, n_envs):
+    """Validate and create the opt-in single-lane paired benchmark RNG."""
+    enabled = config.get("native_benchmark_episode_stream", False)
+    if type(enabled) is not bool:
+        raise ValueError("native_benchmark_episode_stream must be a boolean")
+    if not enabled:
+        return None
+    if config.get("shared_world", False) is not False or n_envs != 1:
+        raise ValueError("native_benchmark_episode_stream requires one isolated lane")
+    if config.get("random") is not True:
+        raise ValueError("native_benchmark_episode_stream requires random=True")
+    if config.get("shared_world_capture_mode", "render") != "render":
+        raise ValueError("native_benchmark_episode_stream requires render capture")
+    if config.get("layout_rng_seed") is None:
+        raise ValueError("native_benchmark_episode_stream requires layout_rng_seed")
+    # Reuse the shared implementation to avoid drift in seed derivation.
+    from robodojo_runtime.shared_world import _layout_rngs
+
+    return _layout_rngs(config, 1)[0]
+
+
 JOINT_KEYS = (
     "left_arm_joint_state",
     "right_arm_joint_state",
@@ -367,6 +388,10 @@ class NativeEnv:
         self.app = None
         self._mdl_cache_aliases = None
         self.task_config = task_config
+        self._native_benchmark_rng = _native_benchmark_stream(task_config, n_envs)
+        self._native_benchmark_usable = True
+        self._native_benchmark_episode = None
+        self._native_benchmark_episode_count = 0
         eval_seed = _validate_eval_seed(task_config.get("eval_seed", 0))
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         if len(self.action_dims) != 4 or any(
@@ -484,7 +509,9 @@ class NativeEnv:
 
     def reset(self, seed: int | None = None) -> None:
         """Reset using an official layout or a random template and fresh seed."""
-        if self.random:
+        if getattr(self, "_native_benchmark_rng", None) is not None:
+            self._reset_benchmark_episode()
+        elif self.random:
             _random_reset(self.env)
         else:
             _standard_reset(self.env, seed)
@@ -492,8 +519,68 @@ class NativeEnv:
         self._truncated = False
         self._last_obs = None
 
+    def _reset_benchmark_episode(self):
+        """Match direct-reset draws while retaining the original task reset path."""
+        if not self._native_benchmark_usable:
+            raise RuntimeError("Native benchmark scene is invalid after a failed reset; recreate it")
+        env = self.env
+        pending = random.Random()
+        pending.setstate(self._native_benchmark_rng.getstate())
+        self._native_benchmark_usable = False
+        self._native_benchmark_episode = None
+        attempted = {}
+        try:
+            index = pending.randrange(len(env.seed_manager.seed_info))
+            sim_seed = pending.randrange(1_000_000_000)
+            attempted.update(layout_id=int(index), sim_seed=int(sim_seed))
+            template = env.seed_manager.get_seed_scene_info(index)
+            file_id = env.seed_manager.get_layout_file_id(index)
+            attempted["layout_file_id"] = int(file_id)
+            env._episode_layout_ids = {0: file_id}
+            _reset_layouts(env, [template], [sim_seed])
+        except Exception as error:
+            record_failure(error, phase="native_benchmark_reset", category=failure_category(error),
+                           state_invalid=True, cleanup_status="required")
+            error.robodojo_failure.update(attempted)
+            raise
+        self._native_benchmark_rng.setstate(pending.getstate())
+        self._native_benchmark_episode = {
+            **attempted, "episode_index": self._native_benchmark_episode_count
+        }
+        self._native_benchmark_episode_count += 1
+        self._native_benchmark_usable = True
+
+    def world_topology(self):
+        """Report the isolated scene only when paired benchmarking is enabled."""
+        if getattr(self, "_native_benchmark_rng", None) is None:
+            raise RuntimeError("world_topology requires shared_world=True")
+        if not self._native_benchmark_usable:
+            raise RuntimeError("Native benchmark scene is invalid after a failed reset; recreate it")
+        env = self.env
+        sim = getattr(env, "sim", None)
+        tick = None if sim is None else int(sim.sim.current_time_step_index)
+        info = {
+            "pid": os.getpid(), "lanes": int(env.num_envs), "reset_mode": "native_task_reset",
+            "capture_mode": "render", "task_name": self.task_config.get("task_name"),
+            "native_step_limit": int(env.step_lim), "physics_tick": tick,
+            "lane_action_counts": [int(n) for n in env.take_action_cnt],
+            "lane_episodes": [deepcopy(self._native_benchmark_episode)],
+        }
+        seed_manager = getattr(env, "seed_manager", None)
+        if seed_manager is not None and hasattr(seed_manager, "eval_seed"):
+            info["eval_seed"] = seed_manager.eval_seed
+        if seed_manager is not None and hasattr(seed_manager, "seed_info"):
+            info["layout_inventory_size"] = len(seed_manager.seed_info)
+        physics = getattr(env, "physics_interface", None)
+        read_override = getattr(physics, "get_overwrite_gpu_setting", None)
+        if callable(read_override):
+            info["physx_dynamics_override"] = read_override()
+        return [info]
+
     def get_native_obs(self) -> dict:
         """Return unflattened vision (including calibration), state and language."""
+        if getattr(self, "_native_benchmark_rng", None) is not None and not self._native_benchmark_usable:
+            raise RuntimeError("Native benchmark scene is invalid after a failed reset; recreate it")
         obs = self.env.get_obs(env_idx=0)
         instruction = self.env.obs_manager.desc_manager.get_one_description()[0]
         if (
@@ -510,6 +597,8 @@ class NativeEnv:
 
     def get_obs(self) -> dict:
         """Return a training observation while retaining native camera metadata."""
+        if getattr(self, "_native_benchmark_rng", None) is not None and not self._native_benchmark_usable:
+            raise RuntimeError("Native benchmark scene is invalid after a failed reset; recreate it")
         if self._last_obs is not None and (self._terminated or self._truncated):
             return self._last_obs
         native = self.get_native_obs()
@@ -520,6 +609,8 @@ class NativeEnv:
         self, action: dict, action_type: str = "joint", *, eval_fair: bool = False
     ) -> None:
         """Apply a native target with the existing RPent control/count semantics."""
+        if getattr(self, "_native_benchmark_rng", None) is not None and not self._native_benchmark_usable:
+            raise RuntimeError("Native benchmark scene is invalid after a failed reset; recreate it")
         action = validate_action(action, action_type, self.action_dims)
         env = self.env
         if eval_fair and env.take_action_cnt[0] >= env.step_lim:
@@ -532,6 +623,8 @@ class NativeEnv:
 
     def step(self, actions: np.ndarray) -> tuple:
         """Execute a horizon and aggregate rewards; terminal slots remain latched."""
+        if getattr(self, "_native_benchmark_rng", None) is not None and not self._native_benchmark_usable:
+            raise RuntimeError("Native benchmark scene is invalid after a failed reset; recreate it")
         rewards = 0.0
         executed = 0
         for action in actions:
@@ -557,6 +650,7 @@ class NativeEnv:
             {
                 "success": self._terminated,
                 "executed_steps": executed,
+                **(getattr(self, "_native_benchmark_episode", None) or {}),
             },
         )
 
@@ -1124,11 +1218,13 @@ class VectorEnv:
         _validate_eval_seed(task_config.get("eval_seed", 0))
         if n_envs <= 0 or len(env_seeds) != n_envs:
             raise ValueError("n_envs must be positive with one seed per slot")
+        benchmark_enabled = _native_benchmark_stream(task_config, n_envs) is not None
         _check_asset_profiles(task_config)
         self.n_envs = n_envs
         self.env_seeds = list(env_seeds)
         self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
         self._closed = False
+        self._native_benchmark_enabled = benchmark_enabled
         self.envs = []
         self._shared = None
         shared_world = task_config.get("shared_world", False)
@@ -1256,7 +1352,9 @@ class VectorEnv:
     def world_topology(self) -> list[dict]:
         """Return the live process ID and lane count per shared world in slot order."""
         if self._shared is None:
-            raise RuntimeError("world_topology requires shared_world=True")
+            if not self._native_benchmark_enabled:
+                raise RuntimeError("world_topology requires shared_world=True")
+            return self._call(0, "world_topology")
         return self._shared.call("world_topology")
 
     def check_seeds(self, seeds: list[int]) -> list[bool]:

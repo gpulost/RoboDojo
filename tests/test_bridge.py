@@ -150,6 +150,122 @@ def test_reset_layout_and_random_template(native, monkeypatch):
     ]
 
 
+def _enable_native_benchmark(native, config):
+    native.task_config = config
+    native.random = True
+    native._native_benchmark_rng = bridge._native_benchmark_stream(config, 1)
+    native._native_benchmark_usable = True
+    native._native_benchmark_episode = None
+    native._native_benchmark_episode_count = 0
+    native.env.seed_manager = SimpleNamespace(
+        seed_info=list(range(23)), eval_seed=4,
+        get_seed_scene_info=lambda index: {"template": index},
+        get_layout_file_id=lambda index: 3 * index + 7,
+    )
+    native.env.sim = SimpleNamespace(sim=SimpleNamespace(current_time_step_index=500))
+    native.env.physics_interface = SimpleNamespace(get_overwrite_gpu_setting=lambda: 1)
+
+
+def test_native_benchmark_draws_match_real_direct_reset_and_metadata(native, monkeypatch):
+    from robodojo_runtime import shared_world
+
+    config = {"task_name": "general_pickup", "random": True,
+              "native_benchmark_episode_stream": True, "layout_rng_seed": 128,
+              "layout_rng_lane_offset": 9}
+    _enable_native_benchmark(native, config)
+    world = object.__new__(shared_world.SharedWorld)
+    world.env = SimpleNamespace(sim=object(), num_envs=1, seed_manager=native.env.seed_manager)
+    world._closed, world._usable = False, True
+    world._initialized, world._terminated, world._truncated, world._last_obs = (
+        [False], [False], [False], [None]
+    )
+    world._layout_rngs = shared_world._layout_rngs(config, 1)
+    world._catalog = SimpleNamespace(validate=lambda layout: None)
+    world.random = True
+    world.task_config = {"shared_world_reset_mode": "reset_dr_fast"}
+    applied = []
+    world._apply_reset = lambda lanes, layouts, seeds, states, *, layout_ids: applied.append(
+        (lanes, layouts, seeds, states, layout_ids)
+    )
+
+    for episode in range(5):
+        native.reset(999)  # reset argument is not the random simulation seed
+        world.reset([0], [999])
+        metadata = native.world_topology()[0]["lane_episodes"][0]
+        direct = world._episode_metadata[0]
+        assert {k: metadata[k] for k in ("layout_id", "sim_seed")} == direct
+        assert metadata["episode_index"] == episode
+        assert metadata["layout_file_id"] == 3 * direct["layout_id"] + 7
+        assert native.env._episode_layout_ids == {0: metadata["layout_file_id"]}
+        assert native.env.env_seeds == [direct["sim_seed"]]
+        assert applied[-1] == ([0], [{"template": direct["layout_id"]}],
+                               [direct["sim_seed"]], None, [direct["layout_id"]])
+        info = native.step(np.zeros((1, 14)))[-1]
+        assert all(info[k] == v for k, v in metadata.items())
+
+    topology = native.world_topology()[0]
+    assert (topology["pid"], topology["lanes"], topology["physics_tick"]) == (os.getpid(), 1, 500)
+    assert topology["lane_action_counts"] == [1]
+    assert topology["native_step_limit"] == 3
+    assert topology["layout_inventory_size"] == 23 and topology["eval_seed"] == 4
+    assert topology["physx_dynamics_override"] == 1
+    assert topology["reset_mode"] == "native_task_reset" and topology["capture_mode"] == "render"
+
+
+def test_native_benchmark_failed_reset_is_not_retried_or_committed(native):
+    config = {"random": True, "native_benchmark_episode_stream": True, "layout_rng_seed": 10}
+    _enable_native_benchmark(native, config)
+    before = native._native_benchmark_rng.getstate()
+
+    class UnStableError(Exception):
+        pass
+
+    def unstable():
+        raise UnStableError("unstable saved layout")
+
+    native.env.setup_scene = unstable
+    with pytest.raises(UnStableError) as exc:
+        native.reset()
+    assert native._native_benchmark_rng.getstate() == before
+    detail = exc.value.robodojo_failure
+    assert detail["state_invalid"] is True and detail["phase"] == "native_benchmark_reset"
+    assert native.env.env_seeds == [detail["sim_seed"]]
+    assert native.env._episode_layout_ids == {0: detail["layout_file_id"]}
+    assert native._native_benchmark_episode is None
+    for operation in (native.reset, native.get_obs, native.world_topology,
+                      lambda: native.step(np.zeros((1, 14)))):
+        with pytest.raises(RuntimeError, match="invalid after a failed reset"):
+            operation()
+
+
+@pytest.mark.parametrize("changes, lanes", [
+    ({"native_benchmark_episode_stream": "yes"}, 1),
+    ({"random": False}, 1), ({"shared_world": True}, 1), ({}, 2),
+    ({"layout_rng_seed": None}, 1), ({"layout_rng_seed": -1}, 1),
+    ({"layout_rng_lane_offset": True}, 1), ({"shared_world_capture_mode": "zero_delay"}, 1),
+])
+def test_native_benchmark_rejects_invalid_config(changes, lanes):
+    config = {"random": True, "native_benchmark_episode_stream": True, "layout_rng_seed": 1}
+    with pytest.raises(ValueError):
+        bridge._native_benchmark_stream({**config, **changes}, lanes)
+    assert bridge._native_benchmark_stream({}, 1) is None
+
+
+def test_vector_topology_native_is_opt_in(native, monkeypatch):
+    monkeypatch.setattr(bridge, "_check_asset_profiles", lambda config: None)
+    monkeypatch.setattr(bridge, "NativeEnv", lambda config: native)
+    config = {"random": True, "native_benchmark_episode_stream": True,
+              "layout_rng_seed": 10, "task_name": "general_pickup"}
+    _enable_native_benchmark(native, config)
+    vector = bridge.VectorEnv(config, 1, [0])
+    assert vector.world_topology()[0]["lane_episodes"] == [None]
+    vector.reset()
+    assert vector.world_topology()[0]["lane_episodes"][0]["episode_index"] == 0
+    default = bridge.VectorEnv({"task_name": "general_pickup"}, 1, [0])
+    with pytest.raises(RuntimeError, match="shared_world=True"):
+        default.world_topology()
+
+
 def test_observations_preserve_calibration(native):
     obs = native.get_obs()
     assert obs["full_image"].shape == (2, 3, 3)

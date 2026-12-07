@@ -190,6 +190,20 @@ revision and full source SHA alongside these settings for replay. Accepting a
 configuration is not evidence that all layouts, tasks, or robot types in an
 additional dataset seed have passed GPU validation.
 
+For paired single-lane measurements against `reset_dr_fast`, the isolated
+native scene can opt in to `native_benchmark_episode_stream=True` with
+`random=True`, `shared_world=False`, and a nonnegative `layout_rng_seed`.
+The same lane offset and layout inventory yield the same layout index and
+simulation seed stream as direct fast reset. This mode still calls the task's
+native reset, scene settling, and stability checks; it does not make the two
+scenes physically or visually equivalent. It requires render capture and one
+lane. Native `world_topology()` and each step info report the committed episode
+metadata; `layout_id` is the inventory index and `layout_file_id` is its numeric
+file suffix. The topology also reports the native step limit and physics tick.
+After a failed reset the scene is invalid and must be closed and recreated;
+the original error carries `robodojo_failure` with any attempted draw and is
+marked `state_invalid=True`. A failed draw does not advance the stream.
+
 The public VectorEnv currently rejects `shared_world_camera_mode="per_camera"`:
 warm reset can leave pending pose synchronization that interferes with later
 physics updates. The experimental implementation allocates a separate render
