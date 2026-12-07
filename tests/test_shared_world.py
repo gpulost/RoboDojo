@@ -86,6 +86,24 @@ def test_pickup_reports_native_step_limit():
     assert info["candidate_state_only"] is True
 
 
+@pytest.mark.parametrize("mode", [None, "render", "zero_delay"])
+def test_topology_reports_capture_mode(mode):
+    world = object.__new__(shared_world.SharedWorld)
+    world.task_config = {"task_name": "general_pickup"}
+    world.env = SimpleNamespace(num_envs=1, step_lim=200)
+    if mode is not None:
+        world.task_config["shared_world_capture_mode"] = mode
+    if mode == "zero_delay":
+        world._zero_delay_settings = {"hydra_wait_idle": True, "hydra_render_complete_order": 1000}
+    topology, = world.world_topology()
+    assert topology["capture_mode"] == (mode or "render")
+    if mode == "zero_delay":
+        assert topology["hydra_wait_idle"] is True
+        assert topology["hydra_render_complete_order"] == 1000
+    else:
+        assert "hydra_wait_idle" not in topology
+
+
 def test_native_instance_is_explicit_and_pickup_only():
     pickup = {"task_name": "general_pickup"}
     assert shared_world._pooled_geometry(pickup) == "reference"

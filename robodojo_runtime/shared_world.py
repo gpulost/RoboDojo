@@ -675,6 +675,7 @@ class SharedWorld(NativeEnv):
                 "capture_extra_reads": _step_extra_captures(self.task_config),
                 "prestart_candidate": self.task_config.get("shared_world_prestart_candidate", False),
                 "candidate_state_only": self.task_config.get("shared_world_candidate_state_only", False),
+                "capture_mode": self.task_config.get("shared_world_capture_mode", "render"),
                 "pooled_geometry": _pooled_geometry(self.task_config),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if self.task_config.get("shared_world_keep_articulations_awake", False) and getattr(self.env, "sim", None):
