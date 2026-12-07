@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import traceback
 
@@ -38,6 +39,11 @@ def diagnostic(event, **data):
 
 
 def main(args):
+    require(re.fullmatch(r"[a-f0-9]{40}", args.runtime_commit) and
+            all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (args.fixture_sha256, args.runtime_archive_sha256)),
+            "Invalid sealed runtime identity")
+    require(hashlib.sha256(Path(__file__).read_bytes()).hexdigest() == args.fixture_sha256,
+            "Fixture source differs from the sealed archive")
     app = SimulationApp({"headless": True})
     try:
         import torch
@@ -230,6 +236,8 @@ def main(args):
         require(all(-0.1 < samples[-1][key] < 0.5 for key in ("candidate_z", "control_z", "peer_z")),
                 "Active actors did not remain on the collision ground")
         result = {"status": "passed", "gpu_dynamics_override": 1, "asset_sha256": args.asset_sha256,
+                  "runtime_commit": args.runtime_commit, "runtime_archive_sha256": args.runtime_archive_sha256,
+                  "fixture_sha256": args.fixture_sha256,
                   "original_gravity": [False, True], "parked_gravity": [True, True],
                   "restored_gravity": [False, True], "no_physics_tick_on_park_or_activate": True,
                   "peer_state_unchanged_without_tick": True, "native_view_unchanged": True,
@@ -237,10 +245,14 @@ def main(args):
                   "active_collision_motion_samples": samples, "contact_events": contact_events,
                   "contact_errors": contact_errors, "park_contact_count": len(park_contacts),
                   "ground_contact_actors": ground_contact_actors, "aa_control_included": True}
+        # This Isaac build exits the process inside app.close(), so the pending
+        # record must be written first. The outer harness verifies the close
+        # marker, process status, logs and GPU reaping before accepting it.
+        args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+        diagnostic("physics_assertions_passed")
         world.stop()
         World.clear_instance()
         app.close(wait_for_replicator=False, skip_cleanup=False)
-        args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     except Exception:
         traceback.print_exc()
         sys.stderr.flush()
@@ -254,5 +266,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--asset", type=Path, required=True)
     parser.add_argument("--asset-sha256", required=True)
+    parser.add_argument("--fixture-sha256", required=True)
+    parser.add_argument("--runtime-commit", required=True)
+    parser.add_argument("--runtime-archive-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     main(parser.parse_args())

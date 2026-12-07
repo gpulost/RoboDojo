@@ -26,11 +26,18 @@ def test_fixture_paths_satisfy_articulation_env_id_contract():
     assert [extract(SimpleNamespace(_prim_path=path)) for path in paths] == [0, 1, 2]
 
 
-def test_success_evidence_is_only_written_after_app_close():
+def test_pending_evidence_precedes_the_shutdown_call():
     tree = ast.parse((ROOT / 'tests/fixtures/gpu_parked_gravity_fixture.py').read_text())
     main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
-    calls = [n for n in ast.walk(main) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
-    close, = [n for n in calls if n.func.attr == 'close' and isinstance(n.func.value, ast.Name) and n.func.value.id == 'app']
-    output, = [n for n in calls if n.func.attr == 'write_text' and isinstance(n.func.value, ast.Attribute)
+    calls = [n for n in ast.walk(main) if isinstance(n, ast.Call)]
+    close, = [n for n in calls if isinstance(n.func, ast.Attribute) and n.func.attr == 'close'
+              and isinstance(n.func.value, ast.Name) and n.func.value.id == 'app']
+    output, = [n for n in calls if isinstance(n.func, ast.Attribute) and n.func.attr == 'write_text' and isinstance(n.func.value, ast.Attribute)
                and n.func.value.attr == 'output']
-    assert output.lineno > close.lineno
+    assert output.lineno < close.lineno
+    assert any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'diagnostic'
+               and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == 'physics_assertions_passed'
+               and output.lineno < n.lineno < close.lineno for n in calls)
+    assert any(isinstance(n.func, ast.Attribute) and n.func.attr == '_exit' and isinstance(n.func.value, ast.Name)
+               and n.func.value.id == 'os' and len(n.args) == 1 and isinstance(n.args[0], ast.Constant)
+               and n.args[0].value == 1 for n in calls)
