@@ -525,9 +525,10 @@ def _publish_reset_transforms(env, lanes):
         # the renderer read the articulated poses from USD.
         sim.physics_sim_view.update_articulations_kinematic()
         env.physics_interface.update_transformations(False, True)
-        # The articulation update leaves a restored bottle's USD xform at
-        # the parking location. Publish the active rigid bodies for this reset.
+        # The articulation update leaves restored rigid and articulation USD
+        # xforms at their previous/parking locations when no physics tick runs.
         _publish_selected_rigid_to_usd(env, lanes)
+        _publish_selected_articulations_to_usd(env, lanes)
         bindings = getattr(getattr(env, "scene_manager", None), "shared_layouts", None)
         if bindings is not None:
             bindings.publish_garment_frames(lanes)
@@ -560,6 +561,60 @@ def _publish_selected_rigid_to_usd(env, lanes):
             body.set_world_pose(position=position[0], orientation=orientation[0])
             body.set_linear_velocity(linear)
             body.set_angular_velocity(angular)
+
+
+def _publish_selected_articulations_to_usd(env, lanes):
+    """Publish active articulation root and link FK poses to USD without ticking physics."""
+    scene = getattr(env, "scene_manager", None)
+    art_by_lane = getattr(scene, "_articulation_objects", None)
+    if not art_by_lane:
+        return
+    active = [
+        obj
+        for lane in lanes
+        if lane < len(art_by_lane)
+        for obj in art_by_lane[lane].values()
+    ]
+    if not active:
+        return
+
+    from isaacsim.core.prims import XFormPrim
+    from omni.physx import get_physx_simulation_interface
+    from robodojo_runtime.articulation_drives import read_drives, restore_drives
+
+    restored = []
+    for obj in active:
+        view = obj._articulation_view
+        physics_view = view._physics_view
+        root_pos, root_ori = view.get_world_poses()
+        root_pos, root_ori = root_pos.clone(), root_ori.clone()
+        lin_vel = obj.get_linear_velocity().clone()
+        ang_vel = obj.get_angular_velocity().clone()
+        joint_pos = obj.get_joint_positions().clone()
+        joint_vel = obj.get_joint_velocities().clone()
+        drives = read_drives(physics_view)
+        link_paths = list(physics_view.link_paths[0])
+        link_transforms = _as_numpy(physics_view.get_link_transforms())[0]
+
+        if getattr(obj, "usd_prim_path", None) not in link_paths:
+            XFormPrim.set_world_poses(view, positions=root_pos, orientations=root_ori, usd=True)
+        for link_path, tf in sorted(
+            zip(link_paths, link_transforms, strict=True),
+            key=lambda item: item[0].count("/"),
+        ):
+            pos = tf[:3].astype(np.float32).reshape(1, 3)
+            wxyz = tf[[6, 3, 4, 5]].astype(np.float32).reshape(1, 4)
+            XFormPrim(prim_paths_expr=link_path).set_world_poses(positions=pos, orientations=wxyz, usd=True)
+        restored.append((obj, view, physics_view, root_pos, root_ori, lin_vel, ang_vel, joint_pos, joint_vel, drives))
+
+    get_physx_simulation_interface().flush_changes()
+    for obj, view, physics_view, root_pos, root_ori, lin_vel, ang_vel, joint_pos, joint_vel, drives in restored:
+        view.set_world_poses(positions=root_pos, orientations=root_ori)
+        obj.set_linear_velocity(lin_vel)
+        obj.set_angular_velocity(ang_vel)
+        obj.set_joint_positions(joint_pos)
+        obj.set_joint_velocities(joint_vel)
+        restore_drives(physics_view, drives)
 
 
 class _CameraFrameBarrier:

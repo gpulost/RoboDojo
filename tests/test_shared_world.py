@@ -1131,3 +1131,100 @@ def test_prestart_and_warm_camera_pending_coexist(cold_world, monkeypatch):
     assert requests == [None, created[0]] and len(created) == 2
     assert world._warm_reset_pending == {1}
     assert world._prestarted_candidate is created[1]
+
+
+def test_publish_selected_articulations_to_usd_writes_parent_first_and_restores_physx(monkeypatch):
+    import sys
+    from types import ModuleType
+    import torch
+
+    events = []
+
+    class FakeXFormPrim:
+        def __init__(self, prim_paths_expr=None):
+            self.path = prim_paths_expr
+
+        def set_world_poses(self, positions=None, orientations=None, usd=False):
+            events.append(('usd_pose', getattr(self, 'path', 'view_root'), usd,
+                           np.asarray(positions).tolist(), np.asarray(orientations).tolist()))
+
+    prims_mod = ModuleType('isaacsim.core.prims')
+    prims_mod.XFormPrim = FakeXFormPrim
+    physx_mod = ModuleType('omni.physx')
+    physx_mod.get_physx_simulation_interface = lambda: SimpleNamespace(
+        flush_changes=lambda: events.append(('flush',))
+    )
+    for name, mod in [
+        ('isaacsim', ModuleType('isaacsim')),
+        ('isaacsim.core', ModuleType('isaacsim.core')),
+        ('isaacsim.core.prims', prims_mod),
+        ('omni', ModuleType('omni')),
+        ('omni.physx', physx_mod),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    class FakePhysicsView:
+        link_paths = [['/World/env_0/art/base/child', '/World/env_0/art/base']]
+
+        def get_link_transforms(self):
+            # xyzw order: [x, y, z, qx, qy, qz, qw]
+            return np.array([[
+                [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0],
+                [0.1, 0.2, 0.3, 0.0, 0.0, 0.5, 0.8660254],
+            ]], dtype=np.float32)
+
+        def get_dof_position_targets(self):
+            return torch.tensor([[0.1]])
+
+        def get_dof_velocity_targets(self):
+            return torch.tensor([[0.2]])
+
+        def get_dof_actuation_forces(self):
+            return torch.tensor([[0.3]])
+
+        def set_dof_position_targets(self, v, idx):
+            events.append(('drive_pos', v.tolist()))
+
+        def set_dof_velocity_targets(self, v, idx):
+            events.append(('drive_vel', v.tolist()))
+
+        def set_dof_actuation_forces(self, v, idx):
+            events.append(('drive_force', v.tolist()))
+
+    class FakeArtView:
+        _physics_view = FakePhysicsView()
+        count = 1
+        _device = 'cpu'
+
+        def get_world_poses(self):
+            return torch.tensor([[0.1, 0.2, 0.3]]), torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+
+        def set_world_poses(self, positions=None, orientations=None):
+            events.append(('physx_root', positions.tolist(), orientations.tolist()))
+
+    art = SimpleNamespace(
+        usd_prim_path='/World/env_0/art',
+        _articulation_view=FakeArtView(),
+        get_linear_velocity=lambda: torch.tensor([0.0, 0.0, 0.0]),
+        get_angular_velocity=lambda: torch.tensor([0.0, 0.0, 0.0]),
+        get_joint_positions=lambda: torch.tensor([0.5]),
+        get_joint_velocities=lambda: torch.tensor([0.0]),
+        set_linear_velocity=lambda v: events.append(('lin_vel', v.tolist())),
+        set_angular_velocity=lambda v: events.append(('ang_vel', v.tolist())),
+        set_joint_positions=lambda v: events.append(('joint_pos', v.tolist())),
+        set_joint_velocities=lambda v: events.append(('joint_vel', v.tolist())),
+    )
+    env = SimpleNamespace(scene_manager=SimpleNamespace(_articulation_objects=[{'a': art}, {}]))
+    shared_world._publish_selected_articulations_to_usd(env, [0])
+
+    usd_paths = [e[1] for e in events if e[0] == 'usd_pose']
+    assert usd_paths == ['view_root', '/World/env_0/art/base', '/World/env_0/art/base/child']
+    assert all(e[2] is True for e in events if e[0] == 'usd_pose')
+    # Verify xyzw -> wxyz conversion on base link
+    base_event = [e for e in events if e[0] == 'usd_pose' and e[1] == '/World/env_0/art/base'][0]
+    np.testing.assert_allclose(base_event[4], [[0.8660254, 0.0, 0.0, 0.5]], atol=1e-5)
+    flush_idx = events.index(('flush',))
+    assert all(i < flush_idx for i, e in enumerate(events) if e[0] == 'usd_pose')
+    assert [e[0] for e in events[flush_idx + 1:]] == [
+        'physx_root', 'lin_vel', 'ang_vel', 'joint_pos', 'joint_vel', 'drive_pos', 'drive_vel', 'drive_force'
+    ]
