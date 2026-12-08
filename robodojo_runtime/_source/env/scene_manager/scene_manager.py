@@ -259,11 +259,8 @@ class SceneManager:
         Initialize objects created in the initialize() method here.
         For CUDA devices, initialize rigid and articulation objects here.
         """
-        reuse_articulations = any(getattr(self, name, False) for name in (
-            "_native_benchmark_articulation_rebind", "_native_benchmark_button_rebind",
-            "_native_benchmark_swap_button_rebind", "_native_benchmark_laptop_rebind",
-            "_native_benchmark_toaster_rebind", "_native_benchmark_toaster_pool",
-            "_native_benchmark_laptop_pool"))
+        from robodojo_runtime.native_initial_joint_state import reuses_articulations
+        reuse_articulations = reuses_articulations(self)
         for env_id in range(self.num_envs):
             # Initialize rigid and articulation objects
             for obj_dict in [
@@ -309,8 +306,18 @@ class SceneManager:
             self._set_env_seed(env_id)
             self.reload_env_scene(env_id)
 
+        # reload_scene() calls post_init() before this loop, so a retained
+        # articulation may already have its original reset state. Preserve it
+        # even if the same wrapper is still in the pending list.
+        from robodojo_runtime.native_initial_joint_state import (
+            initialize_preserving_initial_joints, reuses_articulations,
+        )
+        reuse_articulations = reuses_articulations(self)
         for obj in self.pending_initialization:
-            obj.initialize()
+            if reuse_articulations and isinstance(obj, ArticulationObject):
+                initialize_preserving_initial_joints(obj)
+            else:
+                obj.initialize()
         self.pending_initialization.clear()
 
         self.sim.sim_step()
