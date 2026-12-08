@@ -197,13 +197,16 @@ class GeometryObject(SingleGeometryPrim):
         write_saved_orientation(self.prim, self.default_ori)
         self.set_local_scale(np.array(self.scale))
 
-    def relocate_offscreen(self):
+    def relocate_offscreen(self, *, rng=None):
+        # Callers that must not consume the global layout RNG can supply a
+        # private generator. Existing callers keep their previous behavior.
+        rng = random if rng is None else rng
         _FAR_CENTER = (100000.0, 100000.0, 100000)
         _FAR_JITTER = 1000.0
         far_pos = (
-            _FAR_CENTER[0] + random.uniform(-_FAR_JITTER, _FAR_JITTER),
-            _FAR_CENTER[1] + random.uniform(-_FAR_JITTER, _FAR_JITTER),
-            _FAR_CENTER[2] + random.uniform(-_FAR_JITTER, _FAR_JITTER),
+            _FAR_CENTER[0] + rng.uniform(-_FAR_JITTER, _FAR_JITTER),
+            _FAR_CENTER[1] + rng.uniform(-_FAR_JITTER, _FAR_JITTER),
+            _FAR_CENTER[2] + rng.uniform(-_FAR_JITTER, _FAR_JITTER),
         )
         self.set_local_pose(translation=far_pos, orientation=self.default_ori)
         self.set_local_scale(np.array(self.scale))

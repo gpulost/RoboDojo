@@ -753,10 +753,14 @@ class NativeEnv:
             if self.app is not None:
                 try:
                     if nonblocking:
-                        # Unsubscribe before the app closes its stage.
-                        scene = getattr(self.env, "sim", None)
-                        if scene is not None:
-                            scene.close()
+                        try:
+                            if benchmark_fast_close and self.task_config.get("headless", True):
+                                self._close_headless_stage_window()
+                        finally:
+                            # Unsubscribe even when stage-window shutdown fails.
+                            scene = getattr(self.env, "sim", None)
+                            if scene is not None:
+                                scene.close()
                 finally:
                     try:
                         if getattr(self, "_mdl_cache_aliases", None) is not None:
@@ -770,6 +774,18 @@ class NativeEnv:
                 import gc
 
                 gc.collect()
+
+    @staticmethod
+    def _close_headless_stage_window() -> None:
+        """Unsubscribe the display-only stage window before headless Kit closes."""
+        import omni.kit.app
+
+        manager = omni.kit.app.get_app().get_extension_manager()
+        name = "omni.kit.window.stage"
+        if manager.is_extension_enabled(name):
+            manager.set_extension_enabled_immediate(name, False)
+            if manager.is_extension_enabled(name):
+                raise RuntimeError("Could not close the headless Kit stage window")
 
     def _close_capture_manager(self) -> None:
         manager = getattr(self.env, "capture_manager", None)
