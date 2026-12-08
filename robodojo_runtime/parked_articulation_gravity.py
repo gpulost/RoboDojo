@@ -8,6 +8,16 @@ from pxr import Usd, UsdPhysics
 import torch
 
 
+def _rigid_links(root):
+    """Inspect nested instances too; PhysX gravity writes to proxies are unsafe."""
+    for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+        if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            continue
+        if prim.IsInstanceProxy():
+            raise RuntimeError(f"Invalid articulation gravity state: instance proxy {prim.GetPath()}")
+        yield prim
+
+
 def prepare_gravity_schema_before_play(scene, lane):
     """Establish the schema's false fallback on otherwise unconfigured rigid links.
 
@@ -22,15 +32,13 @@ def prepare_gravity_schema_before_play(scene, lane):
         if not root or not root.IsValid():
             raise RuntimeError('Missing articulation root for gravity schema preparation')
         links=0
-        for prim in Usd.PrimRange(root):
-            if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
-                continue
+        for prim in _rigid_links(root):
             links+=1
             attr=prim.GetAttribute('physxRigidBody:disableGravity')
             value=attr.Get() if attr else None
             if attr and type(value) is bool and not attr.GetNumTimeSamples():
                 continue
-            if ((attr and attr.GetNumTimeSamples()) or prim.IsInstanceProxy()
+            if ((attr and attr.GetNumTimeSamples())
                     or prim.HasAPI(PhysxSchema.PhysxRigidBodyAPI)):
                 raise RuntimeError(f'Invalid articulation gravity state: {prim.GetPath()}')
             missing.append(prim)
@@ -60,9 +68,7 @@ class ParkedArticulationGravity:
         if not root or not root.IsValid():
             raise RuntimeError("Invalid articulation root for gravity suspension")
         records = []
-        for prim in Usd.PrimRange(root):
-            if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
-                continue
+        for prim in _rigid_links(root):
             attr = prim.GetAttribute("physxRigidBody:disableGravity")
             value = attr.Get() if attr else None
             if type(value) is not bool or attr.GetNumTimeSamples():

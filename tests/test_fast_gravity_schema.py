@@ -32,7 +32,7 @@ def setup(monkeypatch,prims):
             prim.api=True;prim.attr=Attr(False)
             return NS(GetDisableGravityAttr=lambda:prim.attr)
     monkeypatch.setattr(pxr,'PhysxSchema',NS(PhysxRigidBodyAPI=API),raising=False)
-    monkeypatch.setattr(gravity,'Usd',NS(PrimRange=lambda root:prims))
+    monkeypatch.setattr(gravity,'Usd',NS(PrimRange=lambda root, predicate:prims, TraverseInstanceProxies=lambda:None))
     scene=NS(stage=NS(GetPrimAtPath=lambda path:root),
              _articulation_objects=[{'actor':NS(usd_prim_path='/actor')}])
     return scene
