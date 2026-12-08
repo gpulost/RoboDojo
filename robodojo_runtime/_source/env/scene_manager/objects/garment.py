@@ -13,7 +13,13 @@ from pxr import PhysxSchema, Usd, UsdGeom, UsdShade, Vt
 import torch
 
 from robodojo_runtime.cloth_state import verify_particle_placement
-from robodojo_runtime.settled_cloth import file_sha256, to_lane_state, to_mesh_state, validate_lane_pose
+from robodojo_runtime.settled_cloth import (
+    compute_smooth_normals,
+    file_sha256,
+    to_lane_state,
+    to_mesh_state,
+    validate_lane_pose,
+)
 
 from robodojo_runtime.mdl_material import bind_verified_material, referenced_material_prim
 
@@ -308,6 +314,35 @@ class GarmentObject(SingleClothPrim):
         extent = UsdGeom.Mesh.ComputeExtent(vec_points)
         if extent is not None:
             mesh.CreateExtentAttr().Set(extent)
+        self._sync_mesh_normals(mesh, points)
+
+    def _sync_mesh_normals(self, mesh, points):
+        """Recompute authored USD mesh normals so Hydra frame-0 shading matches settled points."""
+        normals_attr = mesh.GetNormalsAttr()
+        has_normals = bool(normals_attr and normals_attr.Get() is not None)
+        primvar = UsdGeom.PrimvarsAPI(mesh).GetPrimvar("normals")
+        has_primvar = bool(primvar and primvar.HasAuthoredValue())
+        if not has_normals and not has_primvar:
+            return
+        face_counts = mesh.GetFaceVertexCountsAttr().Get()
+        face_indices = mesh.GetFaceVertexIndicesAttr().Get()
+        if face_counts is None or face_indices is None or len(face_counts) == 0 or len(face_indices) == 0:
+            return
+        orientation = str(mesh.GetOrientationAttr().Get() or UsdGeom.Tokens.rightHanded)
+        if has_normals:
+            interp = str(mesh.GetNormalsInterpolation() or UsdGeom.Tokens.vertex)
+            normals = compute_smooth_normals(
+                points, face_counts, face_indices, interpolation=interp, orientation=orientation
+            )
+            normals_attr.Set(Vt.Vec3fArray.FromNumpy(normals))
+        if has_primvar:
+            pv_interp = str(primvar.GetInterpolation() or UsdGeom.Tokens.vertex)
+            pv_normals = compute_smooth_normals(
+                points, face_counts, face_indices, interpolation=pv_interp, orientation=orientation
+            )
+            if primvar.IsIndexed():
+                primvar.BlockIndices()
+            primvar.Set(Vt.Vec3fArray.FromNumpy(pv_normals))
 
     def export_settled_particles(self):
         """Read native CPU-PhysX mesh, pose, and velocity without stepping the scene."""

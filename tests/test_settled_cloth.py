@@ -304,3 +304,32 @@ def test_validate_lane_pose_normalizes_and_rejects_bad_inputs():
         validate_lane_pose([0.0, float('nan'), 0.0], [1.0, 0.0, 0.0, 0.0])
     with pytest.raises(ValueError, match='degenerate'):
         validate_lane_pose([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+
+
+def test_compute_smooth_normals_supports_interpolations_orientation_and_polygons():
+    from robodojo_runtime.settled_cloth import compute_smooth_normals
+    points = np.array([
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ], dtype=np.float32)
+    tri_counts = np.array([3, 3], dtype=np.int32)
+    tri_indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.int32)
+
+    fv = compute_smooth_normals(points, tri_counts, tri_indices, interpolation='faceVarying')
+    assert fv.shape == (6, 3) and fv.dtype == np.float32
+    np.testing.assert_allclose(fv, np.tile([0.0, 0.0, 1.0], (6, 1)), atol=1e-6)
+
+    vx = compute_smooth_normals(points, tri_counts, tri_indices, interpolation='vertex', orientation='leftHanded')
+    assert vx.shape == (4, 3)
+    np.testing.assert_allclose(vx, np.tile([0.0, 0.0, -1.0], (4, 1)), atol=1e-6)
+
+    uni = compute_smooth_normals(points, [4], [0, 1, 2, 3], interpolation='uniform')
+    assert uni.shape == (1, 3)
+    np.testing.assert_allclose(uni, [[0.0, 0.0, 1.0]], atol=1e-6)
+
+    with pytest.raises(ValueError, match='interpolation'):
+        compute_smooth_normals(points, tri_counts, tri_indices, interpolation='invalid')
+    with pytest.raises(ValueError, match='out-of-range'):
+        compute_smooth_normals(points, [3], [0, 1, 9], interpolation='vertex')

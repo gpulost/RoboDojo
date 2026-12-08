@@ -127,6 +127,60 @@ def to_mesh_state(snapshot, frame, origin):
             "velocities": (velocities @ inverse).astype(np.float32)}
 
 
+def compute_smooth_normals(points, face_vertex_counts, face_vertex_indices,
+                           interpolation="vertex", orientation="rightHanded"):
+    """Compute area-weighted smooth mesh normals matching USD interpolation."""
+    pts = np.asarray(points, dtype=np.float64)
+    counts = np.asarray(face_vertex_counts, dtype=np.int64)
+    indices = np.asarray(face_vertex_indices, dtype=np.int64)
+    if pts.ndim != 2 or pts.shape[1:] != (3,) or len(pts) == 0 or not np.isfinite(pts).all():
+        raise ValueError("Mesh points must be a non-empty finite (N, 3) array")
+    if counts.ndim != 1 or len(counts) == 0 or np.any(counts < 3):
+        raise ValueError("Mesh faceVertexCounts must be a non-empty 1D array with counts >= 3")
+    if indices.ndim != 1 or len(indices) != int(counts.sum()):
+        raise ValueError("Mesh faceVertexIndices length does not match faceVertexCounts")
+    if np.any(indices < 0) or np.any(indices >= len(pts)):
+        raise ValueError("Mesh faceVertexIndices contains out-of-range vertex index")
+    if orientation not in ("rightHanded", "leftHanded"):
+        raise ValueError(f"Unsupported USD mesh orientation: {orientation}")
+
+    sign = -1.0 if orientation == "leftHanded" else 1.0
+    vertex_normals = np.zeros((len(pts), 3), dtype=np.float64)
+    if np.all(counts == 3):
+        tris = indices.reshape(-1, 3)
+        face_normals = np.cross(pts[tris[:, 1]] - pts[tris[:, 0]], pts[tris[:, 2]] - pts[tris[:, 0]]) * sign
+        np.add.at(vertex_normals, tris[:, 0], face_normals)
+        np.add.at(vertex_normals, tris[:, 1], face_normals)
+        np.add.at(vertex_normals, tris[:, 2], face_normals)
+    else:
+        face_normals = np.zeros((len(counts), 3), dtype=np.float64)
+        offset = 0
+        for face_idx, count in enumerate(counts):
+            c = int(count)
+            face = indices[offset:offset + c]
+            offset += c
+            p0 = pts[face[0]]
+            fn = np.cross(pts[face[1:-1]] - p0, pts[face[2:]] - p0).sum(axis=0) * sign
+            face_normals[face_idx] = fn
+            vertex_normals[face] += fn
+
+    def _normalize(vectors):
+        lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
+        fallback = np.zeros_like(vectors)
+        fallback[:, 2] = 1.0
+        return np.where(lengths > 1e-12, vectors / np.maximum(lengths, 1e-12), fallback).astype(np.float32)
+
+    if interpolation == "faceVarying":
+        return _normalize(vertex_normals)[indices]
+    if interpolation in ("vertex", "varying"):
+        return _normalize(vertex_normals)
+    if interpolation == "uniform":
+        return _normalize(face_normals)
+    if interpolation == "constant":
+        return _normalize(face_normals.sum(axis=0, keepdims=True))
+    raise ValueError(f"Unsupported USD normals interpolation: {interpolation}")
+
+
 class SnapshotCache:
     """Bounded per-World cache; return copies so callers cannot mutate entries."""
     def __init__(self, limit=16):
