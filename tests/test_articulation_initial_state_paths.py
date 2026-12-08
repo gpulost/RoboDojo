@@ -89,7 +89,11 @@ def test_capture_freezes_buffer_and_reused_actor_restores_velocity_and_drives(re
                             "velocity_targets": torch.tensor([[0.4]]),
                             "actuation_forces": torch.tensor([[0.5]])})
     actor.get_current_joint_positions = lambda: actor.buffer
-    actor.set_current_joint_positions = lambda value: setattr(actor, "placed", value.clone())
+    def place(value):
+        actor.placed = value.clone()
+        # Model the native setter's target update observed in the GPU trace.
+        actor.view.drives["position_targets"] = value.reshape(1, -1).clone()
+    actor.set_current_joint_positions = place
     actor.set_joint_velocities = lambda value: setattr(actor, "velocity", value.clone())
     actor.set_local_pose = lambda pos, ori: None
     actor.set_local_scale = lambda scale: None
@@ -109,7 +113,7 @@ def test_capture_freezes_buffer_and_reused_actor_restores_velocity_and_drives(re
     actor.apply_saved_pose(update_app=update_app)
     assert actor.placed.item() == pytest.approx(-1.9)
     assert actor.velocity.item() == 0.0
-    assert actor.view.drives["position_targets"].item() == pytest.approx(0.3)
+    assert actor.view.drives["position_targets"].item() == pytest.approx(-1.9 if reuse else 0.3)
     assert actor.view.drives["velocity_targets"].item() == pytest.approx(0.4)
     assert actor.view.drives["actuation_forces"].item() == pytest.approx(0.5)
     assert app.updates == (3 if reuse else 0)

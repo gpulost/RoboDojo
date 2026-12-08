@@ -271,7 +271,15 @@ class ArticulationObject(SingleArticulation):
         self.set_current_joint_positions(self.initial_joint_positions)
         if not update_app or getattr(self, "_restore_initial_joint_dynamics", False):
             self.set_joint_velocities(torch.zeros_like(torch.as_tensor(self.initial_joint_positions)))
-            restore_drives(self._articulation_view._physics_view, self.initial_drives)
+            view = self._articulation_view._physics_view
+            drives = self.initial_drives
+            if update_app:
+                # Native's position setter may update its target. A target
+                # captured before cold placement can disagree with the actual
+                # native reset state, so preserve the setter's current target.
+                drives = dict(drives)
+                drives["position_targets"] = read_drives(view)["position_targets"]
+            restore_drives(view, drives)
         pos = self.default_pos
         ori = self.default_ori
         scale = self.init_scale
