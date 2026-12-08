@@ -247,7 +247,10 @@ def create_collect_env(config, app, **kwargs):
             )
             for _ in range(decimation):
                 super().step(meta_control_list=meta_control_list)
+                from robodojo_runtime.toast_cuda700_trace import record as trace_toast_frame
+                trace_toast_frame(self, 'physics_before')
                 self.sim_step(render=False)
+                trace_toast_frame(self, 'physics_after')
 
         def get_obs(self, env_idx=0):
             self.render()

@@ -1101,8 +1101,11 @@ class SharedWorld(NativeEnv):
                 ]
             for lane in active:
                 env.take_action_cnt[lane] += 1
+            from robodojo_runtime.toast_cuda700_trace import record as trace_toast_frame
+            trace_toast_frame(env, 'frame_before')
             with phase("world.apply_targets"):
                 env.apply_targets(controls, active)
+            trace_toast_frame(env, 'frame_after')
             with phase("world.reward_queries"):
                 frame_rewards = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
                 # NativeEnv's success query also evaluates final checks.
