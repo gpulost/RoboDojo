@@ -7,18 +7,20 @@ Commit date:   2026-08-07 11:11:43 +0800
 Vendored paths: env/ src/ task/ utils/ env_cfg/ scripts/
 
 Runtime adapter: robodojo_runtime/bridge.py (not vendored).
-Version 0.3.0 adds the lazy RLinf/RPent simulation bridge and CPU contract
-tests. The vendored paths and environment.patch are unchanged from 0.2.0.
-assets_root() now returns the containing directory, matching the documented
-ROBODOJO_ASSETS_ROOT contract also when the environment variable is unset.
+Historical baseline: version 0.3.0 added the lazy RLinf/RPent simulation bridge
+and CPU contract tests; its vendored paths and environment.patch were unchanged
+from 0.2.0. The historical patch below is not a complete delta for later commits.
+Later changes to robodojo_runtime/_source are tracked in this Git repository.
+For a current run, record the full runtime Git commit and archive that commit;
+the checkout or archive at that commit is the authoritative source snapshot.
+Do not claim that applying the historical environment.patch alone reproduces it.
 
-The vendored tree is the tree this integration was validated against, not a
-pristine upstream copy. Upstream's public release is eval-only: it ships
-src/eval_client/ and no steppable environment client at all. There are three
-deliberate differences and no others; they are itemised below.
+At the 0.3.0 baseline, the vendored tree was not a pristine upstream copy.
+Upstream's public release was eval-only: it shipped src/eval_client/ and no
+steppable environment client. The three baseline differences are listed below.
 
 --------------------------------------------------------------------------
-1. Environment patch -- robodojo_runtime/PATCHES/environment.patch
+1. Historical environment patch -- robodojo_runtime/PATCHES/environment.patch
 --------------------------------------------------------------------------
 sha256:   fa5f6219bb36cb1fdf957a63fbc326bbec5bff786f90185efb78ae6d919806a0
 Applies to env/, src/ and task/RoboDojo/tasks/: cuRobo planner, robot / scene /

@@ -232,12 +232,17 @@ class ArticulationObject(SingleArticulation):
         return modified_config
 
     def initialize(self, *, update_app=True):
+        from robodojo_runtime.native_initial_joint_state import _copy_initial
+
         self.physics_sim_view = SimulationManager.get_physics_sim_view()
         super().initialize(physics_sim_view=self.physics_sim_view)
         self.upper_joint_positions = self.dof_properties["upper"].copy()
         self.lower_joint_positions = self.dof_properties["lower"].copy()
-        self.initial_joint_positions = self.get_current_joint_positions()
-        if not update_app:
+        # PhysX getters can expose reusable buffers. Never keep an alias as
+        # the episode-independent restore target, including in shared Worlds.
+        self.initial_joint_positions = _copy_initial(self.get_current_joint_positions())
+        reuse = getattr(self, "_restore_initial_joint_dynamics", False)
+        if (not update_app and not reuse) or (reuse and not hasattr(self, "initial_drives")):
             self.initial_drives = read_drives(self._articulation_view._physics_view)
         self.app = omni.kit.app.get_app()
         if update_app:
@@ -264,7 +269,7 @@ class ArticulationObject(SingleArticulation):
 
     def apply_saved_pose(self, *, update_app=True):
         self.set_current_joint_positions(self.initial_joint_positions)
-        if not update_app:
+        if not update_app or getattr(self, "_restore_initial_joint_dynamics", False):
             self.set_joint_velocities(torch.zeros_like(torch.as_tensor(self.initial_joint_positions)))
             restore_drives(self._articulation_view._physics_view, self.initial_drives)
         pos = self.default_pos
