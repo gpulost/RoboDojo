@@ -407,9 +407,13 @@ class NativeEnv:
         per_camera_render_products: bool = False,
         prestarted_app=None,
         state_only_candidate: bool = False,
+        candidate_nonblocking_close: bool = False,
         startup_rpc_closed=None,
     ):
+        if type(candidate_nonblocking_close) is not bool or (candidate_nonblocking_close and not fast_shutdown):
+            raise ValueError("Candidate nonblocking close requires fast_shutdown")
         self._closed = False
+        self._candidate_nonblocking_close = candidate_nonblocking_close
         self.env = None
         self.app = None
         self._mdl_cache_aliases = None
@@ -732,7 +736,7 @@ class NativeEnv:
         shared = self.task_config.get("shared_world", False)
         benchmark_fast_close = (getattr(self, "_native_benchmark_rng", None) is not None
                                 and self.task_config.get("native_benchmark_fast_close", False))
-        nonblocking = shared or benchmark_fast_close
+        nonblocking = shared or benchmark_fast_close or getattr(self, "_candidate_nonblocking_close", False)
         try:
             try:
                 self._close_capture_manager()

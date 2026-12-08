@@ -2,7 +2,7 @@
 
 from .perf_trace import phase, traced, record_process_memory
 from . import zero_delay
-from .layout_pool import SavedLayoutPool
+from .layout_pool import SavedLayoutPool, iter_slots
 from contextlib import contextmanager, nullcontext
 
 from copy import deepcopy
@@ -129,6 +129,62 @@ def _active_rigid_bodies(scene, lane):
     return bodies
 
 
+def _settled_cloth_key(env, config, layout, seed):
+    """Bind a candidate to the selected task, layouts, source assets and runtime."""
+    from pathlib import Path
+    from robodojo_runtime import assets_root
+    from robodojo_runtime.settled_cloth import assets_fingerprint, identity, runtime_fingerprint
+    from utils.path import resolve_path
+
+    root = assets_root()
+    selected = []
+    garment_count = 0
+    for slot, record in iter_slots(layout):
+        kind, category = slot[:2]
+        garment_count += kind == "Garment"
+        selected.append(Path(env.scene_manager.layout_manager.get_saved_object_usd_path(kind, category, record)))
+        visual = record.get("visual", {})
+        for key in ("visual_usd_path", "visual_mdl_path"):
+            value = visual.get(key)
+            if value:
+                selected.append(Path(resolve_path(value)))
+    if garment_count != 1:
+        raise ValueError("Settled cloth reset requires exactly one garment in the selected layout")
+    manifest = config.get("shared_world_cloth_asset_manifest")
+    expected = config.get("shared_world_cloth_asset_manifest_sha256")
+    if not isinstance(manifest, str) or not isinstance(expected, str):
+        raise ValueError("Settled cloth reset requires a pinned asset manifest path and SHA256")
+    assets = assets_fingerprint(root, manifest, expected, selected)
+    return identity(config.get("task_name"), layout, seed, assets,
+                    {"task_config": config, "runtime_python_sha256": runtime_fingerprint()})
+
+
+def _capture_settled_cloth(env, lane):
+    garments = list(env.scene_manager._garment_objects[lane].values())
+    if len(garments) != 1:
+        raise RuntimeError("Native settled-cloth candidate must contain exactly one active garment")
+    return garments[0].export_settled_particles()
+
+
+def _remap_candidate_state(env, lane, state):
+    """Translate native semantic rigid keys to the resident lane's pool names."""
+    bodies, robots, cameras = state
+    names = {}
+    scene = env.scene_manager
+    for record in scene.layout_manager.get_layout_records(lane, "Rigid"):
+        obj = scene._rigid_and_dynamic_objects[lane][record["inst_name"]]
+        label = record.get("label")
+        key = ((label, record["category_idx"]) if label is not None else
+               (None, "Clutter" if record.get("type") == "cluttered" else "Rigid",
+                obj.model_name, record["category_idx"]))
+        if key in names:
+            raise ValueError(f"Ambiguous native rigid identity {key}")
+        names[key] = record["inst_name"]
+    if set(names) != set(bodies):
+        raise ValueError("Native candidate and resident rigid inventories differ")
+    return {names[key]: value for key, value in bodies.items()}, robots, cameras
+
+
 def _layout_rngs(config, n_envs):
     seed = config.get("layout_rng_seed")
     if seed is None:
@@ -186,21 +242,36 @@ def _candidate_worker(connection, config, layouts, seeds, gpu, prestarted_app=No
     native = None
     try:
         from robodojo_runtime.arena_exec_audit import verify_exec_allocator
+        from robodojo_runtime.settled_cloth import native_candidate_config
         verify_exec_allocator("candidate")
         # This process owns only the candidate and has sent its result before
         # Kit's fast shutdown exits the process.
         with phase("candidate.native_init"):
+            cloth_candidate = config.get("shared_world_settled_cloth", False)
+            if cloth_candidate and (len(seeds) != 1 or len(layouts) != 1 or prestarted_app is not None):
+                raise ValueError("Settled cloth needs one native candidate lane without a prestarted shared app")
             extra = {"prestarted_app": prestarted_app} if prestarted_app is not None else {}
-            if config.get("shared_world_candidate_state_only", False):
+            if cloth_candidate:
+                extra["candidate_nonblocking_close"] = True
+            if config.get("shared_world_candidate_state_only", False) and not cloth_candidate:
                 extra["state_only_candidate"] = True
-            native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu, **extra)
+            candidate_config = native_candidate_config(config) if cloth_candidate else config
+            native = NativeEnv(candidate_config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu, **extra)
         with phase("candidate.settle"):
             _reset_validated(native.env, layouts, seeds)
         with phase("candidate.export"):
-            states = [
-                (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
-                for lane in range(len(seeds))
-            ]
+            if cloth_candidate:
+                # Match the native first-observation boundary before recording
+                # particles. Rendering alone must not be treated as settling.
+                native.get_native_obs()
+                key = _settled_cloth_key(native.env, config, layouts[0], seeds[0])
+                states = [(_export_state(native.env, 0), native.env.obs_manager.instruction[0],
+                           _capture_settled_cloth(native.env, 0), key)]
+            else:
+                states = [
+                    (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
+                    for lane in range(len(seeds))
+                ]
         connection.send(("ok", states))
     except _CandidateUnstable as error:
         connection.send(("unstable", {"lanes": error.lanes, "detail": str(error)}))
@@ -251,6 +322,28 @@ def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None, prestarted
         if status == "unstable":
             raise _CandidateUnstable(result["lanes"], result["detail"])
         raise RuntimeError(f"Unknown reset candidate status: {status!r}")
+
+
+def _prepare_settled_cloth(world, layouts, seeds, deadline):
+    candidates = []
+    for index, (layout, seed) in enumerate(zip(layouts, seeds, strict=True)):
+        key = _settled_cloth_key(world.env, world.task_config, layout, seed)
+        candidate = world._settled_cloth_cache.get(key)
+        if candidate is None:
+            try:
+                result = _prepare_candidate(world.task_config, [layout], [seed], world._gpu, deadline=deadline)
+            except _CandidateUnstable as error:
+                if error.lanes != (0,):
+                    raise RuntimeError("Invalid one-lane cloth candidate stability result") from error
+                raise _CandidateUnstable([index], str(error)) from error
+            if len(result) != 1 or len(result[0]) != 4 or result[0][3] != key:
+                raise RuntimeError("Native settled-cloth candidate identity differs")
+            candidate = result[0]
+            world._settled_cloth_cache.put(key, candidate)
+        if len(candidate) != 4 or candidate[3] != key:
+            raise RuntimeError("Cached native settled-cloth identity differs")
+        candidates.append(candidate)
+    return candidates
 
 
 @traced("candidate.lifecycle")
@@ -626,6 +719,16 @@ class SharedWorld(NativeEnv):
         reset_mode = config.get("shared_world_reset_mode", "candidate")
         if reset_mode not in ("candidate", "reset_dr_fast"):
             raise ValueError(f"Unknown shared_world_reset_mode {reset_mode!r}")
+        settled_cloth = config.get("shared_world_settled_cloth", False)
+        if type(settled_cloth) is not bool:
+            raise ValueError("shared_world_settled_cloth must be boolean")
+        fold = config.get("task_name") in ("fold_clothes", "fold_clothes_random")
+        if fold and reset_mode == "reset_dr_fast" and not settled_cloth:
+            raise ValueError("Fold fast reset requires an identity-bound native settled-cloth candidate")
+        if settled_cloth and (not fold or reset_mode != "reset_dr_fast" or enabled):
+            raise ValueError("Settled cloth requires a fold task and direct reset without candidate prestart")
+        if settled_cloth and config.get("shared_world_cloth_diagnostic_mode") is not True:
+            raise ValueError("Settled cloth solver parity is unverified; enable diagnostic mode only for validation")
         pause_gravity = config.get("shared_world_pause_parked_articulation_gravity", False)
         if type(pause_gravity) is not bool or (pause_gravity and reset_mode != "reset_dr_fast"):
             raise ValueError("Parked articulation gravity suspension requires direct reset and a boolean flag")
@@ -668,6 +771,9 @@ class SharedWorld(NativeEnv):
         self._prestart_enabled = enabled
         self._prestarted_candidate = None
         self._cold_pool_audit = None
+        if settled_cloth:
+            from robodojo_runtime.settled_cloth import SnapshotCache
+            self._settled_cloth_cache = SnapshotCache(config.get("shared_world_cloth_cache_entries", 16))
 
     def world_topology(self):
         """Report the actual Isaac process and scene size to the stage owner."""
@@ -678,6 +784,8 @@ class SharedWorld(NativeEnv):
                 "capture_mode": self.task_config.get("shared_world_capture_mode", "render"),
                 "pooled_geometry": _pooled_geometry(self.task_config),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
+        if self.task_config.get("shared_world_settled_cloth", False):
+            info["settled_cloth"] = "native_candidate_unverified_diagnostic"
         if self.task_config.get("shared_world_keep_articulations_awake", False) and getattr(self.env, "sim", None):
             attrs = self.env.articulation_sleep_attributes
             if not attrs or any(attr.Get() != 0 for attr in attrs):
@@ -758,23 +866,31 @@ class SharedWorld(NativeEnv):
             seeds = [pending_rngs[lane].randrange(1_000_000_000) for lane in lanes]
         else:
             layout_ids = seeds
-        deadline = time.monotonic() + shared_timeouts(self.task_config)["candidate"] if self.random else None
+        settled_cloth = self.task_config.get("shared_world_settled_cloth", False)
+        deadline = (time.monotonic() + shared_timeouts(self.task_config)["candidate"]
+                    if self.random or settled_cloth else None)
+        cloth_candidates = None
         for attempt in range(_RANDOM_STABILITY_ATTEMPTS if self.random else 1):
             layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
-            if self.task_config.get("shared_world_reset_mode") == "reset_dr_fast":
+            direct = self.task_config.get("shared_world_reset_mode") == "reset_dr_fast"
+            if direct:
                 if env.sim is None:
                     self._catalog = SavedLayoutPool(env.seed_manager.get_seed_scene_info(index)
                                                     for index in env.seed_manager.seed_info)
                 for layout in layouts:
                     self._catalog.validate(layout)
                 states, fixtures = None, None
-                break
-            pickup = self.task_config.get("task_name") == "general_pickup"
-            fixtures = (_validate_pickup_layouts if pickup else _validate_layouts)(layouts, self._fixtures)
-            env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
-            if env.sim is None:
-                self._catalog = (_prepare_pickup_catalog if pickup else _prepare_shared_catalog)(env, fixtures)
+            else:
+                pickup = self.task_config.get("task_name") == "general_pickup"
+                fixtures = (_validate_pickup_layouts if pickup else _validate_layouts)(layouts, self._fixtures)
+                env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
+                if env.sim is None:
+                    self._catalog = (_prepare_pickup_catalog if pickup else _prepare_shared_catalog)(env, fixtures)
             try:
+                if direct:
+                    if settled_cloth:
+                        cloth_candidates = _prepare_settled_cloth(self, layouts, seeds, deadline)
+                    break
                 prestarted, self._prestarted_candidate = getattr(self, "_prestarted_candidate", None), None
                 if self.random:
                     kwargs = {"deadline": deadline}
@@ -818,7 +934,11 @@ class SharedWorld(NativeEnv):
                           if i not in lanes and self._initialized[i]}
         self._usable = False
         if states is None:
-            self._apply_reset(lanes, layouts, seeds, states, layout_ids=layout_ids)
+            if cloth_candidates is None:
+                self._apply_reset(lanes, layouts, seeds, states, layout_ids=layout_ids)
+            else:
+                self._apply_reset(lanes, layouts, seeds, states, layout_ids=layout_ids,
+                                  cloth_candidates=cloth_candidates)
         else:
             self._apply_reset(lanes, layouts, seeds, states)
         for lane, rng in pending_rngs.items():
@@ -856,7 +976,7 @@ class SharedWorld(NativeEnv):
             super().close(clear_cache)
 
     @traced("world.apply_reset")
-    def _apply_reset(self, lanes, layouts, seeds, states, *, layout_ids=None):
+    def _apply_reset(self, lanes, layouts, seeds, states, *, layout_ids=None, cloth_candidates=None):
         env = self.env
         scene = env.scene_manager
         direct = states is None
@@ -865,7 +985,7 @@ class SharedWorld(NativeEnv):
             start_tick = int(env.sim.sim.current_time_step_index)
         peer_states = {}
         peer_scene_states = {}
-        if check_tick and not getattr(self, "_direct_peers_checked", False):
+        if check_tick and (cloth_candidates is not None or not getattr(self, "_direct_peers_checked", False)):
             peer_states = {lane: _export_state(env, lane) for lane in range(env.num_envs)
                            if lane not in lanes and self._initialized[lane]}
             peer_scene_states = {lane: scene.shared_layouts.snapshot(lane) for lane in peer_states}
@@ -932,8 +1052,12 @@ class SharedWorld(NativeEnv):
             scene.reload_selected_rigid(lanes, layouts)
         if direct:
             with phase("world.direct_state_build"):
-                states = [_direct_lane_state(env, lane, seed)
-                          for lane, seed in zip(lanes, seeds, strict=True)]
+                if cloth_candidates is None:
+                    states = [_direct_lane_state(env, lane, seed)
+                              for lane, seed in zip(lanes, seeds, strict=True)]
+                else:
+                    states = [(_remap_candidate_state(env, lane, candidate[0]), candidate[1])
+                              for lane, candidate in zip(lanes, cloth_candidates, strict=True)]
         for lane, (state, instruction), seed in zip(lanes, states, seeds, strict=True):
             _restore_state(env, lane, state)
             env.obs_manager.instruction[lane] = instruction
@@ -943,6 +1067,9 @@ class SharedWorld(NativeEnv):
             env.success[lane] = True
             env.end_flag[lane] = False
             env.take_action_cnt[lane] = 0
+        if cloth_candidates is not None:
+            for lane, candidate in zip(lanes, cloth_candidates, strict=True):
+                scene.shared_layouts.install_settled_cloth(lane, candidate[2])
         _publish_reset_transforms(env, lanes)
         if direct:
             scene.shared_layouts.verify_saved_poses(lanes)

@@ -232,7 +232,8 @@ class SharedLayoutBindings:
                         expected_pos = np.asarray(obj.init_pos) + obj.env_origin
                         expected_rot = obj.init_ori
                         mesh = UsdGeom.Mesh.Get(obj.stage, obj.mesh_prim_path)
-                        checks.append(("mesh_points", mesh.GetPointsAttr().Get(), obj.initial_points_positions))
+                        expected_points = getattr(obj, "_reset_points", obj.initial_points_positions)
+                        checks.append(("mesh_points", mesh.GetPointsAttr().Get(), expected_points))
                     else:
                         pos, rot = obj.get_local_pose()
                         expected_pos, expected_rot = obj.default_pos, obj.default_ori
@@ -292,6 +293,13 @@ class SharedLayoutBindings:
                 if value is not None:
                     values[slot, i] = self._array(value)
         return values
+
+    def install_settled_cloth(self, lane, state):
+        """Install one identity-checked native cloth state into one active lane."""
+        garments = [self.objects[lane][slot][1] for slot in self.active[lane] if slot[0] == "Garment"]
+        if len(garments) != 1:
+            raise RuntimeError("Settled cloth restore requires exactly one active garment")
+        garments[0].install_settled_particles(state)
 
     def reload(self, lanes, layouts):
         scene = self.scene

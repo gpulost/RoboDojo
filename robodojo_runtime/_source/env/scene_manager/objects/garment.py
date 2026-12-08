@@ -13,6 +13,7 @@ from pxr import PhysxSchema, Usd, UsdGeom, UsdShade, Vt
 import torch
 
 from robodojo_runtime.cloth_state import verify_particle_placement
+from robodojo_runtime.settled_cloth import file_sha256, to_lane_state, to_mesh_state
 
 from robodojo_runtime.mdl_material import bind_verified_material, referenced_material_prim
 
@@ -271,6 +272,10 @@ class GarmentObject(SingleClothPrim):
     def apply_saved_pose(self):
         pooled = hasattr(self, "_authored_points")
         if pooled:
+            # A previous lane may have used a settled candidate. Revert to the
+            # normal authored state unless the caller installs a new snapshot.
+            self._reset_points = self._authored_points.copy()
+            self._reset_velocities = np.zeros_like(self._authored_points)
             self.set_particle_simulation(False)
         else:
             self.reset()
@@ -291,19 +296,59 @@ class GarmentObject(SingleClothPrim):
         self.set_local_scale(self.init_scale)
 
     def _write_rest_points(self, mesh):
-        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(self._authored_points))
-        mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(np.zeros_like(self._authored_points)))
+        points = getattr(self, "_reset_points", self._authored_points)
+        velocities = getattr(self, "_reset_velocities", np.zeros_like(points))
+        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(points))
+        mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocities))
+
+    def export_settled_particles(self):
+        """Read native CPU-PhysX mesh and velocity without stepping the scene."""
+        if self._device != "cpu":
+            raise RuntimeError("Settled cloth export requires CPU PhysX")
+        mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
+        points, velocities = mesh.GetPointsAttr().Get(), mesh.GetVelocitiesAttr().Get()
+        if points is None or velocities is None:
+            raise RuntimeError("Native cloth particles or velocities are unavailable")
+        frame = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
+        snapshot = to_lane_state(points, velocities, frame, self.env_origin)
+        snapshot["garment_asset_sha256"] = file_sha256(self.usd_path)
+        return snapshot
+
+    def install_settled_particles(self, snapshot):
+        """Write only this pooled cloth's particles; do not step the World."""
+        if self._device != "cpu" or not hasattr(self, "_authored_points"):
+            raise RuntimeError("Settled cloth restore requires a pooled CPU-PhysX garment")
+        if snapshot.get("garment_asset_sha256") != file_sha256(self.usd_path):
+            raise RuntimeError("Native and resident garment assets differ")
+        mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
+        self._set_saved_frame()
+        frame = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
+        restored = to_mesh_state(snapshot, frame, self.env_origin)
+        if restored["positions"].shape != self._authored_points.shape:
+            raise RuntimeError("Native and resident cloth particle counts differ")
+        self._reset_points = restored["positions"]
+        self._reset_velocities = restored["velocities"]
+        self._saved_mesh_world = frame
+        self.set_particle_simulation(False)
+        self._write_rest_points(mesh)
+        from omni.physx import get_physx_simulation_interface
+        get_physx_simulation_interface().flush_changes()
+        self.set_particle_simulation(True)
 
     def publish_saved_frame(self):
-        # CPU PhysX publishes simulated particles in its last solver frame. Verify
-        # that they reached the saved world locations before changing USD frames.
+        # Check the USD-published coordinates before changing frames. This
+        # readback does not independently verify the live solver's state.
         mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
         points = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float32)
         current_frame = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
-        verify_particle_placement(self.mesh_prim_path, self._authored_points, self._saved_mesh_world,
+        expected_points = getattr(self, "_reset_points", self._authored_points)
+        expected_velocities = getattr(self, "_reset_velocities", np.zeros_like(expected_points))
+        verify_particle_placement(self.mesh_prim_path, expected_points, self._saved_mesh_world,
                                   points, current_frame)
         velocities = np.asarray(mesh.GetVelocitiesAttr().Get())
-        if velocities.shape != points.shape or not np.allclose(velocities, 0., atol=1e-5, rtol=0):
+        velocity_world = expected_velocities @ self._saved_mesh_world[:3, :3]
+        expected_current = velocity_world @ np.linalg.inv(current_frame[:3, :3])
+        if velocities.shape != points.shape or not np.allclose(velocities, expected_current, atol=1e-5, rtol=0):
             raise RuntimeError(f"PhysX cloth velocity failed to reset for {self.mesh_prim_path}")
         self._set_saved_frame()
         self._write_rest_points(mesh)

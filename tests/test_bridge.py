@@ -472,6 +472,21 @@ def test_native_benchmark_opt_in_fast_close_still_cleans_scene(native, monkeypat
                       ("app", {"wait_for_replicator": False})]
 
 
+def test_candidate_nonblocking_close_is_scoped_and_releases_scene(native, monkeypatch):
+    events = []
+    native.task_config = {"shared_world": False}
+    native._candidate_nonblocking_close = True
+    native.env.sim = SimpleNamespace(close=lambda: events.append("scene"))
+    native.app = SimpleNamespace(close=lambda **kw: events.append(("app", kw)))
+    monkeypatch.setattr(native, "_close_capture_manager", lambda: events.append("capture"))
+    monkeypatch.setattr(native, "_stop_replicator", lambda **kw: events.append(("replicator", kw)))
+    native.close(False)
+    assert events == ["capture", ("replicator", {"wait": False}), "scene",
+                      ("app", {"wait_for_replicator": False})]
+    with pytest.raises(ValueError, match="requires fast_shutdown"):
+        bridge.NativeEnv({}, candidate_nonblocking_close=True)
+
+
 def test_native_benchmark_topology_reports_fast_close(native):
     config = {"random": True, "native_benchmark_episode_stream": True, "layout_rng_seed": 10,
               "native_benchmark_fast_close": True}
