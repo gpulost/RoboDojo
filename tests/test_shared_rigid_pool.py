@@ -186,6 +186,26 @@ def test_cpu_cleanup_parks_each_retired_rigid_without_touching_peer(scene):
     assert peer.gravity and scene._rigid_and_dynamic_objects[1]
 
 
+def test_cpu_cleanup_relocates_retired_geometry_without_consuming_rng(scene):
+    from env.scene_manager.objects.geometry import GeometryObject
+
+    events = []
+    retired = GeometryObject()
+    retired.relocate_offscreen = lambda: events.append(('relocate', random.random()))
+    retired.destroy = lambda: events.append(('destroy', None))
+    peer = GeometryObject()
+    scene._geometry_objects[0]['old_slot'] = retired
+    scene._geometry_objects[1]['peer_slot'] = peer
+    before = random.getstate()
+
+    scene.clear_scene_objects(0)
+
+    assert random.getstate() == before
+    assert [x[0] for x in events] == ['relocate', 'destroy']
+    assert not scene._geometry_objects[0]
+    assert scene._geometry_objects[1]['peer_slot'] is peer
+
+
 def test_native_instance_preserves_per_lane_body_and_material(scene, tmp_path):
     path = tmp_path / "Rigid" / "bottle" / "00002" / "object.usdz"
     path.parent.mkdir(parents=True)

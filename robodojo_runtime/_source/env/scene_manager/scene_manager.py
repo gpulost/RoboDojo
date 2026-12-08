@@ -925,6 +925,13 @@ class SceneManager:
                 obj.park_for_reset()
                 obj.destroy()
             elif isinstance(obj, GeometryObject):
+                # Static assets can also contain nested colliders: move them
+                # before the native hide and preserve the reset RNG stream.
+                rng_state = random.getstate()
+                try:
+                    obj.relocate_offscreen()
+                finally:
+                    random.setstate(rng_state)
                 obj.destroy()
             elif isinstance(obj, GarmentObject):
                 if hasattr(obj, "usd_prim_path") and is_prim_path_valid(obj.usd_prim_path):
