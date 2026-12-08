@@ -166,6 +166,33 @@ def _enable_native_benchmark(native, config):
     native.env.physics_interface = SimpleNamespace(get_overwrite_gpu_setting=lambda: 1)
 
 
+def test_holder_timing_disables_observer_without_changing_retry(native, monkeypatch):
+    from robodojo_runtime import native_articulation_rebind
+    unstable = install_unstable_error(monkeypatch)
+    config = {'random': True, 'task_name': 'fill_egg_holder', 'native_benchmark_episode_stream': True,
+              'layout_rng_seed': 128, 'native_benchmark_stability_attempts': 8,
+              'native_benchmark_articulation_rebind': True, 'native_benchmark_articulation_readback': False}
+    _enable_native_benchmark(native, config)
+    calls=[]
+    def setup():
+        calls.append(1)
+        if len(calls)==1:raise unstable('injected retry')
+    def forbidden(_):raise AssertionError('timing path must not perform readback')
+    monkeypatch.setattr(native_articulation_rebind,'snapshot',forbidden)
+    native.env.setup_scene=setup
+    native.reset()
+    topology=native.world_topology()[0]
+    assert [x['status'] for x in topology['native_reset_attempts']]==['rejected','accepted']
+    assert topology['native_articulation_binding']=='fill-egg-existing-holder-v1'
+    assert 'native_articulation_snapshot' not in topology
+    assert 'native_articulation_retry_snapshots' not in topology
+    assert native._native_benchmark_retry_snapshots==[]
+    with pytest.raises(ValueError,match='readback'):
+        bridge._native_benchmark_stream(dict(config,native_benchmark_articulation_readback='no'),1)
+    with pytest.raises(ValueError,match='readback'):
+        bridge._native_benchmark_stream(dict(config,native_benchmark_articulation_rebind=False),1)
+
+
 def test_native_benchmark_draws_match_real_direct_reset_and_metadata(native, monkeypatch):
     from robodojo_runtime import shared_world
 

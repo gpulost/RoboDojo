@@ -64,6 +64,9 @@ def _native_benchmark_stream(config, n_envs):
     if type(articulation_rebind) is not bool or (articulation_rebind and (
             not enabled or n_envs != 1 or config.get("task_name") != "fill_egg_holder")):
         raise ValueError("native_benchmark_articulation_rebind requires the isolated fill_egg_holder benchmark")
+    if "native_benchmark_articulation_readback" in config and (
+            type(config["native_benchmark_articulation_readback"]) is not bool or not articulation_rebind):
+        raise ValueError("native_benchmark_articulation_readback requires holder rebind and a boolean")
     fast_close = config.get("native_benchmark_fast_close", False)
     if type(fast_close) is not bool or (fast_close and not enabled):
         raise ValueError("native_benchmark_fast_close requires native_benchmark_episode_stream and a boolean")
@@ -584,7 +587,8 @@ class NativeEnv:
                     "error": f"{type(error).__name__}: {error}",
                 })
                 if retryable:
-                    if self.task_config.get("native_benchmark_articulation_rebind", False):
+                    if (self.task_config.get("native_benchmark_articulation_rebind", False)
+                            and self.task_config.get("native_benchmark_articulation_readback", True)):
                         # Diagnostic-only readback after native stability rejects this draw.
                         # A readback failure must not change native retry behavior.
                         started = time.monotonic()
@@ -641,7 +645,8 @@ class NativeEnv:
             "lane_episodes": [deepcopy(self._native_benchmark_episode)],
             "native_reset_attempts": deepcopy(getattr(self, "_native_benchmark_attempts", [])),
         }
-        if self.task_config.get("native_benchmark_articulation_rebind", False):
+        if (self.task_config.get("native_benchmark_articulation_rebind", False)
+                and self.task_config.get("native_benchmark_articulation_readback", True)):
             from robodojo_runtime.native_articulation_rebind import snapshot
             info["native_articulation_snapshot"] = snapshot(env)
             info["native_articulation_retry_snapshots"] = deepcopy(
