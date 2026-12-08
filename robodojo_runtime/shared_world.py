@@ -83,8 +83,15 @@ def _step_extra_captures(config):
 
 
 def _warm_reset_extra_captures(config):
-    """Opt-in bounded extra read/render cycles after an already initialized lane resets."""
-    value = config.get("shared_world_warm_reset_extra_captures", 0)
+    """Extra read/render cycles after an already initialized lane resets.
+
+    In async 'render' capture mode, tiled camera readback lags by one render
+    frame, so defaulting to 1 extra capture flushes the previous episode's
+    final frame. Synchronized 'zero_delay' capture has zero frame lag and
+    defaults to 0.
+    """
+    default = 0 if config.get("shared_world_capture_mode", "render") == "zero_delay" else 1
+    value = config.get("shared_world_warm_reset_extra_captures", default)
     if type(value) is not int or not 0 <= value <= 8:
         raise ValueError("shared_world_warm_reset_extra_captures must be an integer from 0 through 8")
     return value

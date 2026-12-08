@@ -97,8 +97,11 @@ def test_warm_reset_extra_capture_rejects_invalid_config(value):
         shared_world._warm_reset_extra_captures({'shared_world_warm_reset_extra_captures': value})
 
 
-def test_warm_reset_capture_defaults_off():
-    assert shared_world._warm_reset_extra_captures({}) == 0
+def test_warm_reset_capture_defaults_to_flush_async_render():
+    assert shared_world._warm_reset_extra_captures({}) == 1
+    assert shared_world._warm_reset_extra_captures({'shared_world_capture_mode': 'render'}) == 1
+    assert shared_world._warm_reset_extra_captures({'shared_world_capture_mode': 'zero_delay'}) == 0
+    assert shared_world._warm_reset_extra_captures({'shared_world_warm_reset_extra_captures': 0}) == 0
 
 
 def test_warm_reset_get_obs_preserves_terminal_latch(monkeypatch):
