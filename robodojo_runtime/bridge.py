@@ -749,12 +749,14 @@ class NativeEnv:
             if self.app is not None:
                 try:
                     if nonblocking:
-                        if benchmark_fast_close and self.task_config.get("headless", True):
-                            self._close_headless_stage_window()
-                        # Unsubscribe before the app closes its stage.
-                        scene = getattr(self.env, "sim", None)
-                        if scene is not None:
-                            scene.close()
+                        try:
+                            if benchmark_fast_close and self.task_config.get("headless", True):
+                                self._close_headless_stage_window()
+                        finally:
+                            # Unsubscribe even when stage-window shutdown fails.
+                            scene = getattr(self.env, "sim", None)
+                            if scene is not None:
+                                scene.close()
                 finally:
                     try:
                         if getattr(self, "_mdl_cache_aliases", None) is not None:
