@@ -158,7 +158,7 @@ class LayoutManager:
         return usd_path
 
     def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True, rigid_paths=None,
-                          object_paths=None, fixture_paths=None):
+                          object_paths=None, fixture_paths=None, articulation_paths=None):
         if reseed:
             self._set_env_seed(env_idx)
         env_config = deepcopy(self.saved_layouts[env_idx])
@@ -182,6 +182,10 @@ class LayoutManager:
                                  if key == "Rigid" and rigid_paths else None)
                         if object_paths is not None:
                             paths = object_paths[key, cat][index]
+                        if key == "Articulation" and articulation_paths is not None:
+                            if object_paths is not None:
+                                raise ValueError("Cannot combine full and native articulation bindings")
+                            paths = articulation_paths[cat][index]
                         if paths is None:
                             paths = self._generate_object_paths(env_idx, cat, cat_idx, type=key.lower())
                         prim_path, inst_name = paths

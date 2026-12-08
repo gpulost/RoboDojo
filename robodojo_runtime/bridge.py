@@ -60,6 +60,25 @@ def _native_benchmark_stream(config, n_envs):
     enabled = config.get("native_benchmark_episode_stream", False)
     if type(enabled) is not bool:
         raise ValueError("native_benchmark_episode_stream must be a boolean")
+    articulation_rebind = config.get("native_benchmark_articulation_rebind", False)
+    if type(articulation_rebind) is not bool or (articulation_rebind and (
+            not enabled or n_envs != 1 or config.get("task_name") != "fill_egg_holder")):
+        raise ValueError("native_benchmark_articulation_rebind requires the isolated fill_egg_holder benchmark")
+    button_rebind = config.get("native_benchmark_button_rebind", False)
+    if type(button_rebind) is not bool or (button_rebind and (
+            not enabled or n_envs != 1 or config.get("task_name") != "press_by_number" or articulation_rebind)):
+        raise ValueError("native_benchmark_button_rebind requires the isolated press_by_number benchmark")
+    laptop_rebind = config.get("native_benchmark_laptop_rebind", False)
+    if type(laptop_rebind) is not bool or (laptop_rebind and (
+            not enabled or n_envs != 1 or config.get("task_name") != "store_laptop_and_headphones"
+            or articulation_rebind or button_rebind)):
+        raise ValueError("native_benchmark_laptop_rebind requires the isolated standard laptop benchmark")
+    laptop_readback = config.get("native_benchmark_laptop_readback", True)
+    if type(laptop_readback) is not bool or ("native_benchmark_laptop_readback" in config and not laptop_rebind):
+        raise ValueError("native_benchmark_laptop_readback requires the laptop benchmark")
+    button_readback = config.get("native_benchmark_button_readback", True)
+    if type(button_readback) is not bool or ("native_benchmark_button_readback" in config and not button_rebind):
+        raise ValueError("native_benchmark_button_readback requires the button benchmark")
     fast_close = config.get("native_benchmark_fast_close", False)
     if type(fast_close) is not bool or (fast_close and not enabled):
         raise ValueError("native_benchmark_fast_close requires native_benchmark_episode_stream and a boolean")
@@ -521,6 +540,12 @@ class NativeEnv:
             if "rigid_mass_profiles" in task_config:
                 config.task_env.rigid_mass_profiles = task_config["rigid_mass_profiles"]
             self.env = create_collect_env(config, self.app, **kwargs)
+            if task_config.get("native_benchmark_articulation_rebind", False):
+                self.env.scene_manager._native_benchmark_articulation_rebind = True
+            if task_config.get("native_benchmark_button_rebind", False):
+                self.env.scene_manager._native_benchmark_button_rebind = True
+            if task_config.get("native_benchmark_laptop_rebind", False):
+                self.env.scene_manager._native_benchmark_laptop_rebind = True
             if state_only_candidate and self.env.capture_manager is not None:
                 raise ValueError("RoboDojo source created render products for a state-only candidate")
             if per_camera_render_products and not getattr(
@@ -560,6 +585,7 @@ class NativeEnv:
         self._native_benchmark_usable = False
         self._native_benchmark_episode = None
         self._native_benchmark_attempts = []
+        self._native_benchmark_retry_snapshots = []
         limit = _native_benchmark_attempt_limit(self.task_config)
         for attempt_index in range(limit):
             start = time.monotonic()
@@ -581,6 +607,27 @@ class NativeEnv:
                     "error": f"{type(error).__name__}: {error}",
                 })
                 if retryable:
+                    if (self.task_config.get("native_benchmark_articulation_rebind", False)
+                            or (self.task_config.get("native_benchmark_button_rebind", False)
+                                and self.task_config.get("native_benchmark_button_readback", True))
+                            or (self.task_config.get("native_benchmark_laptop_rebind", False)
+                                and self.task_config.get("native_benchmark_laptop_readback", True))):
+                        # Diagnostic-only readback after native stability rejects this draw.
+                        # A readback failure must not change native retry behavior.
+                        started = time.monotonic()
+                        evidence = {**attempted, "snapshot": None, "error": None}
+                        try:
+                            if self.task_config.get("native_benchmark_button_rebind", False):
+                                from robodojo_runtime.native_button_rebind import snapshot
+                            elif self.task_config.get("native_benchmark_laptop_rebind", False):
+                                from robodojo_runtime.native_laptop_rebind import snapshot
+                            else:
+                                from robodojo_runtime.native_articulation_rebind import snapshot
+                            evidence["snapshot"] = snapshot(env)
+                        except Exception as observation_error:
+                            evidence["error"] = f"{type(observation_error).__name__}: {observation_error}"
+                        evidence["observer_elapsed_seconds"] = time.monotonic() - started
+                        self._native_benchmark_retry_snapshots.append(evidence)
                     # The benchmark owns this generator: every observed rejection
                     # consumes its draw just as every accepted attempt does.
                     self._native_benchmark_rng.setstate(pending.getstate())
@@ -617,6 +664,10 @@ class NativeEnv:
             "pid": os.getpid(), "lanes": int(env.num_envs), "reset_mode": "native_task_reset",
             "capture_mode": "render", "task_name": self.task_config.get("task_name"),
             "native_step_limit": int(env.step_lim), "physics_tick": tick,
+            "native_articulation_binding": ("store-existing-laptop-v1" if self.task_config.get(
+                "native_benchmark_laptop_rebind", False) else "press-existing-buttons-v1" if self.task_config.get(
+                "native_benchmark_button_rebind", False) else "fill-egg-existing-holder-v1" if self.task_config.get(
+                "native_benchmark_articulation_rebind", False) else "native-default"),
             "native_teardown_policy": ("benchmark-fast-close-v1"
                                        if self.task_config.get("native_benchmark_fast_close", False)
                                        else "native-default"),
@@ -624,6 +675,20 @@ class NativeEnv:
             "lane_episodes": [deepcopy(self._native_benchmark_episode)],
             "native_reset_attempts": deepcopy(getattr(self, "_native_benchmark_attempts", [])),
         }
+        if (self.task_config.get("native_benchmark_articulation_rebind", False)
+                or (self.task_config.get("native_benchmark_button_rebind", False)
+                    and self.task_config.get("native_benchmark_button_readback", True))
+                or (self.task_config.get("native_benchmark_laptop_rebind", False)
+                    and self.task_config.get("native_benchmark_laptop_readback", True))):
+            if self.task_config.get("native_benchmark_button_rebind", False):
+                from robodojo_runtime.native_button_rebind import snapshot
+            elif self.task_config.get("native_benchmark_laptop_rebind", False):
+                from robodojo_runtime.native_laptop_rebind import snapshot
+            else:
+                from robodojo_runtime.native_articulation_rebind import snapshot
+            info["native_articulation_snapshot"] = snapshot(env)
+            info["native_articulation_retry_snapshots"] = deepcopy(
+                getattr(self, "_native_benchmark_retry_snapshots", []))
         seed_manager = getattr(env, "seed_manager", None)
         if seed_manager is not None and hasattr(seed_manager, "eval_seed"):
             info["eval_seed"] = seed_manager.eval_seed

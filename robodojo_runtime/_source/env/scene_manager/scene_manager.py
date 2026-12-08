@@ -273,6 +273,8 @@ class SceneManager:
         Initialize objects created in the initialize() method here.
         For CUDA devices, initialize rigid and articulation objects here.
         """
+        from robodojo_runtime.native_initial_joint_state import reuses_articulations
+        reuse_articulations = reuses_articulations(self)
         for env_id in range(self.num_envs):
             # Initialize rigid and articulation objects
             for obj_dict in [
@@ -280,7 +282,11 @@ class SceneManager:
                 self._articulation_objects[env_id],
             ]:
                 for obj in obj_dict.values():
-                    obj.initialize()
+                    if reuse_articulations and obj_dict is self._articulation_objects[env_id]:
+                        from robodojo_runtime.native_initial_joint_state import initialize_preserving_initial_joints
+                        initialize_preserving_initial_joints(obj)
+                    else:
+                        obj.initialize()
 
     def _set_env_seed(self, env_id: int):
         if self._seeds_per_env is None:
@@ -314,8 +320,18 @@ class SceneManager:
             self._set_env_seed(env_id)
             self.reload_env_scene(env_id)
 
+        # reload_scene() calls post_init() before this loop, so a retained
+        # articulation may already have its original reset state. Preserve it
+        # even if the same wrapper is still in the pending list.
+        from robodojo_runtime.native_initial_joint_state import (
+            initialize_preserving_initial_joints, reuses_articulations,
+        )
+        reuse_articulations = reuses_articulations(self)
         for obj in self.pending_initialization:
-            obj.initialize()
+            if reuse_articulations and isinstance(obj, ArticulationObject):
+                initialize_preserving_initial_joints(obj)
+            else:
+                obj.initialize()
         self.pending_initialization.clear()
 
         self.sim.sim_step()
@@ -471,7 +487,29 @@ class SceneManager:
             env_id: ID of the environment to reset
         """
         if not self.setup_scene:
-            self.config[f"env{env_id}"] = self.layout_manager.load_saved_layout(env_id)
+            if getattr(self, "_native_benchmark_button_rebind", False):
+                from robodojo_runtime.native_button_rebind import apply, plan
+                paths, bindings = plan(self.config[f"env{env_id}"], self.layout_manager.saved_layouts[env_id],
+                                       self._articulation_objects[env_id])
+                config = self.layout_manager.load_saved_layout(env_id, articulation_paths=paths)
+                apply(bindings, config)
+                self.config[f"env{env_id}"] = config
+            elif getattr(self, "_native_benchmark_laptop_rebind", False):
+                from robodojo_runtime.native_laptop_rebind import apply, plan
+                paths, obj = plan(self.config[f"env{env_id}"], self.layout_manager.saved_layouts[env_id],
+                                  self._articulation_objects[env_id])
+                config = self.layout_manager.load_saved_layout(env_id, articulation_paths=paths)
+                apply(obj, config)
+                self.config[f"env{env_id}"] = config
+            elif getattr(self, "_native_benchmark_articulation_rebind", False):
+                from robodojo_runtime.native_articulation_rebind import apply, plan
+                paths, obj = plan(self.config[f"env{env_id}"], self.layout_manager.saved_layouts[env_id],
+                                  self._articulation_objects[env_id])
+                config = self.layout_manager.load_saved_layout(env_id, articulation_paths=paths)
+                apply(obj, config)
+                self.config[f"env{env_id}"] = config
+            else:
+                self.config[f"env{env_id}"] = self.layout_manager.load_saved_layout(env_id)
         self.reload_lights(env_id)
         self.reload_ground(env_id)
 
