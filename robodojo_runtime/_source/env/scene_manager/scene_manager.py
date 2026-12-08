@@ -918,7 +918,13 @@ class SceneManager:
                 if hasattr(obj, "prim_path") and is_prim_path_valid(obj.prim_path):
                     delete_prim(obj.prim_path)
         else:
-            if isinstance(obj, RigidObject) or isinstance(obj, GeometryObject):
+            if isinstance(obj, RigidObject):
+                # Hiding the root geometry does not disable nested colliders.
+                # Retire every CPU rigid before releasing its manager entry so
+                # an earlier layout cannot collide with the next one.
+                obj.park_for_reset()
+                obj.destroy()
+            elif isinstance(obj, GeometryObject):
                 obj.destroy()
             elif isinstance(obj, GarmentObject):
                 if hasattr(obj, "usd_prim_path") and is_prim_path_valid(obj.usd_prim_path):

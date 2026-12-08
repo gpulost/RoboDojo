@@ -162,6 +162,30 @@ def spawn_cold_bottles(scene, lane, layout):
     scene.pending_initialization.clear()
 
 
+def test_cpu_cleanup_parks_each_retired_rigid_without_touching_peer(scene):
+    spawn_cold_bottles(scene, 0, bottle_layout([1, 2], 0))
+    spawn_cold_bottles(scene, 1, bottle_layout([3], 0))
+    retiring = list(scene._rigid_and_dynamic_objects[0].values())
+    peer, = scene._rigid_and_dynamic_objects[1].values()
+    original_peer_position = peer.position.copy()
+    destroyed = []
+    for obj in retiring:
+        def destroy(obj=obj):
+            assert obj.position[2] >= 1000
+            assert obj.gravity is False
+            assert obj._rigid_prim_view is not None
+            assert obj.simulation is False
+            destroyed.append(obj.prim_path)
+        obj.destroy = destroy
+
+    scene.clear_scene_objects(0)
+
+    assert len(destroyed) == 2
+    assert not scene._rigid_and_dynamic_objects[0]
+    np.testing.assert_array_equal(peer.position, original_peer_position)
+    assert peer.gravity and scene._rigid_and_dynamic_objects[1]
+
+
 def test_native_instance_preserves_per_lane_body_and_material(scene, tmp_path):
     path = tmp_path / "Rigid" / "bottle" / "00002" / "object.usdz"
     path.parent.mkdir(parents=True)
