@@ -1145,8 +1145,10 @@ def test_publish_selected_articulations_to_usd_writes_parent_first_and_restores_
             self.path = prim_paths_expr
 
         def set_world_poses(self, positions=None, orientations=None, usd=False):
+            assert isinstance(positions, torch.Tensor) and isinstance(orientations, torch.Tensor)
             events.append(('usd_pose', getattr(self, 'path', 'view_root'), usd,
-                           np.asarray(positions).tolist(), np.asarray(orientations).tolist()))
+                           positions.detach().cpu().numpy().tolist(),
+                           orientations.detach().cpu().numpy().tolist()))
 
     prims_mod = ModuleType('isaacsim.core.prims')
     prims_mod.XFormPrim = FakeXFormPrim

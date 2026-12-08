@@ -580,6 +580,7 @@ def _publish_selected_articulations_to_usd(env, lanes):
 
     from isaacsim.core.prims import XFormPrim
     from omni.physx import get_physx_simulation_interface
+    import torch
     from robodojo_runtime.articulation_drives import read_drives, restore_drives
 
     restored = []
@@ -602,8 +603,8 @@ def _publish_selected_articulations_to_usd(env, lanes):
             zip(link_paths, link_transforms, strict=True),
             key=lambda item: item[0].count("/"),
         ):
-            pos = tf[:3].astype(np.float32).reshape(1, 3)
-            wxyz = tf[[6, 3, 4, 5]].astype(np.float32).reshape(1, 4)
+            pos = torch.as_tensor(tf[:3], dtype=root_pos.dtype, device=root_pos.device).reshape(1, 3)
+            wxyz = torch.as_tensor(tf[[6, 3, 4, 5]], dtype=root_ori.dtype, device=root_ori.device).reshape(1, 4)
             XFormPrim(prim_paths_expr=link_path).set_world_poses(positions=pos, orientations=wxyz, usd=True)
         restored.append((obj, view, physics_view, root_pos, root_ori, lin_vel, ang_vel, joint_pos, joint_vel, drives))
 
