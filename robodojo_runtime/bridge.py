@@ -73,6 +73,9 @@ def _native_benchmark_stream(config, n_envs):
             not enabled or n_envs != 1 or config.get("task_name") != "store_laptop_and_headphones"
             or articulation_rebind or button_rebind)):
         raise ValueError("native_benchmark_laptop_rebind requires the isolated standard laptop benchmark")
+    if "native_benchmark_articulation_readback" in config and (
+            type(config["native_benchmark_articulation_readback"]) is not bool or not articulation_rebind):
+        raise ValueError("native_benchmark_articulation_readback requires holder rebind and a boolean")
     laptop_readback = config.get("native_benchmark_laptop_readback", True)
     if type(laptop_readback) is not bool or ("native_benchmark_laptop_readback" in config and not laptop_rebind):
         raise ValueError("native_benchmark_laptop_readback requires the laptop benchmark")
@@ -607,7 +610,8 @@ class NativeEnv:
                     "error": f"{type(error).__name__}: {error}",
                 })
                 if retryable:
-                    if (self.task_config.get("native_benchmark_articulation_rebind", False)
+                    if ((self.task_config.get("native_benchmark_articulation_rebind", False)
+                            and self.task_config.get("native_benchmark_articulation_readback", True))
                             or (self.task_config.get("native_benchmark_button_rebind", False)
                                 and self.task_config.get("native_benchmark_button_readback", True))
                             or (self.task_config.get("native_benchmark_laptop_rebind", False)
@@ -675,7 +679,8 @@ class NativeEnv:
             "lane_episodes": [deepcopy(self._native_benchmark_episode)],
             "native_reset_attempts": deepcopy(getattr(self, "_native_benchmark_attempts", [])),
         }
-        if (self.task_config.get("native_benchmark_articulation_rebind", False)
+        if ((self.task_config.get("native_benchmark_articulation_rebind", False)
+                and self.task_config.get("native_benchmark_articulation_readback", True))
                 or (self.task_config.get("native_benchmark_button_rebind", False)
                     and self.task_config.get("native_benchmark_button_readback", True))
                 or (self.task_config.get("native_benchmark_laptop_rebind", False)

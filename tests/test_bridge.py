@@ -166,6 +166,33 @@ def _enable_native_benchmark(native, config):
     native.env.physics_interface = SimpleNamespace(get_overwrite_gpu_setting=lambda: 1)
 
 
+def test_holder_timing_disables_observer_without_changing_retry(native, monkeypatch):
+    from robodojo_runtime import native_articulation_rebind
+    unstable = install_unstable_error(monkeypatch)
+    config = {'random': True, 'task_name': 'fill_egg_holder', 'native_benchmark_episode_stream': True,
+              'layout_rng_seed': 128, 'native_benchmark_stability_attempts': 8,
+              'native_benchmark_articulation_rebind': True, 'native_benchmark_articulation_readback': False}
+    _enable_native_benchmark(native, config)
+    calls=[]
+    def setup():
+        calls.append(1)
+        if len(calls)==1:raise unstable('injected retry')
+    def forbidden(_):raise AssertionError('timing path must not perform readback')
+    monkeypatch.setattr(native_articulation_rebind,'snapshot',forbidden)
+    native.env.setup_scene=setup
+    native.reset()
+    topology=native.world_topology()[0]
+    assert [x['status'] for x in topology['native_reset_attempts']]==['rejected','accepted']
+    assert topology['native_articulation_binding']=='fill-egg-existing-holder-v1'
+    assert 'native_articulation_snapshot' not in topology
+    assert 'native_articulation_retry_snapshots' not in topology
+    assert native._native_benchmark_retry_snapshots==[]
+    with pytest.raises(ValueError,match='readback'):
+        bridge._native_benchmark_stream(dict(config,native_benchmark_articulation_readback='no'),1)
+    with pytest.raises(ValueError,match='readback'):
+        bridge._native_benchmark_stream(dict(config,native_benchmark_articulation_rebind=False),1)
+
+
 def test_native_benchmark_draws_match_real_direct_reset_and_metadata(native, monkeypatch):
     from robodojo_runtime import shared_world
 
@@ -488,6 +515,52 @@ def test_candidate_nonblocking_close_is_scoped_and_releases_scene(native, monkey
                       ("app", {"wait_for_replicator": False})]
     with pytest.raises(ValueError, match="requires fast_shutdown"):
         bridge.NativeEnv({}, candidate_nonblocking_close=True)
+
+
+def test_headless_stage_window_failure_still_closes_scene_and_app(native, monkeypatch):
+    events=[]
+    native.task_config={'native_benchmark_fast_close':True,'headless':True}
+    native._native_benchmark_rng=object()
+    native.env.sim=SimpleNamespace(close=lambda:events.append('scene'))
+    native.app=SimpleNamespace(close=lambda **kw:events.append('app'))
+    monkeypatch.setattr(native,'_close_capture_manager',lambda:None)
+    monkeypatch.setattr(native,'_stop_replicator',lambda **kw:None)
+    def fail():events.append('window');raise RuntimeError('window shutdown failed')
+    monkeypatch.setattr(native,'_close_headless_stage_window',fail)
+    with pytest.raises(RuntimeError,match='window shutdown failed'):native.close(False)
+    assert events==['window','scene','app']
+
+
+def test_headless_stage_window_and_scene_errors_preserve_both(native, monkeypatch):
+    native.task_config={'native_benchmark_fast_close':True,'headless':True};native._native_benchmark_rng=object()
+    def fail_window():raise RuntimeError('window shutdown failed')
+    def fail_scene():raise ValueError('scene shutdown failed')
+    native.env.sim=SimpleNamespace(close=fail_scene);native.app=SimpleNamespace(close=lambda **kw:None)
+    monkeypatch.setattr(native,'_close_capture_manager',lambda:None)
+    monkeypatch.setattr(native,'_stop_replicator',lambda **kw:None)
+    monkeypatch.setattr(native,'_close_headless_stage_window',fail_window)
+    with pytest.raises(ValueError,match='scene shutdown failed') as exc:native.close(False)
+    assert isinstance(exc.value.__context__,RuntimeError) and str(exc.value.__context__)=='window shutdown failed'
+
+
+@pytest.mark.parametrize('initial,disable_works', [(False,True),(True,True),(True,False)])
+def test_headless_stage_window_helper_checks_extension_state(monkeypatch, initial, disable_works):
+    from types import ModuleType
+    state={'enabled':initial,'calls':[]}
+    class Manager:
+        def is_extension_enabled(self,name):
+            assert name=='omni.kit.window.stage';return state['enabled']
+        def set_extension_enabled_immediate(self,name,value):
+            state['calls'].append((name,value))
+            if disable_works:state['enabled']=value
+    omni=ModuleType('omni');kit=ModuleType('omni.kit');app=ModuleType('omni.kit.app')
+    app.get_app=lambda:SimpleNamespace(get_extension_manager=lambda:Manager())
+    omni.kit=kit;kit.app=app
+    for name,module in [('omni',omni),('omni.kit',kit),('omni.kit.app',app)]:monkeypatch.setitem(sys.modules,name,module)
+    if initial and not disable_works:
+        with pytest.raises(RuntimeError,match='stage window'):bridge.NativeEnv._close_headless_stage_window()
+    else:bridge.NativeEnv._close_headless_stage_window()
+    assert state['calls']==([('omni.kit.window.stage',False)] if initial else [])
 
 
 def test_headless_stage_window_failure_still_closes_scene_and_app(native, monkeypatch):
