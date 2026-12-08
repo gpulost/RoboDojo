@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from robodojo_runtime.native_articulation_rebind import _identity
+from robodojo_runtime.parked_articulation_readback import parked_readback
 from robodojo_runtime.native_toaster_catalog import ToasterCatalog, record
 
 
@@ -150,7 +151,7 @@ class NativeToasterPool:
             pos=np.asarray(pos,dtype=float).reshape(-1);ori=np.asarray(ori,dtype=float).reshape(-1)
             if pos.shape!=(3,) or ori.shape!=(4,) or not np.isfinite(pos).all() or not np.isfinite(ori).all():
                 raise ValueError('Invalid pooled toaster pose')
-            if model!=self.active and pos[2]>-900.:raise ValueError('Inactive toaster is not parked')
+            parked=parked_readback(obj,model,pos) if model!=self.active else None
             prim=env.scene_manager.stage.GetPrimAtPath(path)
             image=UsdGeom.Imageable(prim)
             if not image:raise ValueError('Missing pooled toaster imageable')
@@ -158,7 +159,8 @@ class NativeToasterPool:
             if model!=self.active and visibility!='invisible':raise ValueError('Inactive toaster is visible')
             gravity=self.gravity.audit(obj,active=(model==self.active)) if model in self.ever_parked else None
             rows[str(model)]=dict(name=name,prim_path=path,active=(model==self.active),
-                                  pos=pos.tolist(),ori=ori.tolist(),gravity=gravity,visibility=visibility)
+                                  pos=pos.tolist(),ori=ori.tolist(),gravity=gravity,visibility=visibility,
+                                  parked_readback=parked)
         if int(env.sim.sim.current_time_step_index)!=tick:raise ValueError('Toaster pool readback advanced physics')
         return dict(physics_tick=tick,active=active,pool=rows,
                     gravity_schema_additions=deepcopy(self.gravity_schema_additions))

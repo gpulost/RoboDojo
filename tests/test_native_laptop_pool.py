@@ -29,6 +29,7 @@ class Actor:
     def set_linear_velocity(self,value):self.linear=np.asarray(value)
     def set_angular_velocity(self,value):self.angular=np.asarray(value)
     def set_joint_velocities(self,value):self.joint_velocity=np.asarray(value)
+    def get_linear_velocity(self):return self.linear
     def get_local_pose(self):return self.pos,np.array([1.,0.,0.,0.])
     def get_joint_positions(self):return np.array([0.])
     def get_joint_velocities(self):return np.array([0.])
