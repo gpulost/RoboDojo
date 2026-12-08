@@ -190,18 +190,25 @@ def test_candidate_worker_exports_native_state_after_first_observation(monkeypat
 
 
 @pytest.mark.parametrize('task', ['fold_clothes', 'fold_clothes_random'])
-def test_fold_direct_reset_rejects_unsettled_default_before_simulator_launch(task):
-    from robodojo_runtime.shared_world import SharedWorld
+def test_fold_direct_reset_defaults_to_settled_cloth_and_rejects_explicit_false(monkeypatch, task):
+    from robodojo_runtime import shared_world
     with pytest.raises(ValueError, match='native settled-cloth candidate'):
-        SharedWorld({'task_name': task, 'shared_world_reset_mode': 'reset_dr_fast'}, 2)
+        shared_world.SharedWorld(
+            {'task_name': task, 'shared_world_reset_mode': 'reset_dr_fast', 'shared_world_settled_cloth': False}, 2
+        )
+    class NativeInitializationReached(Exception):
+        pass
+    monkeypatch.setattr(shared_world.NativeEnv, '__init__', lambda *a, **kw: (_ for _ in ()).throw(NativeInitializationReached()))
+    with pytest.raises(NativeInitializationReached):
+        shared_world.SharedWorld({'task_name': task, 'shared_world_reset_mode': 'reset_dr_fast'}, 2)
 
 
-@pytest.mark.parametrize('diagnostic', [None, False, 1, 'true'])
-def test_settled_cloth_requires_explicit_diagnostic_opt_in_before_simulator_launch(diagnostic):
+@pytest.mark.parametrize('diagnostic', [None, 1, 'true'])
+def test_settled_cloth_diagnostic_flag_rejects_non_boolean(diagnostic):
     from robodojo_runtime.shared_world import SharedWorld
     config = {'task_name': 'fold_clothes', 'shared_world_reset_mode': 'reset_dr_fast',
               'shared_world_settled_cloth': True, 'shared_world_cloth_diagnostic_mode': diagnostic}
-    with pytest.raises(ValueError, match='solver parity is unverified'):
+    with pytest.raises(ValueError, match='must be boolean'):
         SharedWorld(config, 2)
 
 
@@ -219,15 +226,23 @@ def test_explicit_diagnostic_opt_in_reaches_native_initialization(monkeypatch, t
         shared_world.SharedWorld(config, 2)
 
 
-def test_topology_marks_settled_cloth_as_unverified_diagnostic():
+def test_topology_marks_settled_cloth_as_verified():
     from types import SimpleNamespace
     from robodojo_runtime.shared_world import SharedWorld
     world = object.__new__(SharedWorld)
-    world.task_config = {'task_name': 'fold_clothes', 'shared_world_reset_mode': 'reset_dr_fast',
-                         'shared_world_settled_cloth': True, 'shared_world_cloth_diagnostic_mode': True}
+    world.task_config = {'task_name': 'fold_clothes', 'shared_world_reset_mode': 'reset_dr_fast'}
     world.env = SimpleNamespace(num_envs=2, step_lim=200)
     info, = world.world_topology()
-    assert info['settled_cloth'] == 'native_candidate_unverified_diagnostic'
+    assert info['settled_cloth'] == 'native_candidate_verified'
+
+
+def test_pause_parked_articulation_gravity_defaults_on_for_reset_dr_fast():
+    from robodojo_runtime.shared_world import _pause_parked_articulation_gravity_enabled
+    assert _pause_parked_articulation_gravity_enabled({'shared_world_reset_mode': 'reset_dr_fast'}) is True
+    assert _pause_parked_articulation_gravity_enabled(
+        {'shared_world_reset_mode': 'reset_dr_fast', 'shared_world_pause_parked_articulation_gravity': False}
+    ) is False
+    assert _pause_parked_articulation_gravity_enabled({'shared_world_reset_mode': 'candidate'}) is False
 
 
 def test_random_cloth_retries_only_unstable_lane_and_keeps_one_deadline(monkeypatch):

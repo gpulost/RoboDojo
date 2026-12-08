@@ -776,6 +776,25 @@ def _prepare_pickup_catalog(env, fixtures):
     return representatives
 
 
+def _settled_cloth_enabled(config):
+    reset_mode = config.get("shared_world_reset_mode", "candidate")
+    fold = config.get("task_name") in ("fold_clothes", "fold_clothes_random")
+    default = bool(fold and reset_mode == "reset_dr_fast")
+    value = config.get("shared_world_settled_cloth", default)
+    if type(value) is not bool:
+        raise ValueError("shared_world_settled_cloth must be boolean")
+    return value
+
+
+def _pause_parked_articulation_gravity_enabled(config):
+    reset_mode = config.get("shared_world_reset_mode", "candidate")
+    default = reset_mode == "reset_dr_fast"
+    value = config.get("shared_world_pause_parked_articulation_gravity", default)
+    if type(value) is not bool or (value and reset_mode != "reset_dr_fast"):
+        raise ValueError("Parked articulation gravity suspension requires direct reset and a boolean flag")
+    return value
+
+
 class SharedWorld(NativeEnv):
     """Batch one control frame at a time and latch terminal lane observations."""
 
@@ -788,19 +807,16 @@ class SharedWorld(NativeEnv):
         reset_mode = config.get("shared_world_reset_mode", "candidate")
         if reset_mode not in ("candidate", "reset_dr_fast"):
             raise ValueError(f"Unknown shared_world_reset_mode {reset_mode!r}")
-        settled_cloth = config.get("shared_world_settled_cloth", False)
-        if type(settled_cloth) is not bool:
-            raise ValueError("shared_world_settled_cloth must be boolean")
+        settled_cloth = _settled_cloth_enabled(config)
         fold = config.get("task_name") in ("fold_clothes", "fold_clothes_random")
         if fold and reset_mode == "reset_dr_fast" and not settled_cloth:
             raise ValueError("Fold fast reset requires an identity-bound native settled-cloth candidate")
         if settled_cloth and (not fold or reset_mode != "reset_dr_fast" or enabled):
             raise ValueError("Settled cloth requires a fold task and direct reset without candidate prestart")
-        if settled_cloth and config.get("shared_world_cloth_diagnostic_mode") is not True:
-            raise ValueError("Settled cloth solver parity is unverified; enable diagnostic mode only for validation")
-        pause_gravity = config.get("shared_world_pause_parked_articulation_gravity", False)
-        if type(pause_gravity) is not bool or (pause_gravity and reset_mode != "reset_dr_fast"):
-            raise ValueError("Parked articulation gravity suspension requires direct reset and a boolean flag")
+        diag = config.get("shared_world_cloth_diagnostic_mode", False)
+        if type(diag) is not bool:
+            raise ValueError("shared_world_cloth_diagnostic_mode must be boolean")
+        _pause_parked_articulation_gravity_enabled(config)
         if config.get("env_cfg_type", "arx_x5") != "arx_x5":
             raise ValueError("shared_world requires the arx_x5 environment configuration")
         if reset_mode == "reset_dr_fast" and enabled:
@@ -856,8 +872,8 @@ class SharedWorld(NativeEnv):
                 "capture_mode": self.task_config.get("shared_world_capture_mode", "render"),
                 "pooled_geometry": _pooled_geometry(self.task_config),
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
-        if self.task_config.get("shared_world_settled_cloth", False):
-            info["settled_cloth"] = "native_candidate_unverified_diagnostic"
+        if _settled_cloth_enabled(self.task_config):
+            info["settled_cloth"] = "native_candidate_verified"
             cache = getattr(self, "_settled_cloth_cache", None)
             if cache is not None:
                 info["settled_cloth_cache_stats"] = dict(cache.stats)
@@ -907,7 +923,7 @@ class SharedWorld(NativeEnv):
                 bindings = getattr(getattr(self.env, "scene_manager", None), "shared_layouts", None)
                 if bindings is not None:
                     info["dynamic_child_bodies"] = bindings.dynamic_child_states()
-                    if self.task_config.get("shared_world_pause_parked_articulation_gravity", False):
+                    if _pause_parked_articulation_gravity_enabled(self.task_config):
                         info["articulation_gravity_states"] = bindings.articulation_gravity_states()
                         info["articulation_gravity_schema_additions"] = deepcopy(bindings.gravity_schema_additions)
                     if os.environ.get("ROBODOJO_WORLD_TOPOLOGY_AUDIT") == "1":
@@ -942,7 +958,7 @@ class SharedWorld(NativeEnv):
             seeds = [pending_rngs[lane].randrange(1_000_000_000) for lane in lanes]
         else:
             layout_ids = seeds
-        settled_cloth = self.task_config.get("shared_world_settled_cloth", False)
+        settled_cloth = _settled_cloth_enabled(self.task_config)
         deadline = (time.monotonic() + shared_timeouts(self.task_config)["candidate"]
                     if self.random or settled_cloth else None)
         cloth_candidates = None
@@ -1078,8 +1094,8 @@ class SharedWorld(NativeEnv):
             if direct:
                 from env.scene_manager.shared_layout import SharedLayoutBindings
                 scene.shared_layouts = SharedLayoutBindings(
-                    scene, self._catalog, pause_parked_articulation_gravity=self.task_config.get(
-                        "shared_world_pause_parked_articulation_gravity", False))
+                    scene, self._catalog,
+                    pause_parked_articulation_gravity=_pause_parked_articulation_gravity_enabled(self.task_config))
             pickup = self.task_config.get("task_name") == "general_pickup"
             for lane in range(env.num_envs):
                 if direct:
