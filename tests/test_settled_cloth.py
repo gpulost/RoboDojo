@@ -293,3 +293,14 @@ def test_cloth_candidate_cleanup_failure_invalidates_world(monkeypatch):
     with pytest.raises(shared_world._CandidateCleanupError):
         world.reset([0], [0])
     assert not world._usable
+
+
+def test_validate_lane_pose_normalizes_and_rejects_bad_inputs():
+    from robodojo_runtime.settled_cloth import validate_lane_pose
+    pos, ori = validate_lane_pose([0.026, -0.14, 0.784], [2.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(pos, [0.026, -0.14, 0.784], atol=1e-6)
+    np.testing.assert_allclose(ori, [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+    with pytest.raises(ValueError, match='finite 3D position'):
+        validate_lane_pose([0.0, float('nan'), 0.0], [1.0, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match='degenerate'):
+        validate_lane_pose([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])

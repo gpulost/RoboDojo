@@ -103,6 +103,17 @@ def _inputs(points, velocities, frame, origin):
     return points, velocities, frame, origin
 
 
+def validate_lane_pose(pos, ori):
+    pos = np.asarray(pos, dtype=np.float64)
+    ori = np.asarray(ori, dtype=np.float64)
+    if pos.shape != (3,) or ori.shape != (4,) or not np.isfinite(pos).all() or not np.isfinite(ori).all():
+        raise ValueError("Cloth snapshot lane pose must be finite 3D position and 4D quaternion")
+    norm = float(np.linalg.norm(ori))
+    if not np.isfinite(norm) or norm < 1e-6:
+        raise ValueError("Cloth snapshot lane orientation quaternion is degenerate")
+    return pos.astype(np.float32), (ori / norm).astype(np.float32)
+
+
 def to_lane_state(points, velocities, frame, origin):
     points, velocities, frame, origin = _inputs(points, velocities, frame, origin)
     return {"positions": points @ frame[:3, :3] + frame[3, :3] - origin,

@@ -229,8 +229,8 @@ class SharedLayoutBindings:
                 else:
                     if kind == "Garment":
                         pos, rot = obj.get_world_pose()
-                        expected_pos = np.asarray(obj.init_pos) + obj.env_origin
-                        expected_rot = obj.init_ori
+                        expected_pos = np.asarray(getattr(obj, "_reset_pos", obj.init_pos)) + obj.env_origin
+                        expected_rot = getattr(obj, "_reset_ori", obj.init_ori)
                         mesh = UsdGeom.Mesh.Get(obj.stage, obj.mesh_prim_path)
                         expected_points = getattr(obj, "_reset_points", obj.initial_points_positions)
                         checks.append(("mesh_points", mesh.GetPointsAttr().Get(), expected_points))

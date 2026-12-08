@@ -13,7 +13,7 @@ from pxr import PhysxSchema, Usd, UsdGeom, UsdShade, Vt
 import torch
 
 from robodojo_runtime.cloth_state import verify_particle_placement
-from robodojo_runtime.settled_cloth import file_sha256, to_lane_state, to_mesh_state
+from robodojo_runtime.settled_cloth import file_sha256, to_lane_state, to_mesh_state, validate_lane_pose
 
 from robodojo_runtime.mdl_material import bind_verified_material, referenced_material_prim
 
@@ -274,6 +274,8 @@ class GarmentObject(SingleClothPrim):
         if pooled:
             # A previous lane may have used a settled candidate. Revert to the
             # normal authored state unless the caller installs a new snapshot.
+            self._reset_pos = np.array(self.init_pos, dtype=np.float32)
+            self._reset_ori = np.array(self.init_ori, dtype=np.float32)
             self._reset_points = self._authored_points.copy()
             self._reset_velocities = np.zeros_like(self._authored_points)
             self.set_particle_simulation(False)
@@ -291,18 +293,24 @@ class GarmentObject(SingleClothPrim):
             self.set_particle_simulation(True)
 
     def _set_saved_frame(self):
-        position = np.array(self.init_pos, dtype=np.float32) + self.env_origin
-        self.set_world_pose(position, self.init_ori)
+        base_pos = getattr(self, "_reset_pos", self.init_pos)
+        base_ori = getattr(self, "_reset_ori", self.init_ori)
+        position = np.array(base_pos, dtype=np.float32) + self.env_origin
+        self.set_world_pose(position, base_ori)
         self.set_local_scale(self.init_scale)
 
     def _write_rest_points(self, mesh):
         points = getattr(self, "_reset_points", self._authored_points)
         velocities = getattr(self, "_reset_velocities", np.zeros_like(points))
-        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(points))
+        vec_points = Vt.Vec3fArray.FromNumpy(points)
+        mesh.GetPointsAttr().Set(vec_points)
         mesh.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocities))
+        extent = UsdGeom.Mesh.ComputeExtent(vec_points)
+        if extent is not None:
+            mesh.CreateExtentAttr().Set(extent)
 
     def export_settled_particles(self):
-        """Read native CPU-PhysX mesh and velocity without stepping the scene."""
+        """Read native CPU-PhysX mesh, pose, and velocity without stepping the scene."""
         if self._device != "cpu":
             raise RuntimeError("Settled cloth export requires CPU PhysX")
         mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
@@ -311,16 +319,29 @@ class GarmentObject(SingleClothPrim):
             raise RuntimeError("Native cloth particles or velocities are unavailable")
         frame = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
         snapshot = to_lane_state(points, velocities, frame, self.env_origin)
+        pos_world, ori_world = self.get_world_pose()
+        pos_arr = np.asarray(pos_world.detach().cpu().numpy() if hasattr(pos_world, "detach") else pos_world, dtype=np.float64)
+        ori_arr = np.asarray(ori_world.detach().cpu().numpy() if hasattr(ori_world, "detach") else ori_world, dtype=np.float64)
+        lane_pos, lane_ori = validate_lane_pose(pos_arr - self.env_origin, ori_arr)
+        snapshot["lane_pose_pos"] = lane_pos.tolist()
+        snapshot["lane_pose_ori"] = lane_ori.tolist()
         snapshot["garment_asset_sha256"] = file_sha256(self.usd_path)
         return snapshot
 
     def install_settled_particles(self, snapshot):
-        """Write only this pooled cloth's particles; do not step the World."""
+        """Write only this pooled cloth's settled pose and particles; do not step the World."""
         if self._device != "cpu" or not hasattr(self, "_authored_points"):
             raise RuntimeError("Settled cloth restore requires a pooled CPU-PhysX garment")
         if snapshot.get("garment_asset_sha256") != file_sha256(self.usd_path):
             raise RuntimeError("Native and resident garment assets differ")
         mesh = UsdGeom.Mesh.Get(self.stage, self.mesh_prim_path)
+        if "lane_pose_pos" in snapshot or "lane_pose_ori" in snapshot:
+            if "lane_pose_pos" not in snapshot or "lane_pose_ori" not in snapshot:
+                raise ValueError("Cloth snapshot must include both lane_pose_pos and lane_pose_ori")
+            self._reset_pos, self._reset_ori = validate_lane_pose(snapshot["lane_pose_pos"], snapshot["lane_pose_ori"])
+        else:
+            self._reset_pos = np.array(self.init_pos, dtype=np.float32)
+            self._reset_ori = np.array(self.init_ori, dtype=np.float32)
         self._set_saved_frame()
         frame = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mesh.GetPrim()))
         restored = to_mesh_state(snapshot, frame, self.env_origin)
