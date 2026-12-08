@@ -13,6 +13,9 @@ def _copy_initial(initial):
 
 def initialize_preserving_initial_joints(obj):
     """Reinitialize the view without recapturing an earlier episode's joints."""
+    # Reused actors must restore their original joint velocity and drive state as
+    # well as position. ArticulationObject.initialize captures drives once.
+    obj._restore_initial_joint_dynamics = True
     initial = getattr(obj, 'initial_joint_positions', None)
     if initial is None:
         obj.initialize()
@@ -25,3 +28,12 @@ def initialize_preserving_initial_joints(obj):
         obj.initialize()
     finally:
         obj.initial_joint_positions = saved
+
+
+def reuses_articulations(scene):
+    """Whether native benchmark scene binding retains articulation wrappers."""
+    return any(getattr(scene, name, False) for name in (
+        "_native_benchmark_articulation_rebind", "_native_benchmark_button_rebind",
+        "_native_benchmark_swap_button_rebind", "_native_benchmark_laptop_rebind",
+        "_native_benchmark_toaster_rebind", "_native_benchmark_toaster_pool",
+        "_native_benchmark_laptop_pool"))
