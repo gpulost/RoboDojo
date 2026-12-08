@@ -30,6 +30,12 @@ class SharedLayoutBindings:
         self.fixtures = [{} for _ in range(scene.num_envs)]
         self.active = [set() for _ in range(scene.num_envs)]
         self.active_fixtures = [{} for _ in range(scene.num_envs)]
+        self.gravity_schema_additions = [[] for _ in range(scene.num_envs)]
+
+    def prepare_gravity_before_play(self, lane):
+        if self.parked_articulation_gravity is not None:
+            from robodojo_runtime.parked_articulation_gravity import prepare_gravity_schema_before_play
+            self.gravity_schema_additions[lane] = prepare_gravity_schema_before_play(self.scene, lane)
 
     def spawn_fixtures(self, lane):
         """Create all colliders before the resident PhysX scene starts."""

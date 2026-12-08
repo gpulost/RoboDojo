@@ -160,6 +160,7 @@ class SceneManager:
                 # CPU initialize deliberately defers rigid and geometry objects.
                 if hasattr(self, "shared_layouts"):
                     self.spawn_scene_objects(lane)
+                    self.shared_layouts.prepare_gravity_before_play(lane)
                     self.shared_layouts.spawn_fixtures(lane)
                     continue
                 self.spawn_scene_objects(lane, exclude_types=["articulation"])

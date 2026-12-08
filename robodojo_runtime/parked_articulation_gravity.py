@@ -8,6 +8,44 @@ from pxr import Usd, UsdPhysics
 import torch
 
 
+def prepare_gravity_schema_before_play(scene, lane):
+    """Establish the schema's false fallback on otherwise unconfigured rigid links.
+
+    This is an opt-in scene change: it must run before the first PhysX play.
+    Existing authored gravity values are never rewritten.
+    """
+    from pxr import PhysxSchema
+
+    missing=[]
+    for obj in scene._articulation_objects[lane].values():
+        root=scene.stage.GetPrimAtPath(obj.usd_prim_path)
+        if not root or not root.IsValid():
+            raise RuntimeError('Missing articulation root for gravity schema preparation')
+        links=0
+        for prim in Usd.PrimRange(root):
+            if not prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                continue
+            links+=1
+            attr=prim.GetAttribute('physxRigidBody:disableGravity')
+            value=attr.Get() if attr else None
+            if attr and type(value) is bool and not attr.GetNumTimeSamples():
+                continue
+            if ((attr and attr.GetNumTimeSamples()) or prim.IsInstanceProxy()
+                    or prim.HasAPI(PhysxSchema.PhysxRigidBodyAPI)):
+                raise RuntimeError(f'Invalid articulation gravity state: {prim.GetPath()}')
+            missing.append(prim)
+        if not links:
+            raise RuntimeError('No rigid links in pooled articulation')
+    added=[]
+    for prim in missing:
+        api=PhysxSchema.PhysxRigidBodyAPI.Apply(prim)
+        attr=api.GetDisableGravityAttr() if api else None
+        if not attr or attr.Get() is not False or attr.GetNumTimeSamples():
+            raise RuntimeError(f'Could not establish gravity schema fallback: {prim.GetPath()}')
+        added.append(str(prim.GetPath()))
+    return added
+
+
 class ParkedArticulationGravity:
     def __init__(self):
         self._parked = {}
