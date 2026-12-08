@@ -32,6 +32,18 @@ def test_failed_reinitialization_preserves_previous_state():
     assert actor.initial_joint_positions.tolist()==[.2]
 
 
+@pytest.mark.parametrize('make', [lambda v:np.array(v,dtype=np.float32),lambda v:torch.tensor(v,dtype=torch.float32)])
+def test_first_capture_does_not_alias_mutable_getter_buffer(make):
+    class Actor:
+        def __init__(self):self.current=make([.2])
+        def initialize(self):self.initial_joint_positions=self.current
+    actor=Actor();initialize_preserving_initial_joints(actor)
+    actor.current[0]=.9
+    assert float(actor.initial_joint_positions[0])==pytest.approx(.2,abs=1e-6)
+    initialize_preserving_initial_joints(actor)
+    assert float(actor.initial_joint_positions[0])==pytest.approx(.2,abs=1e-6)
+
+
 @pytest.mark.parametrize('flag', [None,'_native_benchmark_articulation_rebind',
     '_native_benchmark_button_rebind','_native_benchmark_swap_button_rebind',
     '_native_benchmark_laptop_rebind','_native_benchmark_toaster_rebind',
