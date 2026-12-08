@@ -264,6 +264,11 @@ class SceneManager:
         Initialize objects created in the initialize() method here.
         For CUDA devices, initialize rigid and articulation objects here.
         """
+        reuse_articulations = any(getattr(self, name, False) for name in (
+            "_native_benchmark_articulation_rebind", "_native_benchmark_button_rebind",
+            "_native_benchmark_swap_button_rebind", "_native_benchmark_laptop_rebind",
+            "_native_benchmark_toaster_rebind", "_native_benchmark_toaster_pool",
+            "_native_benchmark_laptop_pool"))
         for env_id in range(self.num_envs):
             # Initialize rigid and articulation objects
             for obj_dict in [
@@ -271,7 +276,11 @@ class SceneManager:
                 self._articulation_objects[env_id],
             ]:
                 for obj in obj_dict.values():
-                    obj.initialize()
+                    if reuse_articulations and obj_dict is self._articulation_objects[env_id]:
+                        from robodojo_runtime.native_initial_joint_state import initialize_preserving_initial_joints
+                        initialize_preserving_initial_joints(obj)
+                    else:
+                        obj.initialize()
         pool = getattr(self, "_native_benchmark_toaster_pool", None)
         if pool is not None and pool.phase == "spawned":
             pool.finish_initialization(self)
