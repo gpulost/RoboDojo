@@ -23,6 +23,7 @@ class NativeToasterPool:
         self.gravity=None
         self.ever_parked=set()
         self.gravity_schema_additions={}
+        self.parked_at_tick={}
         self.phase='new'
 
     @staticmethod
@@ -88,20 +89,20 @@ class NativeToasterPool:
         for model,(_,name,obj) in self.objects.items():
             if model==self.active:continue
             self.gravity.park(obj);self.ever_parked.add(model)
-            self._place_parked(model,obj)
+            self._place_parked(scene,model,obj)
             self._visibility(scene,obj,False)
             if collection.pop(name,None) is not obj:raise ValueError('Inactive toaster registry changed')
             scene.pending_initialization[:]=[x for x in scene.pending_initialization if x is not obj]
         self.phase='ready'
 
-    @staticmethod
-    def _place_parked(model,obj):
+    def _place_parked(self,scene,model,obj):
         """Keep an inactive live articulation outside the working scene."""
         far=np.array([0.,0.,-1000.-10.*model],dtype=np.float32)
         obj.set_world_pose(position=far+obj.env_origin.detach().cpu().numpy())
         obj.set_linear_velocity(torch.zeros(3,dtype=torch.float32))
         obj.set_angular_velocity(torch.zeros(3,dtype=torch.float32))
         obj.set_joint_velocities(torch.zeros_like(torch.as_tensor(obj.initial_joint_positions)))
+        self.parked_at_tick[model]=int(scene.sim.sim.current_time_step_index)
 
     def repark_inactive(self,scene):
         """Reassert parking after the native simulation reset, without stepping."""
@@ -109,7 +110,7 @@ class NativeToasterPool:
         for model,(_,_,obj) in self.objects.items():
             if model==self.active:continue
             self.gravity.audit(obj,active=False)
-            self._place_parked(model,obj)
+            self._place_parked(scene,model,obj)
             self._visibility(scene,obj,False)
 
     def bind_layout(self,scene,lane):
@@ -129,7 +130,7 @@ class NativeToasterPool:
         if target!=old:
             old_obj=self.objects[old][2]
             self.gravity.park(old_obj);self.ever_parked.add(old)
-            self._place_parked(old,old_obj)
+            self._place_parked(scene,old,old_obj)
             self._visibility(scene,old_obj,False)
             self.gravity.activate(obj)
             self._visibility(scene,obj,obj.visual_cfg.get('visible',True))
@@ -151,7 +152,10 @@ class NativeToasterPool:
             pos=np.asarray(pos,dtype=float).reshape(-1);ori=np.asarray(ori,dtype=float).reshape(-1)
             if pos.shape!=(3,) or ori.shape!=(4,) or not np.isfinite(pos).all() or not np.isfinite(ori).all():
                 raise ValueError('Invalid pooled toaster pose')
-            parked=parked_readback(obj,model,pos) if model!=self.active else None
+            if model!=self.active:
+                world_pos,_=obj.get_world_pose()
+                parked=parked_readback(obj,model,world_pos,tick,self.parked_at_tick[model])
+            else:parked=None
             prim=env.scene_manager.stage.GetPrimAtPath(path)
             image=UsdGeom.Imageable(prim)
             if not image:raise ValueError('Missing pooled toaster imageable')
