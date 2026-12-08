@@ -846,6 +846,7 @@ class SharedWorld(NativeEnv):
                     info["dynamic_child_bodies"] = bindings.dynamic_child_states()
                     if self.task_config.get("shared_world_pause_parked_articulation_gravity", False):
                         info["articulation_gravity_states"] = bindings.articulation_gravity_states()
+                        info["articulation_gravity_schema_additions"] = deepcopy(bindings.gravity_schema_additions)
                     if os.environ.get("ROBODOJO_WORLD_TOPOLOGY_AUDIT") == "1":
                         from .topology_audit import lane_state
                         info["lane_state_audit"] = [lane_state(self, lane) for lane in range(self.env.num_envs)]
@@ -1240,8 +1241,11 @@ class SharedWorld(NativeEnv):
                 ]
             for lane in active:
                 env.take_action_cnt[lane] += 1
+            from robodojo_runtime.toast_cuda700_trace import record as trace_toast_frame
+            trace_toast_frame(env, 'frame_before')
             with phase("world.apply_targets"):
                 env.apply_targets(controls, active)
+            trace_toast_frame(env, 'frame_after')
             with phase("world.reward_queries"):
                 frame_rewards = env.reward_manager.get_reward(final_check=True, env_idx_list=active)
                 # NativeEnv's success query also evaluates final checks.
