@@ -724,6 +724,9 @@ class SharedWorld(NativeEnv):
                 bindings = getattr(getattr(self.env, "scene_manager", None), "shared_layouts", None)
                 if bindings is not None:
                     info["dynamic_child_bodies"] = bindings.dynamic_child_states()
+                    if os.environ.get("ROBODOJO_FAST_JOINT_AUDIT") == "1":
+                        from .fast_joint_audit import read_active_joints
+                        info["fast_joint_audit"] = read_active_joints(self.env, bindings)
                     if self.task_config.get("shared_world_pause_parked_articulation_gravity", False):
                         info["articulation_gravity_states"] = bindings.articulation_gravity_states()
                     if os.environ.get("ROBODOJO_WORLD_TOPOLOGY_AUDIT") == "1":
