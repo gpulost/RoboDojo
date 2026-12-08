@@ -333,3 +333,70 @@ def test_compute_smooth_normals_supports_interpolations_orientation_and_polygons
         compute_smooth_normals(points, tri_counts, tri_indices, interpolation='invalid')
     with pytest.raises(ValueError, match='out-of-range'):
         compute_smooth_normals(points, [3], [0, 1, 9], interpolation='vertex')
+
+
+def test_snapshot_config_identity_ignores_runtime_paths_and_binds_physics():
+    from robodojo_runtime.settled_cloth import snapshot_config_identity
+    a = {
+        'task_name': 'fold_clothes', 'env_cfg_type': 'arx_x5', 'action_dims': [6, 6, 1, 1],
+        'save_dir': '/tmp/run_a', 'cuda_device': 0, 'eval_seed': 1, 'layout_rng_seed': 42,
+        'headless': True, 'max_episode_steps': 10, 'shared_world': True,
+        'shared_world_lanes_per_world': 2, 'shared_world_cloth_cache_dir': '/tmp/cache_a',
+        'rigid_mass_profiles': {'box': 1.0},
+    }
+    b = {
+        'task_name': 'fold_clothes', 'env_cfg_type': 'arx_x5', 'action_dims': [6, 6, 1, 1],
+        'save_dir': '/tmp/run_b', 'cuda_device': 3, 'eval_seed': 99, 'layout_rng_seed': 7,
+        'headless': False, 'max_episode_steps': 500, 'shared_world': False,
+        'shared_world_lanes_per_world': 8, 'shared_world_cloth_cache_dir': '/tmp/cache_b',
+        'rigid_mass_profiles': {'box': 1.0},
+    }
+    assert snapshot_config_identity(a) == snapshot_config_identity(b)
+    b['rigid_mass_profiles']['box'] = 2.0
+    assert snapshot_config_identity(a) != snapshot_config_identity(b)
+
+
+def test_disk_backed_snapshot_cache_roundtrip_and_tamper_detection(tmp_path):
+    cache_dir = tmp_path / 'settled-cache'
+    key = 'c' * 64
+    state = (
+        {(None, 'Clutter', 'card', 1): (
+            np.array([0.1, 0.2, 0.3], dtype=np.float32),
+            np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            np.zeros(3, dtype=np.float32),
+            np.zeros(3, dtype=np.float32),
+        )},
+        [(np.arange(13, dtype=np.float32), np.zeros(7, dtype=np.float32))],
+        [(np.array([0.0, 0.0, 1.0], dtype=np.float32), np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))],
+    )
+    cloth = {
+        'positions': np.array([[0.0, 0.0, 0.8], [0.1, 0.0, 0.8]], dtype=np.float64),
+        'velocities': np.zeros((2, 3), dtype=np.float64),
+        'lane_pose_pos': [0.02, -0.14, 0.78],
+        'lane_pose_ori': [1.0, 0.0, 0.0, 0.0],
+        'garment_asset_sha256': 'd' * 64,
+    }
+    candidate = (state, 'fold the shirt', cloth, key)
+
+    writer = SnapshotCache(limit=4, cache_dir=cache_dir)
+    assert writer.get(key) is None
+    assert writer.stats['misses'] == 1
+    writer.put(key, candidate)
+    assert writer.stats['writes_disk'] == 1
+
+    reader = SnapshotCache(limit=4, cache_dir=cache_dir)
+    loaded = reader.get(key)
+    assert loaded is not None and reader.stats['hits_disk'] == 1
+    assert loaded[1] == 'fold the shirt' and loaded[3] == key
+    assert list(loaded[0][0].keys()) == [(None, 'Clutter', 'card', 1)]
+    np.testing.assert_array_equal(loaded[2]['positions'], cloth['positions'])
+    assert loaded[2]['lane_pose_pos'] == cloth['lane_pose_pos']
+    # Second read hits in-memory LRU
+    assert reader.get(key) is not None and reader.stats['hits_memory'] == 1
+
+    # Tampering with NPZ fails closed
+    npz_path = cache_dir / key[:2] / f'{key}.npz'
+    npz_path.write_bytes(npz_path.read_bytes() + b'corrupt')
+    reader2 = SnapshotCache(limit=4, cache_dir=cache_dir)
+    with pytest.raises(ValueError, match='SHA256 mismatch'):
+        reader2.get(key)

@@ -12,7 +12,9 @@ from copy import deepcopy
 from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path
+import secrets
 
 import numpy as np
 
@@ -64,6 +66,17 @@ def runtime_fingerprint():
     return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+_NON_PHYSICS_CONFIG_KEYS = frozenset({
+    "save_dir",
+    "cuda_device",
+    "eval_seed",
+    "layout_rng_seed",
+    "layout_rng_lane_offset",
+    "headless",
+    "max_episode_steps",
+})
+
+
 def native_candidate_config(config):
     """Use the actual native path, preserving asset and non-shared physics settings."""
     if config.get("task_name") not in ("fold_clothes", "fold_clothes_random"):
@@ -71,6 +84,14 @@ def native_candidate_config(config):
     candidate = {key: deepcopy(value) for key, value in config.items() if not key.startswith("shared_world")}
     candidate["shared_world"] = False
     candidate["random"] = False  # layout and simulation seed are supplied explicitly
+    return candidate
+
+
+def snapshot_config_identity(config):
+    """Return the physics- and scene-relevant native config subset for snapshot caching."""
+    candidate = native_candidate_config(config)
+    for key in _NON_PHYSICS_CONFIG_KEYS:
+        candidate.pop(key, None)
     return candidate
 
 
@@ -181,23 +202,163 @@ def compute_smooth_normals(points, face_vertex_counts, face_vertex_indices,
     raise ValueError(f"Unsupported USD normals interpolation: {interpolation}")
 
 
+_SNAPSHOT_DISK_SCHEMA = "robodojo-settled-cloth-snapshot-v1"
+
+
+def _encode_body_key(value):
+    if isinstance(value, tuple):
+        return {"__tuple__": [_encode_body_key(item) for item in value]}
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise ValueError(f"Unsupported rigid body key element in settled snapshot: {type(value).__name__}")
+
+
+def _decode_body_key(value):
+    if isinstance(value, dict) and list(value.keys()) == ["__tuple__"]:
+        return tuple(_decode_body_key(item) for item in value["__tuple__"])
+    return value
+
+
+def _write_candidate_disk(cache_dir: Path, key: str, candidate):
+    if not isinstance(candidate, tuple) or len(candidate) != 4 or candidate[3] != key:
+        raise ValueError("Disk-backed settled cloth cache requires a verified 4-tuple candidate")
+    state, instruction, cloth_snapshot, _ = candidate
+    if not isinstance(state, tuple) or len(state) != 3 or not isinstance(instruction, str) or not isinstance(cloth_snapshot, dict):
+        raise ValueError("Settled cloth candidate payload structure is invalid")
+    bodies, robots, cameras = state
+    arrays = {
+        "cloth_positions": np.asarray(cloth_snapshot["positions"]),
+        "cloth_velocities": np.asarray(cloth_snapshot["velocities"]),
+    }
+    body_keys = []
+    body_part_counts = []
+    for index, (body_key, parts) in enumerate(sorted(bodies.items(), key=lambda item: repr(item[0]))):
+        body_keys.append(_encode_body_key(body_key))
+        body_part_counts.append(len(parts))
+        for part_idx, arr in enumerate(parts):
+            arrays[f"body_{index}_{part_idx}"] = np.asarray(arr)
+    robot_part_counts = []
+    for index, parts in enumerate(robots):
+        robot_part_counts.append(len(parts))
+        for part_idx, arr in enumerate(parts):
+            arrays[f"robot_{index}_{part_idx}"] = np.asarray(arr)
+    camera_part_counts = []
+    for index, parts in enumerate(cameras):
+        camera_part_counts.append(len(parts))
+        for part_idx, arr in enumerate(parts):
+            arrays[f"camera_{index}_{part_idx}"] = np.asarray(arr)
+
+    cloth_meta = {k: v for k, v in cloth_snapshot.items() if k not in ("positions", "velocities")}
+    bucket = cache_dir / key[:2]
+    bucket.mkdir(parents=True, exist_ok=True)
+    nonce = f"{os.getpid()}.{secrets.token_hex(6)}"
+    npz_tmp = bucket / f".{key}.{nonce}.npz.tmp"
+    json_tmp = bucket / f".{key}.{nonce}.json.tmp"
+    npz_final = bucket / f"{key}.npz"
+    json_final = bucket / f"{key}.json"
+    try:
+        with npz_tmp.open("wb") as stream:
+            np.savez_compressed(stream, **arrays)
+        npz_sha = file_sha256(npz_tmp)
+        meta = {
+            "schema": _SNAPSHOT_DISK_SCHEMA,
+            "key": key,
+            "npz_sha256": npz_sha,
+            "instruction": instruction,
+            "body_keys": body_keys,
+            "body_part_counts": body_part_counts,
+            "robot_part_counts": robot_part_counts,
+            "camera_part_counts": camera_part_counts,
+            "cloth_meta": cloth_meta,
+        }
+        json_tmp.write_text(json.dumps(meta, sort_keys=True, allow_nan=False), encoding="utf-8")
+        os.replace(npz_tmp, npz_final)
+        os.replace(json_tmp, json_final)
+    except Exception:
+        for tmp in (npz_tmp, json_tmp):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _read_candidate_disk(cache_dir: Path, key: str):
+    bucket = cache_dir / key[:2]
+    json_path = bucket / f"{key}.json"
+    npz_path = bucket / f"{key}.npz"
+    if not json_path.is_file() or not npz_path.is_file():
+        return None
+    try:
+        meta = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupted settled cloth metadata for {key}") from exc
+    if not isinstance(meta, dict) or meta.get("schema") != _SNAPSHOT_DISK_SCHEMA or meta.get("key") != key:
+        raise ValueError(f"Settled cloth snapshot metadata schema or key mismatch for {key}")
+    if file_sha256(npz_path) != meta.get("npz_sha256"):
+        raise ValueError(f"Settled cloth snapshot NPZ SHA256 mismatch for {key}")
+    with np.load(npz_path, allow_pickle=False) as data:
+        bodies = {}
+        for index, (encoded_key, part_count) in enumerate(
+            zip(meta["body_keys"], meta["body_part_counts"], strict=True)
+        ):
+            bodies[_decode_body_key(encoded_key)] = tuple(
+                np.array(data[f"body_{index}_{p}"], copy=True) for p in range(part_count)
+            )
+        robots = [
+            tuple(np.array(data[f"robot_{index}_{p}"], copy=True) for p in range(part_count))
+            for index, part_count in enumerate(meta["robot_part_counts"])
+        ]
+        cameras = [
+            tuple(np.array(data[f"camera_{index}_{p}"], copy=True) for p in range(part_count))
+            for index, part_count in enumerate(meta["camera_part_counts"])
+        ]
+        cloth_snapshot = deepcopy(meta["cloth_meta"])
+        cloth_snapshot["positions"] = np.array(data["cloth_positions"], copy=True)
+        cloth_snapshot["velocities"] = np.array(data["cloth_velocities"], copy=True)
+    return (bodies, robots, cameras), meta["instruction"], cloth_snapshot, key
+
+
 class SnapshotCache:
-    """Bounded per-World cache; return copies so callers cannot mutate entries."""
-    def __init__(self, limit=16):
+    """Bounded per-World cache with optional persistent SHA256-verified disk backing."""
+    def __init__(self, limit=16, cache_dir=None):
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("Settled cloth cache limit must be 1..128")
+        if cache_dir is not None:
+            if not isinstance(cache_dir, (str, Path)) or not str(cache_dir):
+                raise ValueError("Settled cloth cache_dir must be a non-empty absolute path")
+            path = Path(cache_dir)
+            if not path.is_absolute() or ".." in path.parts:
+                raise ValueError("Settled cloth cache_dir must be an absolute path without '..'")
+            cache_dir = path
         self.limit = limit
+        self.cache_dir = cache_dir
         self._items = OrderedDict()
+        self.stats = {"hits_memory": 0, "hits_disk": 0, "misses": 0, "writes_disk": 0}
 
     def get(self, key):
-        if key not in self._items:
-            return None
-        self._items.move_to_end(key)
-        return deepcopy(self._items[key])
+        if key in self._items:
+            self._items.move_to_end(key)
+            self.stats["hits_memory"] += 1
+            return deepcopy(self._items[key])
+        if self.cache_dir is not None and isinstance(key, str) and len(key) == 64:
+            loaded = _read_candidate_disk(self.cache_dir, key)
+            if loaded is not None:
+                self._items[key] = deepcopy(loaded)
+                self._items.move_to_end(key)
+                if len(self._items) > self.limit:
+                    self._items.popitem(last=False)
+                self.stats["hits_disk"] += 1
+                return deepcopy(loaded)
+        self.stats["misses"] += 1
+        return None
 
     def put(self, key, value):
         if not isinstance(key, str) or len(key) != 64:
             raise ValueError("Settled cloth cache key must be a SHA256")
+        if self.cache_dir is not None:
+            _write_candidate_disk(self.cache_dir, key, value)
+            self.stats["writes_disk"] += 1
         self._items[key] = deepcopy(value)
         self._items.move_to_end(key)
         if len(self._items) > self.limit:

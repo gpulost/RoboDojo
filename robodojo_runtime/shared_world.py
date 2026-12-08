@@ -133,7 +133,12 @@ def _settled_cloth_key(env, config, layout, seed):
     """Bind a candidate to the selected task, layouts, source assets and runtime."""
     from pathlib import Path
     from robodojo_runtime import assets_root
-    from robodojo_runtime.settled_cloth import assets_fingerprint, identity, runtime_fingerprint
+    from robodojo_runtime.settled_cloth import (
+        assets_fingerprint,
+        identity,
+        runtime_fingerprint,
+        snapshot_config_identity,
+    )
     from utils.path import resolve_path
 
     root = assets_root()
@@ -156,7 +161,8 @@ def _settled_cloth_key(env, config, layout, seed):
         raise ValueError("Settled cloth reset requires a pinned asset manifest path and SHA256")
     assets = assets_fingerprint(root, manifest, expected, selected)
     return identity(config.get("task_name"), layout, seed, assets,
-                    {"task_config": config, "runtime_python_sha256": runtime_fingerprint()})
+                    {"task_config": snapshot_config_identity(config),
+                     "runtime_python_sha256": runtime_fingerprint()})
 
 
 def _capture_settled_cloth(env, lane):
@@ -773,7 +779,10 @@ class SharedWorld(NativeEnv):
         self._cold_pool_audit = None
         if settled_cloth:
             from robodojo_runtime.settled_cloth import SnapshotCache
-            self._settled_cloth_cache = SnapshotCache(config.get("shared_world_cloth_cache_entries", 16))
+            self._settled_cloth_cache = SnapshotCache(
+                config.get("shared_world_cloth_cache_entries", 16),
+                cache_dir=config.get("shared_world_cloth_cache_dir"),
+            )
 
     def world_topology(self):
         """Report the actual Isaac process and scene size to the stage owner."""
@@ -786,6 +795,9 @@ class SharedWorld(NativeEnv):
                 "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX")}
         if self.task_config.get("shared_world_settled_cloth", False):
             info["settled_cloth"] = "native_candidate_unverified_diagnostic"
+            cache = getattr(self, "_settled_cloth_cache", None)
+            if cache is not None:
+                info["settled_cloth_cache_stats"] = dict(cache.stats)
         if self.task_config.get("shared_world_keep_articulations_awake", False) and getattr(self.env, "sim", None):
             attrs = self.env.articulation_sleep_attributes
             if not attrs or any(attr.Get() != 0 for attr in attrs):
