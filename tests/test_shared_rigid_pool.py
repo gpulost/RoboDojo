@@ -112,20 +112,25 @@ def scene(monkeypatch, tmp_path):
 
     mock_module("isaacsim.core.prims", SingleRigidPrim=SingleRigidPrim, SingleGeometryPrim=SingleGeometryPrim)
     mock_module("isaacsim.core.api.materials.physics_material", PhysicsMaterial=lambda **kwargs: object())
+    mock_module("isaacsim.core.api.materials.preview_surface", PreviewSurface=object)
     mock_module("isaacsim.core.simulation_manager", SimulationManager=SimpleNamespace(get_physics_sim_view=object))
     mock_module("isaacsim.core.utils.prims", get_prim_at_path=prims.get, is_prim_path_valid=prims.__contains__, delete_prim=prims.pop)
     mock_module("isaacsim.core.utils.stage", add_reference_to_stage=add_reference, get_current_stage=lambda: stage)
     mock_module("isaacsim.core.utils.string", find_unique_string_name=lambda path, predicate: path)
+    mock_module("isaacsim.core.utils", prims=sys.modules["isaacsim.core.utils.prims"])
+    mock_module("isaacsim.core", utils=sys.modules["isaacsim.core.utils"])
+    mock_module("isaacsim", core=sys.modules["isaacsim.core"])
     mock_module("omni")
     mock_module("omni.usd")
-    mock_module("pxr", Gf=None, Sdf=None, Usd=None, UsdGeom=SimpleNamespace(Imageable=lambda prim: prim))
+    mock_module("pxr", Gf=None, Sdf=None, Usd=None, UsdPhysics=None, UsdShade=None,
+                UsdGeom=SimpleNamespace(Imageable=lambda prim: prim))
     mock_module("env.seeding", seed_everywhere=lambda *args, **kwargs: None)
     mock_module("utils.cluttered_generator", ClutteredGenerator=type(
         "ClutteredGenerator", (), {"reset": lambda self, *args, **kwargs: None}))
     mock_module("env.environment.isaac.isaac_rl_env", IsaacRLEnv=object)
     for name, cls in {
         "articulation": "ArticulationObject", "background": "Background", "dynamic": "DynamicObject",
-        "fluid": "FluidObject", "garment": "GarmentObject", "geometry": "GeometryObject",
+        "fluid": "FluidObject", "garment": "GarmentObject",
         "ground": "Ground", "light": "Light", "room": "Room", "table": "Table",
     }.items():
         mock_module(f"env.scene_manager.objects.{name}", **{cls: type(cls, (), {})})
@@ -144,6 +149,7 @@ def scene(monkeypatch, tmp_path):
         "geometry": {"oriented_bbox": {"vertices": np.array(list(product([0, 1], repeat=3))) + model}}
     })
     load_source("env.scene_manager.objects.rigid")
+    load_source("env.scene_manager.objects.geometry")
     SceneManager = load_source("env.scene_manager.scene_manager").SceneManager
     manager = SceneManager(4, torch.device("cpu"), 5, DictConfig({}), DictConfig({}))
     manager.env_origins = torch.tensor([[0, 0, 0], [0, 5, 0], [5, 0, 0], [5, 5, 0]])
@@ -186,14 +192,35 @@ def test_cpu_cleanup_parks_each_retired_rigid_without_touching_peer(scene):
     assert peer.gravity and scene._rigid_and_dynamic_objects[1]
 
 
+def test_cpu_cleanup_attempts_destroy_after_rigid_parking_failure(scene):
+    spawn_cold_bottles(scene, 0, bottle_layout([1], 0))
+    retired, = scene._rigid_and_dynamic_objects[0].values()
+    events = []
+    def park():
+        events.append('park')
+        raise ValueError('parking failed')
+    retired.park_for_reset = park
+    retired.destroy = lambda: events.append('destroy')
+
+    with pytest.raises(ValueError, match='parking failed'):
+        scene.clear_scene_objects(0)
+
+    assert events == ['park', 'destroy']
+    assert list(scene._rigid_and_dynamic_objects[0].values()) == [retired]
+
+
 def test_cpu_cleanup_relocates_retired_geometry_without_consuming_rng(scene):
     from env.scene_manager.objects.geometry import GeometryObject
 
     events = []
-    retired = GeometryObject()
-    retired.relocate_offscreen = lambda: events.append(('relocate', random.random()))
+    retired = object.__new__(GeometryObject)
+    retired.prim_path = '/World/envs/env_0/old_slot'
+    retired.default_ori = [1, 0, 0, 0]
+    retired.scale = [1, 2, 3]
+    retired.set_local_pose = lambda **kwargs: events.append(('relocate', kwargs))
+    retired.set_local_scale = lambda scale: events.append(('scale', scale))
     retired.destroy = lambda: events.append(('destroy', None))
-    peer = GeometryObject()
+    peer = object.__new__(GeometryObject)
     scene._geometry_objects[0]['old_slot'] = retired
     scene._geometry_objects[1]['peer_slot'] = peer
     before = random.getstate()
@@ -201,9 +228,112 @@ def test_cpu_cleanup_relocates_retired_geometry_without_consuming_rng(scene):
     scene.clear_scene_objects(0)
 
     assert random.getstate() == before
-    assert [x[0] for x in events] == ['relocate', 'destroy']
+    assert [x[0] for x in events] == ['relocate', 'scale', 'destroy']
+    rng = random.Random(retired.prim_path)
+    assert events[0][1]['translation'] == tuple(100000.0 + rng.uniform(-1000, 1000) for _ in range(3))
     assert not scene._geometry_objects[0]
     assert scene._geometry_objects[1]['peer_slot'] is peer
+
+
+def test_geometry_relocation_without_rng_preserves_legacy_global_draws(scene):
+    from env.scene_manager.objects.geometry import GeometryObject
+
+    retired = object.__new__(GeometryObject)
+    retired.default_ori = [1, 0, 0, 0]
+    retired.scale = [1, 1, 1]
+    positions = []
+    retired.set_local_pose = lambda **kwargs: positions.append(kwargs['translation'])
+    retired.set_local_scale = lambda scale: None
+    expected = random.Random()
+    expected.setstate(random.getstate())
+    translation = tuple(100000.0 + expected.uniform(-1000, 1000) for _ in range(3))
+
+    retired.relocate_offscreen()
+
+    assert positions == [translation]
+    assert random.getstate() == expected.getstate()
+
+
+def test_cpu_geometry_cleanup_keeps_concurrent_global_rng_draw(scene):
+    from env.scene_manager.objects.geometry import GeometryObject
+
+    retired = object.__new__(GeometryObject)
+    retired.prim_path = '/World/envs/env_0/old_slot'
+    seen = []
+    def relocate(*, rng):
+        seen.append(random.random())  # A draw interleaved from another caller.
+        seen.append(rng.uniform(-1000, 1000))
+    retired.relocate_offscreen = relocate
+    retired.destroy = lambda: None
+    scene._geometry_objects[0]['old_slot'] = retired
+    expected = random.Random()
+    expected.setstate(random.getstate())
+    first = expected.random()
+    next_draw = expected.random()
+
+    scene.clear_scene_objects(0)
+
+    assert seen[0] == first
+    assert random.random() == next_draw
+
+
+def test_cpu_geometry_cleanup_attempts_destroy_after_relocation_failure(scene):
+    from env.scene_manager.objects.geometry import GeometryObject
+
+    retired = object.__new__(GeometryObject)
+    retired.prim_path = '/World/envs/env_0/old_slot'
+    events = []
+    def relocate(*, rng):
+        events.append('relocate')
+        raise ValueError('relocation failed')
+    retired.relocate_offscreen = relocate
+    retired.destroy = lambda: events.append('destroy')
+    scene._geometry_objects[0]['old_slot'] = retired
+
+    with pytest.raises(ValueError, match='relocation failed'):
+        scene.clear_scene_objects(0)
+
+    assert events == ['relocate', 'destroy']
+    assert scene._geometry_objects[0]['old_slot'] is retired
+
+
+def test_cpu_geometry_cleanup_preserves_both_failures(scene):
+    from env.scene_manager.objects.geometry import GeometryObject
+
+    retired = object.__new__(GeometryObject)
+    retired.prim_path = '/World/envs/env_0/old_slot'
+    def relocate(*, rng):
+        raise ValueError('relocation failed')
+    def destroy():
+        raise RuntimeError('destroy failed')
+    retired.relocate_offscreen = relocate
+    retired.destroy = destroy
+
+    with pytest.raises(ValueError, match='relocation failed') as caught:
+        scene.delete_scene_object(retired)
+
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert str(caught.value.__cause__) == 'destroy failed'
+
+
+def test_cuda_geometry_cleanup_deletes_prim_without_relocating(scene, monkeypatch):
+    from env.scene_manager.objects.geometry import GeometryObject
+    scene_module = sys.modules['env.scene_manager.scene_manager']
+
+    retired = object.__new__(GeometryObject)
+    retired.prim_path = '/World/envs/env_0/old_slot'
+    retired.relocate_offscreen = lambda **kwargs: pytest.fail('unexpected relocation')
+    retired.destroy = lambda: pytest.fail('unexpected destroy')
+    deleted = []
+    monkeypatch.setattr(scene_module, 'is_prim_path_valid', lambda path: True)
+    monkeypatch.setattr(scene_module, 'delete_prim', deleted.append)
+    scene.device = torch.device('cuda')
+    scene._geometry_objects[0]['old_slot'] = retired
+
+    scene.clear_scene_objects(0)
+
+    assert deleted == [retired.prim_path]
+    assert not scene._geometry_objects[0]
 
 
 def test_native_instance_preserves_per_lane_body_and_material(scene, tmp_path):

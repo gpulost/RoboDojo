@@ -29,6 +29,19 @@ from env.seeding import seed_everywhere
 from utils.path import *
 
 
+def _retire_then_destroy(obj, retire):
+    """Attempt native teardown even if moving a retired object fails."""
+    try:
+        retire()
+    except BaseException as retirement_error:
+        try:
+            obj.destroy()
+        except BaseException as destroy_error:
+            raise retirement_error from destroy_error
+        raise
+    obj.destroy()
+
+
 class SceneManager:
     def __init__(
         self,
@@ -922,17 +935,14 @@ class SceneManager:
                 # Hiding the root geometry does not disable nested colliders.
                 # Retire every CPU rigid before releasing its manager entry so
                 # an earlier layout cannot collide with the next one.
-                obj.park_for_reset()
-                obj.destroy()
+                _retire_then_destroy(obj, obj.park_for_reset)
             elif isinstance(obj, GeometryObject):
                 # Static assets can also contain nested colliders: move them
-                # before the native hide and preserve the reset RNG stream.
-                rng_state = random.getstate()
-                try:
-                    obj.relocate_offscreen()
-                finally:
-                    random.setstate(rng_state)
-                obj.destroy()
+                # before the native hide. A path-seeded private RNG leaves
+                # other threads' random draws and the layout stream intact.
+                # The manager entry is retained if either retirement or
+                # teardown raises; both failures remain visible if necessary.
+                _retire_then_destroy(obj, lambda: obj.relocate_offscreen(rng=random.Random(obj.prim_path)))
             elif isinstance(obj, GarmentObject):
                 if hasattr(obj, "usd_prim_path") and is_prim_path_valid(obj.usd_prim_path):
                     delete_prim(obj.usd_prim_path)
