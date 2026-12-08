@@ -601,6 +601,22 @@ class LayoutManager:
         return (result_list, radius)
 
     def check_layout_stability(self, env, render=False):
+        witness_path = os.environ.get("ROBODOJO_STABILITY_WITNESS_PATH")
+
+        def witness(event, env_idx, actor, step, **details):
+            if not witness_path:
+                return
+            try:
+                row = dict(event=event, env_idx=int(env_idx), actor=str(actor), step=int(step),
+                           layout_file_id=int(env._episode_layout_ids[env_idx]),
+                           sim_seed=int(env.env_seeds[env_idx]), **details)
+                with open(witness_path, "a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(row, allow_nan=False) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except Exception as error:
+                print(f"Stability witness failed: {type(error).__name__}: {error}")
+
         first_pose = []
         stable = []
         unstable = []
@@ -664,11 +680,23 @@ class LayoutManager:
                     unstable_envs.append(env_idx)
                     continue
                 for actor in list(stable[env_idx]):
-                    pos, rot = get_pose(actor, env_idx)
+                    try:
+                        pos, rot = get_pose(actor, env_idx)
+                    except Exception as error:
+                        witness("pose_error", env_idx, actor, step, error=f"{type(error).__name__}: {error}")
+                        raise
                     if step == 0:
                         first_pose[env_idx][actor] = (pos, rot)
                         continue
                     if not is_stable(first_pose[env_idx][actor][0], first_pose[env_idx][actor][1], pos, rot, angle=30):
+                        if witness_path:
+                            first_pos, first_rot = first_pose[env_idx][actor]
+                            witness("first_pose_violation", env_idx, actor, step,
+                                    first_pos=np.asarray(first_pos).tolist(), current_pos=np.asarray(pos).tolist(),
+                                    first_rot=np.asarray(first_rot).tolist(), current_rot=np.asarray(rot).tolist(),
+                                    rotation_delta_deg=float(rot_diff(first_rot, rot)),
+                                    position_limit_m=0.04, rotation_limit_deg=30,
+                                    minimum_height=float(self.table_info[env_idx].get("height", 0.765) - 0.05))
                         stable[env_idx].remove(actor)
                         unstable[env_idx].append(actor)
                     history_pose[env_idx][actor].append((pos, rot))
@@ -680,6 +708,13 @@ class LayoutManager:
                         prev_pos, prev_rot = history_pose[env_idx][actor][maxstep - window - 1]
                         cur_pos, cur_rot = history_pose[env_idx][actor][-1]
                         if not is_stable(prev_pos, prev_rot, cur_pos, cur_rot, angle=10):
+                            if witness_path:
+                                witness("window_pose_violation", env_idx, actor, step,
+                                        first_pos=np.asarray(prev_pos).tolist(), current_pos=np.asarray(cur_pos).tolist(),
+                                        first_rot=np.asarray(prev_rot).tolist(), current_rot=np.asarray(cur_rot).tolist(),
+                                        rotation_delta_deg=float(rot_diff(prev_rot, cur_rot)),
+                                        position_limit_m=0.04, rotation_limit_deg=10,
+                                        minimum_height=float(self.table_info[env_idx].get("height", 0.765) - 0.05))
                             stable[env_idx].remove(actor)
                             unstable[env_idx].append(actor)
                             unstable_envs.append(env_idx)
