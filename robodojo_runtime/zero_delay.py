@@ -13,11 +13,22 @@ from .perf_trace import phase
 
 _ORCHESTRATOR_ENABLED = "/exts/omni.replicator.core/Orchestrator/enabled"
 _RT_SUBFRAMES = "/omni/replicator/RTSubframes"
+_AA_OP = "/rtx/post/aa/op"
 _KIT_AA_MODES = {2: "FXAA", 4: "DLAA"}
+DEFAULT_WARM_RESET_RT_SUBFRAMES = 4
 KIT_ARGS = (
     " --/app/hydraEngine/waitIdle=1 --/app/updateOrder/checkForHydraRenderComplete=1000"
     f" --{_ORCHESTRATOR_ENABLED}=true --{_RT_SUBFRAMES}=1"
 )
+
+
+def warm_reset_rt_subframes(config):
+    value = config.get("shared_world_zero_delay_warm_reset_rt_subframes")
+    if value is None:
+        return DEFAULT_WARM_RESET_RT_SUBFRAMES
+    if type(value) is not int or value < 1:
+        raise ValueError("shared_world_zero_delay_warm_reset_rt_subframes must be a positive integer")
+    return value
 
 
 def enabled(config):
@@ -30,6 +41,17 @@ def enabled(config):
             raise ValueError("shared_world_zero_delay_aa_mode must be FXAA or DLAA")
         if mode != "zero_delay":
             raise ValueError("shared_world_zero_delay_aa_mode requires shared_world_capture_mode=zero_delay")
+    warm_subframes = config.get("shared_world_zero_delay_warm_reset_rt_subframes")
+    if warm_subframes is not None:
+        warm_reset_rt_subframes(config)
+        if mode != "zero_delay":
+            raise ValueError("shared_world_zero_delay_warm_reset_rt_subframes requires shared_world_capture_mode=zero_delay")
+    warm_flush = config.get("shared_world_zero_delay_warm_reset_flush_dlaa")
+    if warm_flush is not None:
+        if type(warm_flush) is not bool:
+            raise ValueError("shared_world_zero_delay_warm_reset_flush_dlaa must be a bool")
+        if mode != "zero_delay":
+            raise ValueError("shared_world_zero_delay_warm_reset_flush_dlaa requires shared_world_capture_mode=zero_delay")
     if mode != "zero_delay":
         return False
     if not config.get("shared_world") or config.get("shared_world_camera_mode", "tiled") != "tiled":
@@ -95,12 +117,15 @@ def _render_deadline(deadline):
         signal.signal(signal.SIGALRM, previous)
 
 
-def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
+def capture_once(env, lanes, *, cold, deadline, directory, observe_products,
+                 rt_subframes=1, flush_dlaa=False):
     import carb.settings
     import omni.replicator.core as rep
     from isaacsim.core.simulation_manager import SimulationManager
     from isaaclab.sim.utils import is_stage_loading
 
+    if type(rt_subframes) is not int or rt_subframes < 1:
+        raise ValueError("zero_delay rt_subframes must be a positive integer")
     manager = env.capture_manager
     paths = [str(v._render_product_path) for v in manager.tiled_cameras]
     if manager.per_camera_render_products or len(paths) != 3 or len(set(paths)) != 3:
@@ -120,6 +145,8 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
     settings = carb.settings.get_settings()
     previous = settings.get(key)
     previous_rt_subframes = settings.get(_RT_SUBFRAMES)
+    previous_aa_op = settings.get(_AA_OP)
+    did_flush_dlaa = False
     settings.set_bool(key, False)
     try:
         if cold:
@@ -136,14 +163,27 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
                     settings.set_bool(key, False)
         render_started = time.monotonic()
         sim.forward()
+        # On warm reset of fluid scenes, DLAA's temporal feedback can lock onto a
+        # disappeared bright isosurface (zero motion vectors on the table underneath).
+        # One silent AA-off render clears DLAA history before re-enabling DLAA and
+        # converging with rt_subframes >= 4, preserving single RGB readback semantics.
+        if flush_dlaa and not cold and previous_aa_op == 4:
+            with phase("camera.flush_dlaa"), _render_deadline(deadline):
+                settings.set_int(_RT_SUBFRAMES, 1)
+                settings.set_int(_AA_OP, 0)
+                try:
+                    rep.orchestrator.step(delta_time=0.0, pause_timeline=False, rt_subframes=1, wait_for_render=True)
+                finally:
+                    settings.set_int(_AA_OP, int(previous_aa_op))
+            did_flush_dlaa = True
         # RoboDojo raises this floor to three while creating a DomeLight. Replicator
-        # uses max(global floor, step argument) even when step requests one.
-        settings.set_int(_RT_SUBFRAMES, 1)
-        rt_subframes = settings.get(_RT_SUBFRAMES)
-        if rt_subframes != 1:
-            raise RuntimeError(f"zero_delay could not set one RT subframe, got {rt_subframes}")
+        # uses max(global floor, step argument) even when step requests fewer.
+        settings.set_int(_RT_SUBFRAMES, rt_subframes)
+        actual_subframes = settings.get(_RT_SUBFRAMES)
+        if actual_subframes != rt_subframes:
+            raise RuntimeError(f"zero_delay could not set {rt_subframes} RT subframe(s), got {actual_subframes}")
         with phase("camera.sync_render"), observe_products(paths, immediate=True) as frames, _render_deadline(deadline):
-            rep.orchestrator.step(delta_time=0.0, pause_timeline=False, rt_subframes=1, wait_for_render=True)
+            rep.orchestrator.step(delta_time=0.0, pause_timeline=False, rt_subframes=rt_subframes, wait_for_render=True)
         if not frames.ready():
             raise RuntimeError(f"zero_delay missing fresh product frame: target={frames.target}, "
                                f"seen={frames.seen}, expected={paths}")
@@ -151,6 +191,8 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
         with phase("camera.get_obs"):
             raw = env.obs_manager.get_obs(env_idx_list=lanes)
     finally:
+        if did_flush_dlaa or (previous_aa_op is not None and settings.get(_AA_OP) != previous_aa_op):
+            settings.set_int(_AA_OP, int(previous_aa_op))
         settings.set_int(_RT_SUBFRAMES, previous_rt_subframes)
         settings.set_bool(key, previous)
 
@@ -165,7 +207,8 @@ def capture_once(env, lanes, *, cold, deadline, directory, observe_products):
 
     record = {"physics_tick": tick, "sim_time": sim_time, "target_frame": frames.target,
               "product_frames": frames.seen, "rgb_reads": counts, "lanes": list(lanes),
-              "cold": cold, "rt_subframes": rt_subframes, "asset_wait_s": render_started - started,
+              "cold": cold, "rt_subframes": actual_subframes, "flush_dlaa": did_flush_dlaa,
+              "asset_wait_s": render_started - started,
               "sync_render_s": rendered - render_started, "readback_s": finished - rendered}
     path = Path(directory) / f"zero-delay-{os.getpid()}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -202,3 +202,111 @@ def test_invalid_aa_rejected_before_native_setup():
     with pytest.raises(ValueError, match="FXAA or DLAA"):
         NativeEnv({"shared_world": True, "shared_world_capture_mode": "zero_delay",
                    "shared_world_zero_delay_aa_mode": "TAA"})
+
+
+def test_warm_reset_rt_subframes_and_dlaa_flush(world, tmp_path):
+    world.settings["/rtx/post/aa/op"] = 4
+    calls = []
+
+    def step(**args):
+        calls.append((args["rt_subframes"], world.settings["/omni/replicator/RTSubframes"],
+                      world.settings["/rtx/post/aa/op"]))
+        assert not world.settings["/app/player/playSimulations"]
+        if len(calls) == 2:
+            for path in ("/head", "/left", "/right"):
+                world.frame.rendered(path, 9)
+
+    world.rep.step = step
+    world.env.capture_manager.rgb_read_counts = {p: 0 for p in ("/head", "/left", "/right")}
+    assert zero_delay.capture_once(
+        world.env, [1, 3], cold=False, deadline=float("inf"),
+        directory=tmp_path, observe_products=world.observe,
+        rt_subframes=4, flush_dlaa=True,
+    ) == {"ok": True}
+    assert calls == [(1, 1, 0), (4, 4, 4)]
+    assert world.settings["/rtx/post/aa/op"] == 4
+    assert world.settings["/omni/replicator/RTSubframes"] == 3
+    assert world.settings["/app/player/playSimulations"] is True
+    row = json.loads(next(tmp_path.glob("zero-delay-*.jsonl")).read_text().strip())
+    assert row["rt_subframes"] == 4 and row["flush_dlaa"] is True
+    assert row["rgb_reads"] == {p: 1 for p in ("/head", "/left", "/right")}
+
+
+def test_dlaa_flush_restores_aa_mode_on_step_error(world, tmp_path):
+    world.settings["/rtx/post/aa/op"] = 4
+
+    def fail(**args):
+        assert world.settings["/rtx/post/aa/op"] == 0
+        raise RuntimeError("boom")
+
+    world.rep.step = fail
+    world.env.capture_manager.rgb_read_counts = {p: 0 for p in ("/head", "/left", "/right")}
+    with pytest.raises(RuntimeError, match="boom"):
+        zero_delay.capture_once(
+            world.env, [1, 3], cold=False, deadline=float("inf"),
+            directory=tmp_path, observe_products=world.observe,
+            rt_subframes=4, flush_dlaa=True,
+        )
+    assert world.settings["/rtx/post/aa/op"] == 4
+    assert world.settings["/omni/replicator/RTSubframes"] == 3
+    assert world.settings["/app/player/playSimulations"] is True
+
+
+def test_warm_reset_zero_delay_config_validation():
+    assert zero_delay.warm_reset_rt_subframes({}) == 4
+    assert zero_delay.warm_reset_rt_subframes({"shared_world_zero_delay_warm_reset_rt_subframes": 1}) == 1
+    assert zero_delay.enabled({
+        "shared_world": True, "shared_world_capture_mode": "zero_delay",
+        "shared_world_zero_delay_warm_reset_rt_subframes": 4,
+        "shared_world_zero_delay_warm_reset_flush_dlaa": True,
+    })
+    for bad in (0, -1, True, "4"):
+        with pytest.raises(ValueError, match="positive integer"):
+            zero_delay.enabled({"shared_world": True, "shared_world_capture_mode": "zero_delay",
+                                "shared_world_zero_delay_warm_reset_rt_subframes": bad})
+    with pytest.raises(ValueError, match="requires shared_world_capture_mode=zero_delay"):
+        zero_delay.enabled({"shared_world": True, "shared_world_zero_delay_warm_reset_rt_subframes": 4})
+    with pytest.raises(ValueError, match="must be a bool"):
+        zero_delay.enabled({"shared_world": True, "shared_world_capture_mode": "zero_delay",
+                            "shared_world_zero_delay_warm_reset_flush_dlaa": 1})
+    with pytest.raises(ValueError, match="requires shared_world_capture_mode=zero_delay"):
+        zero_delay.enabled({"shared_world": True, "shared_world_zero_delay_warm_reset_flush_dlaa": True})
+
+
+def test_shared_world_capture_forwards_warm_reset_subframes_and_fluid_dlaa_flush(monkeypatch):
+    from robodojo_runtime import shared_world
+
+    seen = []
+
+    def fake_capture(env, lanes, **kwargs):
+        seen.append((list(lanes), kwargs))
+        return {lane: {"instruction": "ok"} for lane in lanes}
+
+    monkeypatch.setattr(shared_world.zero_delay, "capture_once", fake_capture)
+    monkeypatch.setattr(shared_world, "_training_observation", lambda raw, instr: {"obs": instr})
+
+    def make_world(has_fluid, extra_cfg=None):
+        w = object.__new__(shared_world.SharedWorld)
+        w.env = SimpleNamespace(scene_manager=SimpleNamespace(_fluid_objects=[{"f": object()}] if has_fluid else [{}]))
+        w.task_config = {"shared_world": True, "shared_world_capture_mode": "zero_delay", **(extra_cfg or {})}
+        w._cold_tiled_capture_pending = False
+        w._warm_reset_pending = {0}
+        w._last_obs = [None]
+        return w
+
+    w_rigid = make_world(False)
+    w_rigid._capture([0])
+    assert seen[-1][1]["rt_subframes"] == 4
+    assert "flush_dlaa" not in seen[-1][1]
+    assert not w_rigid._warm_reset_pending
+    # Subsequent normal step capture uses default rt_subframes=1 and no flush.
+    w_rigid._capture([0])
+    assert "rt_subframes" not in seen[-1][1] and "flush_dlaa" not in seen[-1][1]
+
+    w_fluid = make_world(True)
+    w_fluid._capture([0])
+    assert seen[-1][1]["rt_subframes"] == 4 and seen[-1][1]["flush_dlaa"] is True
+
+    w_fluid_off = make_world(True, {"shared_world_zero_delay_warm_reset_flush_dlaa": False})
+    w_fluid_off._capture([0])
+    assert seen[-1][1]["rt_subframes"] == 4 and "flush_dlaa" not in seen[-1][1]

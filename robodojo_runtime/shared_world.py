@@ -1251,11 +1251,27 @@ class SharedWorld(NativeEnv):
                 # budget merely to reserve time for the reply.
                 reserve = 0.0 if getattr(self, "_rpc_initialization_limited", False) else 1.0
                 deadline = min(deadline, self._rpc_deadline - reserve)
-            guard = getattr(self, "_watch_cold_capture", nullcontext) if self._cold_tiled_capture_pending else nullcontext
+            cold = self._cold_tiled_capture_pending
+            warm = bool(pending) and not cold
+            capture_kwargs = {}
+            if warm:
+                warm_sf = zero_delay.warm_reset_rt_subframes(config)
+                if warm_sf != 1:
+                    capture_kwargs["rt_subframes"] = warm_sf
+                explicit_flush = config.get("shared_world_zero_delay_warm_reset_flush_dlaa")
+                if explicit_flush is None:
+                    fluids = getattr(getattr(env, "scene_manager", None), "_fluid_objects", ())
+                    flush_dlaa = any(bool(lane_fluids) for lane_fluids in fluids)
+                else:
+                    flush_dlaa = bool(explicit_flush)
+                if flush_dlaa:
+                    capture_kwargs["flush_dlaa"] = True
+            guard = getattr(self, "_watch_cold_capture", nullcontext) if cold else nullcontext
             with guard(deadline):
                 raw = zero_delay.capture_once(
-                    env, lanes, cold=self._cold_tiled_capture_pending, deadline=deadline,
+                    env, lanes, cold=cold, deadline=deadline,
                     directory=config.get("save_dir", "."), observe_products=_observe_product_frames,
+                    **capture_kwargs,
                 )
             self._store_capture(lanes, raw, pending)
             return
