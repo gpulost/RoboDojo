@@ -659,3 +659,13 @@ def test_geometry_rebind_writes_unit_quaternion_and_checks_readback(scene):
     stand.pose = (stand.pose[0], [-0.707, np.sqrt(1. - 0.707**2), 0., 0.])
     with pytest.raises(RuntimeError, match=r"Geometry orientation diverged.*stand0.*actual.*expected"):
         bindings.verify_saved_poses([0])
+
+
+@pytest.mark.parametrize("kind", ["Garment", "Fluid"])
+def test_rigid_cpu_dynamics_rejects_gpu_only_pool_entries(kind):
+    from robodojo_runtime.layout_pool import SavedLayoutPool
+    record = {"category_idx": 0, "physics": {"type": kind.lower()}}
+    catalog = SavedLayoutPool([{}, {kind: {"item": [record]}}])
+    with pytest.raises(ValueError, match=kind):
+        catalog.require_rigid_dynamics()
+    SavedLayoutPool([{}]).require_rigid_dynamics()

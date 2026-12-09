@@ -470,6 +470,11 @@ class NativeEnv:
         self._truncated = False
         self._last_obs = None
         shared = task_config.get("shared_world", False)
+        cpu_dynamics = task_config.get("shared_world_rigid_cpu_dynamics", False)
+        if type(cpu_dynamics) is not bool:
+            raise ValueError("shared_world_rigid_cpu_dynamics requires a boolean")
+        if cpu_dynamics and not (shared and task_config.get("shared_world_reset_mode") == "reset_dr_fast"):
+            raise ValueError("CPU rigid dynamics requires a shared World with a complete saved-layout pool")
         device = task_config.get("device", "cuda:0")
         cuda_device = task_config.get("cuda_device", 0)
         if shared:
@@ -532,6 +537,8 @@ class NativeEnv:
             config = _build_env_cfg(args)
             if shared and config.sim.get("device", "cpu") != "cpu":
                 raise ValueError("shared_world requires RoboDojo CPU PhysX")
+            if cpu_dynamics:
+                config.sim.rigid_cpu_dynamics = True
             keep_awake = task_config.get("shared_world_keep_articulations_awake", False)
             if type(keep_awake) is not bool or (keep_awake and not shared):
                 raise ValueError("shared_world_keep_articulations_awake requires a shared World and a boolean")
