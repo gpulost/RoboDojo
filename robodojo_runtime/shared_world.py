@@ -136,12 +136,20 @@ def _active_rigid_bodies(scene, lane):
     return bodies
 
 
+def _settled_cloth_cache_by_layout(config):
+    value = config.get("shared_world_cloth_cache_by_layout", False)
+    if type(value) is not bool:
+        raise ValueError("shared_world_cloth_cache_by_layout must be boolean")
+    return value
+
+
 def _settled_cloth_key(env, config, layout, seed):
     """Bind a candidate to the selected task, layouts, source assets and runtime."""
     from pathlib import Path
     from robodojo_runtime import assets_root
     from robodojo_runtime.settled_cloth import (
         assets_fingerprint,
+        assets_fingerprint_direct,
         identity,
         runtime_fingerprint,
         snapshot_config_identity,
@@ -164,10 +172,14 @@ def _settled_cloth_key(env, config, layout, seed):
         raise ValueError("Settled cloth reset requires exactly one garment in the selected layout")
     manifest = config.get("shared_world_cloth_asset_manifest")
     expected = config.get("shared_world_cloth_asset_manifest_sha256")
-    if not isinstance(manifest, str) or not isinstance(expected, str):
-        raise ValueError("Settled cloth reset requires a pinned asset manifest path and SHA256")
-    assets = assets_fingerprint(root, manifest, expected, selected)
-    return identity(config.get("task_name"), layout, seed, assets,
+    if manifest is None and expected is None:
+        assets = assets_fingerprint_direct(root, selected)
+    elif isinstance(manifest, str) and isinstance(expected, str):
+        assets = assets_fingerprint(root, manifest, expected, selected)
+    else:
+        raise ValueError("Settled cloth reset requires both asset manifest path and SHA256 when manifest pinning is used")
+    effective_seed = 0 if _settled_cloth_cache_by_layout(config) else seed
+    return identity(config.get("task_name"), layout, effective_seed, assets,
                     {"task_config": snapshot_config_identity(config),
                      "runtime_python_sha256": runtime_fingerprint()})
 
@@ -339,12 +351,14 @@ def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None, prestarted
 
 def _prepare_settled_cloth(world, layouts, seeds, deadline):
     candidates = []
+    layout_keyed = _settled_cloth_cache_by_layout(world.task_config)
     for index, (layout, seed) in enumerate(zip(layouts, seeds, strict=True)):
-        key = _settled_cloth_key(world.env, world.task_config, layout, seed)
+        effective_seed = 0 if layout_keyed else seed
+        key = _settled_cloth_key(world.env, world.task_config, layout, effective_seed)
         candidate = world._settled_cloth_cache.get(key)
         if candidate is None:
             try:
-                result = _prepare_candidate(world.task_config, [layout], [seed], world._gpu, deadline=deadline)
+                result = _prepare_candidate(world.task_config, [layout], [effective_seed], world._gpu, deadline=deadline)
             except _CandidateUnstable as error:
                 if error.lanes != (0,):
                     raise RuntimeError("Invalid one-lane cloth candidate stability result") from error
@@ -816,6 +830,7 @@ class SharedWorld(NativeEnv):
         diag = config.get("shared_world_cloth_diagnostic_mode", False)
         if type(diag) is not bool:
             raise ValueError("shared_world_cloth_diagnostic_mode must be boolean")
+        _settled_cloth_cache_by_layout(config)
         _pause_parked_articulation_gravity_enabled(config)
         if config.get("env_cfg_type", "arx_x5") != "arx_x5":
             raise ValueError("shared_world requires the arx_x5 environment configuration")
@@ -1126,6 +1141,9 @@ class SharedWorld(NativeEnv):
             record_process_memory("startup.before_launch_sim")
             with phase("startup.launch_sim"):
                 env.launch_sim(env.config)
+            aa_mode = self.task_config.get("shared_world_zero_delay_aa_mode")
+            if aa_mode is not None:
+                self._zero_delay_settings.update(zero_delay.verify_aa_mode(aa_mode))
             record_process_memory("startup.after_launch_sim")
             if env.sim.sim.cfg.enable_scene_query_support:
                 raise RuntimeError("shared_world requires scene query support to be disabled")
@@ -1147,6 +1165,17 @@ class SharedWorld(NativeEnv):
                 if cloth_candidates is None:
                     states = [_direct_lane_state(env, lane, seed)
                               for lane, seed in zip(lanes, seeds, strict=True)]
+                elif _settled_cloth_cache_by_layout(self.task_config):
+                    states = []
+                    for lane, candidate, seed in zip(lanes, cloth_candidates, seeds, strict=True):
+                        bodies, robots, _ = _remap_candidate_state(env, lane, candidate[0])
+                        env.camera_manager.init_camera_pose(env_ids=[lane], local_rng=np.random.RandomState(seed))
+                        cameras = [
+                            tuple(_as_numpy(value) for value in xform.get_local_pose())
+                            for xform in env.camera_manager.cameras_xform[lane]
+                        ]
+                        instruction = env.obs_manager.sample_lane_instruction(lane, seed)
+                        states.append(((bodies, robots, cameras), instruction))
                 else:
                     states = [(_remap_candidate_state(env, lane, candidate[0]), candidate[1])
                               for lane, candidate in zip(lanes, cloth_candidates, strict=True)]

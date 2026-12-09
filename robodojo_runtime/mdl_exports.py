@@ -81,8 +81,9 @@ def _kit_exports(path):
 class MdlExportResolver:
     """Choose an export by exact file path and retain only the per-World decision."""
 
-    def __init__(self, asset_root, overrides=None):
+    def __init__(self, asset_root, overrides=None, *, strict=False):
         self.asset_root = Path(asset_root).absolute()
+        self.strict = bool(strict)
         if overrides is None:
             overrides = {}
         if not isinstance(overrides, Mapping):
@@ -116,10 +117,16 @@ class MdlExportResolver:
             selected = requested if override is None else override
             if selected not in available:
                 visible = sorted(name for name, hidden in available.items() if not hidden)
-                reason = ("no override supplied; the authored visual preset is unspecified" if override is None
-                          else "configured override is not exported")
-                raise ValueError(f"MDL {path} has no export {selected!r} ({reason}). "
-                                 f"Visible exports: {visible}. Configure mdl_export_overrides for this file.")
+                if override is None and not self.strict:
+                    logger.warning(
+                        "MDL %s has no export %r (visible=%s); passing through requested name to match official RoboDojo",
+                        path, selected, visible,
+                    )
+                else:
+                    reason = ("no override supplied; the authored visual preset is unspecified" if override is None
+                              else "configured override is not exported")
+                    raise ValueError(f"MDL {path} has no export {selected!r} ({reason}). "
+                                     f"Visible exports: {visible}. Configure mdl_export_overrides for this file.")
             if override is not None:
                 logger.info("MDL export override file=%s sha256=%s requested=%r selected=%r",
                             path, sha256(data).hexdigest(), requested, selected)

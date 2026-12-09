@@ -1992,3 +1992,47 @@ def test_partial_write_then_error_reports_confirmed_stream_bytes(tmp_path, monke
     if retention == 'rolling':
         assert receipt['retained_ranges']['stdout']['end_offset'] == 3
         assert not receipt['full_raw_history_available']
+
+
+def test_ignored_error_substrings_allow_configured_nonfatal_errors_only(tmp_path):
+    from robodojo_runtime.world_log_gate import WorldLogGate
+    cfg = log_gate_config({
+        'shared_world_log_monitor': {
+            'directory': str(tmp_path),
+            'ignored_error_substrings': ['Non-GPU-compatible convex mesh', 'Unable to find SdrShaderNode'],
+        }
+    })
+    assert cfg['ignored_error_substrings'] == ('Non-GPU-compatible convex mesh', 'Unable to find SdrShaderNode')
+    with pytest.raises(ValueError, match='ignored_error_substrings'):
+        log_gate_config({'shared_world_log_monitor': {'directory': str(tmp_path), 'ignored_error_substrings': 'bad'}})
+    with pytest.raises(ValueError, match='ignored_error_substrings'):
+        log_gate_config({'shared_world_log_monitor': {'directory': str(tmp_path), 'ignored_error_substrings': ['']}})
+
+    gate = WorldLogGate(tmp_path, ignored_error_substrings=cfg['ignored_error_substrings'])
+    benign = b'2026-12-09T04:05:25Z [1,000ms] [Error] [omni.physx.plugin] PhysX error: Non-GPU-compatible convex mesh is not able to collide with particle system.\n'
+    os.write(gate._pipes['stdout'][1], benign)
+    for _, writefd in gate._pipes.values():
+        os.close(writefd)
+    failure = gate.finish(os.getpid())
+    assert failure is None
+    receipt = json.loads((gate.directory / 'monitor.json').read_text())
+    assert receipt['severity_counts']['Error'] == 1
+    assert receipt['ignored_error_counts']['Non-GPU-compatible convex mesh'] == 1
+
+    # Fatal lines are NEVER ignored even if substring matches.
+    gate2 = WorldLogGate(tmp_path, ignored_error_substrings=('Non-GPU-compatible convex mesh',))
+    fatal = b'2026-12-09T04:05:25Z [1,000ms] [Fatal] [omni.physx.plugin] Non-GPU-compatible convex mesh\n'
+    os.write(gate2._pipes['stdout'][1], fatal)
+    for _, writefd in gate2._pipes.values():
+        os.close(writefd)
+    failure2 = gate2.finish(os.getpid())
+    assert failure2 is not None and 'Kit Fatal' in failure2
+
+    # Unmatched Error lines still fail closed.
+    gate3 = WorldLogGate(tmp_path, ignored_error_substrings=('Non-GPU-compatible convex mesh',))
+    real_err = b'2026-12-09T04:05:25Z [1,000ms] [Error] [omni.physx.plugin] CUDA error 700\n'
+    os.write(gate3._pipes['stdout'][1], real_err)
+    for _, writefd in gate3._pipes.values():
+        os.close(writefd)
+    failure3 = gate3.finish(os.getpid())
+    assert failure3 is not None and 'CUDA error 700' in failure3

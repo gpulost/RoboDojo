@@ -17,12 +17,15 @@ def test_existing_multi_export_keeps_requested_name_without_kit(tmp_path, monkey
     assert not lookup.called
 
 
-def test_missing_subidentifier_lists_visible_candidates_without_guessing(tmp_path, monkeypatch):
+def test_missing_subidentifier_passes_through_by_default_and_strict_mode_lists_candidates(tmp_path, monkeypatch, caplog):
     module = tmp_path / "Wood.mdl"
     module.write_text('// export material Wood()\nstring example = "export material Wood()";')
     monkeypatch.setattr(mdl_exports, "_kit_exports", lambda _: {"Template": True, "Glossy": False, "Red": False})
+    with caplog.at_level("WARNING"):
+        assert mdl_exports.MdlExportResolver(tmp_path).resolve(module, "Wood") == "Wood"
+    assert "passing through requested name" in caplog.text
     with pytest.raises(ValueError, match="authored visual preset is unspecified") as err:
-        mdl_exports.MdlExportResolver(tmp_path).resolve(module, "Wood")
+        mdl_exports.MdlExportResolver(tmp_path, strict=True).resolve(module, "Wood")
     assert "['Glossy', 'Red']" in str(err.value) and "Template" not in str(err.value)
 
 

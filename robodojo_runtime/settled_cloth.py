@@ -27,6 +27,25 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def assets_fingerprint_direct(root, selected_paths):
+    """Hash every explicitly selected asset under root when no external manifest is pinned."""
+    root = Path(root)
+    if not root.is_absolute() or not root.is_dir():
+        raise ValueError("Cloth asset root must be an existing absolute directory")
+    selected = {}
+    for path in selected_paths:
+        path = Path(path)
+        if not path.is_absolute() or not path.is_relative_to(root) or ".." in path.parts:
+            raise ValueError("Selected cloth-scene asset escapes the configured root")
+        relative = path.relative_to(root).as_posix()
+        selected[relative] = file_sha256(path)
+    if not selected:
+        raise ValueError("Cloth-scene asset inventory is empty")
+    data = json.dumps({"manifest": None, "selected": selected},
+                      sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
 def assets_fingerprint(root, manifest_path, manifest_sha256, selected_paths):
     """Verify the sealed manifest and every explicitly selected USD asset."""
     root = Path(root)

@@ -68,9 +68,9 @@ def log_gate_config(config):
     value = config.get('shared_world_log_monitor', False)
     if value is False:
         return None
-    allowed = {'directory', 'fence_timeout_s', 'max_bytes', 'graceful_teardown_s', 'retention'}
+    allowed = {'directory', 'fence_timeout_s', 'max_bytes', 'graceful_teardown_s', 'retention', 'ignored_error_substrings'}
     if not isinstance(value, dict) or set(value) - allowed or 'directory' not in value:
-        raise ValueError('shared_world_log_monitor must contain directory and optional fence_timeout_s/max_bytes/graceful_teardown_s/retention')
+        raise ValueError('shared_world_log_monitor must contain directory and optional fence_timeout_s/max_bytes/graceful_teardown_s/retention/ignored_error_substrings')
     path = value['directory']
     if not isinstance(path, str) or not path or not os.path.isabs(path):
         raise ValueError('shared_world_log_monitor.directory must be an absolute directory')
@@ -85,8 +85,17 @@ def log_gate_config(config):
     graceful = value.get('graceful_teardown_s', 5.0)
     if isinstance(graceful, bool) or not isinstance(graceful, (int, float)) or not 0 < graceful <= 15:
         raise ValueError('shared_world_log_monitor.graceful_teardown_s must be in (0, 15]')
+    ignored_raw = value.get('ignored_error_substrings', ())
+    if isinstance(ignored_raw, (str, bytes)) or not isinstance(ignored_raw, (list, tuple)):
+        raise ValueError('shared_world_log_monitor.ignored_error_substrings must be a list or tuple of nonempty strings')
+    ignored = []
+    for item in ignored_raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError('shared_world_log_monitor.ignored_error_substrings entries must be nonempty strings')
+        ignored.append(item)
     return {'directory': path, 'fence_timeout_s': float(timeout), 'max_bytes': limit,
             'graceful_teardown_s': float(graceful), 'retention': retention,
+            'ignored_error_substrings': tuple(ignored),
             'world_save_dir': str(config.get('save_dir', ''))}
 
 
@@ -143,7 +152,8 @@ class _RollingStream:
 class WorldLogGate:
     """One supervisor only: nonblocking readers + bounded asynchronous disk writer."""
 
-    def __init__(self, directory, world_save_dir="", max_bytes=_DEFAULT_MAX_BYTES, retention="full"):
+    def __init__(self, directory, world_save_dir="", max_bytes=_DEFAULT_MAX_BYTES, retention="full",
+                 ignored_error_substrings=()):
         _validate_retention(retention, max_bytes)
         # Filesystem operations must not stall the supervisor indefinitely.
         created, errors = [], []
@@ -191,6 +201,8 @@ class WorldLogGate:
         self.unknown_lines = {'stdout': 0, 'stderr': 0}
         self.unterminated_lines = {'stdout': 0, 'stderr': 0}
         self.severity_counts = {'Verbose': 0, 'Info': 0, 'Warning': 0, 'Error': 0, 'Fatal': 0}
+        self._ignored_errors = tuple((s, s.encode('utf-8')) for s in ignored_error_substrings)
+        self.ignored_error_counts = {s: 0 for s, _ in self._ignored_errors}
         self.line_classification_complete = True
         self.stream_integrity_complete = True
         self._pipes = {name: os.pipe() for name in ('stdout', 'stderr')}
@@ -244,6 +256,11 @@ class WorldLogGate:
             found = True
             level = match.group(1).decode('ascii')
             self.severity_counts[level] += 1
+            if level == 'Error' and self._ignored_errors:
+                matched_ignore = next((label for label, needle in self._ignored_errors if needle in line), None)
+                if matched_ignore is not None:
+                    self.ignored_error_counts[matched_ignore] += 1
+                    continue
             if excerpt is None:
                 excerpt = line[:2048].decode('utf-8', errors='replace').strip()[:512]
             self._kit_fail(f'Kit {level} on {name}: {excerpt}')
@@ -454,7 +471,9 @@ class WorldLogGate:
                 'discarded': dict(self.discarded), 'counts': dict(self.counts),
                 'stored': dict(self.stored), 'unknown_lines': dict(self.unknown_lines),
                 'unterminated_lines': dict(self.unterminated_lines),
-                'severity_counts': dict(self.severity_counts), 'failure': self.failure,
+                'severity_counts': dict(self.severity_counts),
+                'ignored_error_counts': dict(self.ignored_error_counts),
+                'failure': self.failure,
                 'line_classification_complete': self.line_classification_complete,
                 'stream_integrity_complete': self.stream_integrity_complete,
                 'supervisor_cleanup_failure': self.supervisor_cleanup_failure,

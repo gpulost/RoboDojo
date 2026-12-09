@@ -415,3 +415,65 @@ def test_disk_backed_snapshot_cache_roundtrip_and_tamper_detection(tmp_path):
     reader2 = SnapshotCache(limit=4, cache_dir=cache_dir)
     with pytest.raises(ValueError, match='SHA256 mismatch'):
         reader2.get(key)
+
+
+def test_assets_fingerprint_direct_hashes_selected_files_and_detects_changes(tmp_path):
+    from robodojo_runtime.settled_cloth import assets_fingerprint_direct
+    root = tmp_path / 'assets'
+    root.mkdir()
+    garment = root / 'shirt.usdz'
+    garment.write_bytes(b'cloth-v1')
+    fp1 = assets_fingerprint_direct(root, [garment])
+    assert len(fp1) == 64
+    garment.write_bytes(b'cloth-v2')
+    fp2 = assets_fingerprint_direct(root, [garment])
+    assert fp2 != fp1
+    outside = tmp_path / 'outside.usdz'
+    outside.write_bytes(b'escape')
+    with pytest.raises(ValueError, match='escapes'):
+        assets_fingerprint_direct(root, [outside])
+
+
+def test_layout_keyed_cloth_cache_reuses_snapshot_across_different_sim_seeds(monkeypatch):
+    import random
+    from types import SimpleNamespace
+    from robodojo_runtime import shared_world
+    from robodojo_runtime.settled_cloth import SnapshotCache
+
+    world = object.__new__(shared_world.SharedWorld)
+    world.env = SimpleNamespace(sim=object(), seed_manager=SimpleNamespace(
+        seed_info=[0, 1], get_seed_scene_info=lambda i: {'layout': i}))
+    world._closed = False
+    world._usable = True
+    world._initialized = [True]
+    world._terminated = [False]
+    world._truncated = [False]
+    world._last_obs = [None]
+    world._episode_metadata = [None]
+    world._layout_rngs = [random.Random(1)]
+    world._fixtures = world._gpu = None
+    world.random = False
+    world._catalog = SimpleNamespace(validate=lambda layout: None)
+    world.task_config = {
+        'task_name': 'fold_clothes',
+        'shared_world_reset_mode': 'reset_dr_fast',
+        'shared_world_settled_cloth': True,
+        'shared_world_cloth_cache_by_layout': True,
+    }
+    world._settled_cloth_cache = SnapshotCache()
+    seen_seeds = []
+    def fake_key(env, cfg, layout, seed):
+        seen_seeds.append(seed)
+        return hashlib.sha256(f"{layout['layout']}:{seed}".encode()).hexdigest()
+    monkeypatch.setattr(shared_world, '_settled_cloth_key', fake_key)
+    cand_calls = []
+    def fake_cand(cfg, layouts, seeds, gpu, *, deadline):
+        cand_calls.append((layouts[0]['layout'], seeds[0]))
+        k = fake_key(None, cfg, layouts[0], seeds[0])
+        return [(({}, [], []), 'fold', {'positions': [], 'velocities': []}, k)]
+    monkeypatch.setattr(shared_world, '_prepare_candidate', fake_cand)
+    world._apply_reset = lambda *args, **kwargs: None
+    world.reset([0], [0])
+    world.reset([0], [0])
+    assert cand_calls == [(0, 0)]
+    assert all(s == 0 for s in seen_seeds)

@@ -172,3 +172,33 @@ def test_zero_delay_configuration_preserves_other_modes():
     with pytest.raises(ValueError, match="extra"):
         zero_delay.enabled({"shared_world_capture_mode": "zero_delay", "shared_world": True,
                             "shared_world_capture_extra_reads": 7})
+
+
+@pytest.mark.parametrize("name, op", [("FXAA", 2), ("DLAA", 4)])
+def test_requested_aa_mode_matches_effective_kit_renderer(world, name, op):
+    world.settings["/rtx/rendermode"] = "RaytracedLighting"
+    world.settings["/rtx/post/aa/op"] = op
+    assert zero_delay.verify_aa_mode(name) == {"effective_aa_mode": name, "kit_aa_op": op}
+    world.settings["/rtx/rendermode"] = "PathTracing"
+    with pytest.raises(RuntimeError, match="Kit renderer"):
+        zero_delay.verify_aa_mode(name)
+    world.settings["/rtx/rendermode"] = "RaytracedLighting"
+    world.settings["/rtx/post/aa/op"] = 3
+    with pytest.raises(RuntimeError, match="/rtx/post/aa/op=3"):
+        zero_delay.verify_aa_mode(name)
+
+
+@pytest.mark.parametrize("config", [
+    {}, {"shared_world": True}, {"shared_world_capture_mode": "zero_delay"},
+    {"shared_world": True, "shared_world_capture_mode": "zero_delay", "shared_world_camera_mode": "per_camera"},
+])
+def test_explicit_aa_requires_shared_tiled_zero_delay(config):
+    with pytest.raises(ValueError, match="(zero_delay|shared World)"):
+        zero_delay.enabled({**config, "shared_world_zero_delay_aa_mode": "FXAA"})
+
+
+def test_invalid_aa_rejected_before_native_setup():
+    from robodojo_runtime.bridge import NativeEnv
+    with pytest.raises(ValueError, match="FXAA or DLAA"):
+        NativeEnv({"shared_world": True, "shared_world_capture_mode": "zero_delay",
+                   "shared_world_zero_delay_aa_mode": "TAA"})

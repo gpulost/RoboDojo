@@ -13,6 +13,7 @@ from .perf_trace import phase
 
 _ORCHESTRATOR_ENABLED = "/exts/omni.replicator.core/Orchestrator/enabled"
 _RT_SUBFRAMES = "/omni/replicator/RTSubframes"
+_KIT_AA_MODES = {2: "FXAA", 4: "DLAA"}
 KIT_ARGS = (
     " --/app/hydraEngine/waitIdle=1 --/app/updateOrder/checkForHydraRenderComplete=1000"
     f" --{_ORCHESTRATOR_ENABLED}=true --{_RT_SUBFRAMES}=1"
@@ -23,6 +24,12 @@ def enabled(config):
     mode = config.get("shared_world_capture_mode", "render")
     if mode not in ("render", "zero_delay"):
         raise ValueError(f"Unknown shared_world_capture_mode {mode!r}")
+    aa_mode = config.get("shared_world_zero_delay_aa_mode")
+    if aa_mode is not None:
+        if aa_mode not in _KIT_AA_MODES.values():
+            raise ValueError("shared_world_zero_delay_aa_mode must be FXAA or DLAA")
+        if mode != "zero_delay":
+            raise ValueError("shared_world_zero_delay_aa_mode requires shared_world_capture_mode=zero_delay")
     if mode != "zero_delay":
         return False
     if not config.get("shared_world") or config.get("shared_world_camera_mode", "tiled") != "tiled":
@@ -30,6 +37,20 @@ def enabled(config):
     if config.get("shared_world_capture_extra_reads", 0) or config.get("shared_world_warm_reset_extra_captures", 0):
         raise ValueError("zero_delay requires zero extra camera reads")
     return True
+
+
+def verify_aa_mode(requested):
+    """Read the RTX realtime AA mode after IsaacLab has initialized its SimulationContext."""
+    import carb.settings
+
+    settings = carb.settings.get_settings()
+    renderer = settings.get("/rtx/rendermode")
+    op = settings.get("/rtx/post/aa/op")
+    actual = _KIT_AA_MODES.get(op)
+    if str(renderer).lower() != "raytracedlighting" or actual != requested:
+        raise RuntimeError(f"Expected zero_delay {requested} anti-aliasing, "
+                           f"got Kit renderer={renderer!r}, /rtx/post/aa/op={op!r}")
+    return {"effective_aa_mode": actual, "kit_aa_op": op}
 
 
 def verify_kit_settings():
