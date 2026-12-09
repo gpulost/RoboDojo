@@ -1070,7 +1070,8 @@ class SharedWorld(NativeEnv):
         if audit:
             self._last_reset_audit = finish_reset(self, lanes, layouts, peer_audit, global_before)
         self._usable = True
-        if _warm_reset_extra_captures(self.task_config):
+        if (_warm_reset_extra_captures(self.task_config)
+                or self.task_config.get("shared_world_capture_mode") == "zero_delay"):
             if not hasattr(self, "_warm_reset_pending"):
                 self._warm_reset_pending = set()
             self._warm_reset_pending.update(warm_lanes)

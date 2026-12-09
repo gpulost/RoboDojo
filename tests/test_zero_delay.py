@@ -310,3 +310,57 @@ def test_shared_world_capture_forwards_warm_reset_subframes_and_fluid_dlaa_flush
     w_fluid_off = make_world(True, {"shared_world_zero_delay_warm_reset_flush_dlaa": False})
     w_fluid_off._capture([0])
     assert seen[-1][1]["rt_subframes"] == 4 and "flush_dlaa" not in seen[-1][1]
+
+
+def test_shared_world_reset_populates_warm_reset_pending_in_zero_delay(monkeypatch):
+    from robodojo_runtime import shared_world
+
+    seen = []
+
+    def fake_capture(env, lanes, **kwargs):
+        seen.append((list(lanes), kwargs))
+        return {lane: {"instruction": "ok"} for lane in lanes}
+
+    monkeypatch.setattr(shared_world.zero_delay, "capture_once", fake_capture)
+    monkeypatch.setattr(shared_world, "_training_observation", lambda raw, instr: {"obs": instr})
+
+    w = object.__new__(shared_world.SharedWorld)
+    w.env = SimpleNamespace(
+        num_envs=1, sim=object(),
+        seed_manager=SimpleNamespace(seed_info=[0, 1], get_seed_scene_info=lambda i: {"id": i}),
+        scene_manager=SimpleNamespace(_fluid_objects=[{"f": object()}]),
+    )
+    w.task_config = {
+        "shared_world": True, "shared_world_capture_mode": "zero_delay",
+        "shared_world_reset_mode": "reset_dr_fast",
+    }
+    w.random = False
+    w._closed = False
+    w._usable = True
+    w._initialized = [False]
+    w._terminated = [False]
+    w._truncated = [False]
+    w._last_obs = [None]
+    w._fixtures = None
+    w._cold_tiled_capture_pending = True
+    w._warm_reset_pending = set()
+    w._catalog = SimpleNamespace(validate=lambda layout: None)
+    w._apply_reset = lambda *a, **kw: None
+    w._layout_rngs = []
+
+    # Cold reset: warm_lanes is empty, cold capture uses rt_subframes=1, no flush_dlaa
+    w.reset([0], [0])
+    assert w._warm_reset_pending == set()
+    w.get_obs()
+    assert seen[-1][1]["cold"] is True and "rt_subframes" not in seen[-1][1] and "flush_dlaa" not in seen[-1][1]
+
+    # Warm reset: reset() MUST populate _warm_reset_pending in zero_delay mode!
+    w.reset([0], [1])
+    assert w._warm_reset_pending == {0}
+    w.get_obs()
+    assert seen[-1][1]["cold"] is False and seen[-1][1]["rt_subframes"] == 4 and seen[-1][1]["flush_dlaa"] is True
+    assert w._warm_reset_pending == set()
+
+    # Normal step capture: no warm reset pending -> default rt_subframes=1, no flush_dlaa
+    w.get_obs()
+    assert "rt_subframes" not in seen[-1][1] and "flush_dlaa" not in seen[-1][1]
